@@ -31,7 +31,8 @@ HOST_SRC = \
 	src/host/experiment_rewrite.c
 
 RENDERER_SRC = \
-	src/renderer/view_tree.c
+	src/renderer/view_tree.c \
+	src/renderer/text_tui.c
 
 PLATFORM_SRC = \
 	src/platform/dev_websocket.c

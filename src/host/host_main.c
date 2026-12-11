@@ -18,6 +18,7 @@
 #endif
 
 #include "mock_guest.h"
+#include "text_tui.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -246,6 +247,8 @@ int phoenix_host_main(const char *so_path)
         mock_guest_run(apply_ops_sink, NULL);
         fprintf(stderr, "\n[host] View tree after mock:\n");
         view_tree_dump(stderr);
+        fprintf(stderr, "\n");
+        text_tui_render();
         view_tree_destroy();
         fprintf(stderr, "[host] --- Phoenix host stopped ---\n");
         return 0;
