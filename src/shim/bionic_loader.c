@@ -148,6 +148,9 @@ static int g_single_sym_count;
 static CRITICAL_SECTION g_loader_lock;
 static char g_error_buf[512];
 
+static void register_guest_libdl(void);
+static const char *path_basename(const char *path);
+
 void elf_loader_init(void)
 {
     InitializeCriticalSectionEx(&g_loader_lock, 0, 0);
@@ -158,6 +161,7 @@ void elf_loader_init(void)
     /* Loader-provided libdl symbol: the guest's libunwind needs it to find
        .ARM.exidx when a Rust panic or C++ exception unwinds. */
     elf_register_symbol("dl_unwind_find_exidx", (void*)elf_unwind_find_exidx);
+    register_guest_libdl();
 }
 
 void elf_register_symbols(const elf_symbol_entry_t *table, size_t count)
@@ -1641,4 +1645,132 @@ void *wp_load_elf(const char *path)
 void *wp_dlsym(void *handle, const char *name)
 {
     return elf_dlsym((elf_soinfo_t *)handle, name);
+}
+
+/* ========================================================================
+ * Guest-facing libdl (dlopen / dlsym / dlclose / dlerror)
+ *
+ * liblibdiscord_wasm_host.so locates libapp.so's entry points at run time
+ * through dlopen/dlsym rather than through DT_NEEDED, so these must be
+ * real.  Library names are matched by basename against what is already
+ * loaded; anything else is looked for next to the first loaded library
+ * (the package's Assets directory).
+ * ======================================================================== */
+
+#define GUEST_RTLD_DEFAULT ((void*)(uintptr_t)0xffffffff)   /* LP32 bionic */
+#define GUEST_RTLD_NEXT    ((void*)(uintptr_t)0xfffffffe)
+
+static char g_guest_dlerror[300];
+static int  g_guest_dlerror_set;
+static elf_soinfo_t g_global_handle_tag;   /* dlopen(NULL) pseudo-handle */
+
+static void *guest_dlopen(const char *name, int flags)
+{
+    char lb[400], path[MAX_PATH];
+    const char *base;
+    elf_soinfo_t *h;
+    int i;
+
+    if (!name) return &g_global_handle_tag;
+
+    base = path_basename(name);
+    for (i = 0; i < MAX_LOADED; i++) {
+        if (g_loaded[i].base &&
+            _stricmp(path_basename(g_loaded[i].path), base) == 0) {
+            g_loaded[i].ref_count++;
+            snprintf(lb, sizeof(lb), "[dl] dlopen(%s) -> already loaded", name);
+            host_log(lb);
+            return &g_loaded[i];
+        }
+    }
+
+    /* System libraries are provided by the shim, not by files. */
+    if (strcmp(base, "libc.so") == 0 || strcmp(base, "libm.so") == 0 ||
+        strcmp(base, "libdl.so") == 0 || strcmp(base, "liblog.so") == 0 ||
+        strcmp(base, "libandroid.so") == 0) {
+        snprintf(lb, sizeof(lb), "[dl] dlopen(%s) -> shim (global scope)", name);
+        host_log(lb);
+        return &g_global_handle_tag;
+    }
+
+    path[0] = 0;
+    for (i = 0; i < MAX_LOADED; i++) {
+        if (g_loaded[i].base) {
+            const char *b = path_basename(g_loaded[i].path);
+            size_t dirlen = (size_t)(b - g_loaded[i].path);
+            if (dirlen + strlen(base) + 1 < sizeof(path)) {
+                memcpy(path, g_loaded[i].path, dirlen);
+                strcpy(path + dirlen, base);
+            }
+            break;
+        }
+    }
+    if (!path[0]) strncpy(path, name, sizeof(path) - 1), path[sizeof(path) - 1] = 0;
+
+    snprintf(lb, sizeof(lb), "[dl] dlopen(%s) -> loading %s", name, path);
+    host_log(lb);
+    h = elf_dlopen(path, flags);
+    if (!h) {
+        snprintf(g_guest_dlerror, sizeof(g_guest_dlerror),
+                 "dlopen failed: library \"%s\" not found", name);
+        g_guest_dlerror_set = 1;
+        host_log("[dl] dlopen FAILED");
+    }
+    return h;
+}
+
+static void *guest_dlsym(void *handle, const char *symbol)
+{
+    void *r = NULL;
+    int i;
+
+    if (!symbol) return NULL;
+
+    if (handle && handle != GUEST_RTLD_DEFAULT && handle != GUEST_RTLD_NEXT &&
+        handle != (void*)&g_global_handle_tag) {
+        /* Only accept handles we actually issued. */
+        for (i = 0; i < MAX_LOADED; i++) {
+            if (handle == (void*)&g_loaded[i] && g_loaded[i].base) {
+                r = elf_dlsym(&g_loaded[i], symbol);
+                break;
+            }
+        }
+    } else {
+        for (i = 0; i < MAX_LOADED && !r; i++) {
+            if (g_loaded[i].base)
+                r = elf_dlsym(&g_loaded[i], symbol);
+        }
+        if (!r) r = resolve_symbol(symbol);
+    }
+
+    if (!r) {
+        char lb[300];
+        snprintf(g_guest_dlerror, sizeof(g_guest_dlerror),
+                 "undefined symbol: %s", symbol);
+        g_guest_dlerror_set = 1;
+        snprintf(lb, sizeof(lb), "[dl] dlsym(%p, %s) -> NOT FOUND", handle, symbol);
+        host_log(lb);
+    }
+    return r;
+}
+
+static int guest_dlclose(void *handle)
+{
+    (void)handle;   /* guest libraries stay loaded for the process lifetime */
+    return 0;
+}
+
+static const char *guest_dlerror(void)
+{
+    if (!g_guest_dlerror_set) return NULL;
+    g_guest_dlerror_set = 0;
+    return g_guest_dlerror;
+}
+
+static void register_guest_libdl(void)
+{
+    elf_register_symbol("dlopen",  (void*)guest_dlopen);
+    elf_register_symbol("dlsym",   (void*)guest_dlsym);
+    elf_register_symbol("dlclose", (void*)guest_dlclose);
+    elf_register_symbol("dlerror", (void*)guest_dlerror);
 }
