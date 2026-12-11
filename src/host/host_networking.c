@@ -356,7 +356,7 @@ static void handle_request(const FrameHdr *hdr)
         wire_arena_free(&arena);
         return;
     }
-    id = id_val->i32;
+    id = id_val->v.i32;
 
     method_val = wv_obj_get(&decoded, 421);
     url_val = wv_obj_get(&decoded, 422);
@@ -501,7 +501,7 @@ static void handle_cancel(const FrameHdr *hdr)
     id_val = wv_obj_get(&decoded, 417);
     if (id_val && id_val->tag == WV_I32) {
         NET_LOCK();
-        pr = find_pending(id_val->i32);
+        pr = find_pending(id_val->v.i32);
         if (pr) {
             pr->cancelled = 1;
             pr->active = 0;
