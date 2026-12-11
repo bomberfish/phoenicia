@@ -45,6 +45,7 @@ struct WpSocket {
     MessageWebSocket^ socket;
     DataWriter^ writer;
     /* "compress=zlib-stream": the host inflates, as the guest expects. */
+    int open_sent;          /* the guest has been told the socket is open */
     WsInflate *inflater;
     uint8_t *pending;
     size_t pending_len, pending_cap;
@@ -103,6 +104,24 @@ static String^ narrow_to_wide(const char *s, size_t len)
     MultiByteToWideChar(CP_UTF8, 0, s, (int)len, buf, wlen);
     buf[wlen] = L'\0';
     return ref new String(buf);
+}
+
+/* The guest must hear "open" before the first message.  The gateway's
+ * Hello can reach MessageReceived before the ConnectAsync continuation
+ * runs, so whichever comes first announces the socket. */
+static void announce_open(int32_t id)
+{
+    int send = 0;
+    WS_LOCK();
+    WpSocket *ws = find_socket(id);
+    if (ws && !ws->open_sent) {
+        ws->open_sent = 1;
+        if (ws->socket && !ws->writer)
+            ws->writer = ref new DataWriter(ws->socket->OutputStream);
+        send = 1;
+    }
+    WS_UNLOCK();
+    if (send) host_websocket_event_open(id);
 }
 
 /* Compressed transport: collect frames until the zlib sync marker, inflate,
@@ -218,6 +237,7 @@ static int wp_ws_open(int32_t id, const char *url, size_t url_len,
                 [sock_id](MessageWebSocket^ sender,
                           MessageWebSocketMessageReceivedEventArgs^ args) {
                     try {
+                        announce_open(sock_id);
                         auto reader = args->GetDataReader();
                         unsigned int len = reader->UnconsumedBufferLength;
 
@@ -299,15 +319,8 @@ static int wp_ws_open(int32_t id, const char *url, size_t url_len,
         .then([ws, sock_id](task<void> prev) {
             try {
                 prev.get();
-                /* Connected — set up writer */
-                WS_LOCK();
-                WpSocket *s = find_socket(sock_id);
-                if (s && s->socket) {
-                    s->writer = ref new DataWriter(s->socket->OutputStream);
-                }
-                WS_UNLOCK();
-
-                host_websocket_event_open(sock_id);
+                /* Connected: set up the writer and tell the guest */
+                announce_open(sock_id);
             } catch (Exception^ ex) {
                 char buf[512];
                 int len = WideCharToMultiByte(CP_UTF8, 0,
