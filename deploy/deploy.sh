@@ -44,24 +44,10 @@ if [ "$SKIP_SYNC" -eq 0 ] && [ "$SKIP_BUILD" -eq 0 ]; then
         fi
     done
 
-    # Copy to correct locations
-    ssh "$VM_HOST" "powershell -Command \"
-        \$src = 'C:\\tmp\\phoenicia_sync'
-        \$dst = 'C:\\phoenicia\\src'
-        Get-ChildItem \$src -File | ForEach-Object {
-            \$name = \$_.Name
-            \$ext = \$_.Extension
-            if (\$ext -eq '.c' -or \$ext -eq '.cpp' -or \$ext -eq '.h') {
-                # Find matching destination
-                \$targets = Get-ChildItem \$dst -Recurse -Filter \$name -File
-                foreach (\$t in \$targets) {
-                    Copy-Item \$_.FullName \$t.FullName -Force
-                    Write-Host ('  synced: ' + \$name)
-                }
-            }
-        }
-        echo 'Sync complete.'
-    \""
+    # Copy each file over the same-named one under C:\phoenicia\src. This
+    # must stay on one line: cmd.exe (the VM's ssh shell) ends the command
+    # at the first newline, which silently skipped the whole copy.
+    ssh "$VM_HOST" "powershell -Command \"Get-ChildItem C:\\tmp\\phoenicia_sync -File | Where-Object { @('.c','.cpp','.h','.inc') -contains \$_.Extension } | ForEach-Object { \$s=\$_; Get-ChildItem C:\\phoenicia\\src -Recurse -Filter \$s.Name -File | ForEach-Object { if ((Get-FileHash \$s.FullName).Hash -ne (Get-FileHash \$_.FullName).Hash) { Copy-Item \$s.FullName \$_.FullName -Force; Write-Host ('  synced: ' + \$_.FullName) } } }; echo 'Sync complete.'\"" | tr -d '\r'
 fi
 
 # Step 2: Build
