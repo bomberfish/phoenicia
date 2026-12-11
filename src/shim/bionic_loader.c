@@ -339,19 +339,6 @@ static void file_view_close(file_view_t *fv)
 #define DT_ANDROID_REL   0x6000000f
 #define DT_ANDROID_RELSZ 0x60000010
 
-static uint32_t read_uleb128(const uint8_t **pp, const uint8_t *end)
-{
-    uint32_t result = 0;
-    int shift = 0;
-    while (*pp < end) {
-        uint8_t b = *(*pp)++;
-        result |= (uint32_t)(b & 0x7f) << shift;
-        if (!(b & 0x80)) break;
-        shift += 7;
-    }
-    return result;
-}
-
 static int32_t read_sleb128(const uint8_t **pp, const uint8_t *end)
 {
     int32_t result = 0;
@@ -371,6 +358,7 @@ static int32_t read_sleb128(const uint8_t **pp, const uint8_t *end)
 }
 
 static uint32_t g_reloc_applied = 0;
+static uint32_t g_reloc_skipped = 0;
 
 static void apply_one_reloc(elf_soinfo_t *si, uint32_t r_offset,
                             uint32_t r_info, Elf32_Addr min_vaddr)
@@ -380,6 +368,7 @@ static void apply_one_reloc(elf_soinfo_t *si, uint32_t r_offset,
     uint32_t off_in_image = r_offset - min_vaddr;
 
     if (off_in_image >= si->size) {
+        g_reloc_skipped++;
         return; /* out of bounds — skip */
     }
     uint32_t *target = (uint32_t*)(si->base + off_in_image);
@@ -432,7 +421,7 @@ static int apply_android_rel(elf_soinfo_t *si, const uint8_t *packed,
     }
     p += 4;
 
-    reloc_count = read_uleb128(&p, end);
+    reloc_count = (uint32_t)read_sleb128(&p, end);
     if (!reloc_count) return 0;
 
     {
@@ -442,14 +431,26 @@ static int apply_android_rel(elf_soinfo_t *si, const uint8_t *packed,
         host_log(lb);
     }
     g_reloc_applied = 0;
+    g_reloc_skipped = 0;
 
-    uint32_t r_offset = read_uleb128(&p, end);
+    /*
+     * APS2 format (AOSP bionic/linker/linker_reloc_iterators.h):
+     * EVERY value in the stream is SLEB128, not ULEB128. Offset deltas
+     * are signed and do go negative (e.g. when the packer starts a new
+     * run of relocations at a lower address), so decoding them unsigned
+     * sends r_offset far outside the image.
+     *
+     * Group header order is: size, flags, [offset_delta], [r_info],
+     * [addend] -- offset delta comes BEFORE r_info.
+     */
+    uint32_t r_offset = (uint32_t)read_sleb128(&p, end);
     uint32_t r_info = 0;
     uint32_t groups_done = 0;
+    uint32_t relocs_seen = 0;
 
-    while (p < end) {
-        uint32_t group_size  = read_uleb128(&p, end);
-        uint32_t group_flags = read_uleb128(&p, end);
+    while (relocs_seen < reloc_count && p < end) {
+        uint32_t group_size  = (uint32_t)read_sleb128(&p, end);
+        uint32_t group_flags = (uint32_t)read_sleb128(&p, end);
         uint32_t grouped_by_info         = group_flags & 1;
         uint32_t grouped_by_offset_delta = group_flags & 2;
         uint32_t grouped_by_addend       = (is_rela) ? (group_flags & 4) : 0;
@@ -457,34 +458,42 @@ static int apply_android_rel(elf_soinfo_t *si, const uint8_t *packed,
 
         uint32_t group_r_info = 0;
         uint32_t group_offset_delta = 0;
+        uint32_t i;
 
-        if (grouped_by_info)
-            group_r_info = read_uleb128(&p, end);
         if (grouped_by_offset_delta)
-            group_offset_delta = read_uleb128(&p, end);
-        if (grouped_by_addend)
+            group_offset_delta = (uint32_t)read_sleb128(&p, end);
+        if (grouped_by_info)
+            group_r_info = (uint32_t)read_sleb128(&p, end);
+        if (group_has_addend && grouped_by_addend)
             read_sleb128(&p, end);
 
-        for (uint32_t i = 0; i < group_size; i++) {
-            uint32_t offset_delta;
+        if (group_size >= 1000) {
+            char lb[160];
+            snprintf(lb, sizeof(lb), "[elf32] ANDROID_REL group %u: size=%u flags=0x%x pos=%u/%u r_offset=%08x",
+                     groups_done, group_size, group_flags,
+                     (unsigned)(p - packed), (unsigned)packed_size, r_offset);
+            host_log(lb);
+        }
+
+        for (i = 0; i < group_size; i++) {
             if (grouped_by_offset_delta) {
-                offset_delta = group_offset_delta;
+                r_offset += group_offset_delta;
             } else {
                 if (p >= end) break;
-                offset_delta = read_uleb128(&p, end);
+                r_offset += (uint32_t)read_sleb128(&p, end);
             }
-            r_offset += offset_delta;
 
             if (grouped_by_info) {
                 r_info = group_r_info;
             } else {
                 if (p >= end) break;
-                r_info = read_uleb128(&p, end);
+                r_info = (uint32_t)read_sleb128(&p, end);
             }
 
             if (group_has_addend && !grouped_by_addend)
                 read_sleb128(&p, end);
 
+            relocs_seen++;
             apply_one_reloc(si, r_offset, r_info, min_vaddr);
         }
         groups_done++;
@@ -496,9 +505,10 @@ static int apply_android_rel(elf_soinfo_t *si, const uint8_t *packed,
         }
     }
     {
-        char lb[128];
-        snprintf(lb, sizeof(lb), "[elf32] ANDROID_REL complete: %u groups, %u relocs total",
-                 groups_done, g_reloc_applied);
+        char lb[200];
+        snprintf(lb, sizeof(lb), "[elf32] ANDROID_REL complete: %u groups, %u decoded, %u applied, %u skipped (out of bounds), declared %u, consumed %u/%u bytes",
+                 groups_done, relocs_seen, g_reloc_applied, g_reloc_skipped,
+                 reloc_count, (unsigned)(p - packed), (unsigned)packed_size);
         host_log(lb);
     }
     return 0;
