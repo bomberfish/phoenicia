@@ -232,9 +232,9 @@ int mock_guest_run(void (*apply_ops)(const uint8_t *, size_t, void *), void *ctx
     mock_invoke("DeviceInfo.getDeviceInfo", 24, 114, 1, args, args_len);
     free(args);
 
-    /* 2. Query Storage (module 52, method 198=get) for saved token */
+    /* 2. Query Storage (module 52, method 214=get) for saved token */
     make_storage_get_args("token", &args, &args_len);
-    mock_invoke("Storage.get(token)", 52, 198, 2, args, args_len);
+    mock_invoke("Storage.get(token)", 52, 214, 2, args, args_len);
     free(args);
 
     /* 3. Query Orientation (module 44, method 170) */

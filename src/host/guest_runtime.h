@@ -1,9 +1,10 @@
 /*
  * guest_runtime.h — Guest .so loader and runtime interface.
  *
- * Loads the Discord Phoenix native library, resolves JNI entry points
- * (nativeCreateLinked/nativeStart/nativeDispatch/nativeDestroy),
- * and provides dispatch/tick for the host loop.
+ * Loads liblibdiscord_wasm_host.so (the Phoenix host library), resolves
+ * JNI entry points (nativeCreateLinked/Start/Dispatch/Destroy), and
+ * provides dispatch/tick for the host loop. libapp.so (the WASM binary)
+ * is loaded internally by the host .so during nativeCreateLinked.
  */
 #ifndef GUEST_RUNTIME_H
 #define GUEST_RUNTIME_H

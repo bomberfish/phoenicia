@@ -1,15 +1,18 @@
 /*
  * guest_runtime.c — Guest .so loader and runtime.
  *
- * Entry points (tries leyline_bridge first, then bridge naming):
- *   Java_com_discord_nativeapp_{leyline_,}bridge_WasmRuntime_nativeCreateLinked
- *   Java_com_discord_nativeapp_{leyline_,}bridge_WasmRuntime_nativeStart
- *   Java_com_discord_nativeapp_{leyline_,}bridge_WasmRuntime_nativeDispatch
- *   Java_com_discord_nativeapp_{leyline_,}bridge_WasmRuntime_nativeDestroy
+ * Load chain: liblibdiscord_wasm_host.so is the entry library. It exports
+ * the WasmRuntime JNI symbols (nativeCreateLinked/Start/Dispatch/Destroy).
+ * libapp.so (the Phoenix WASM binary) is loaded internally by the host .so
+ * during nativeCreateLinked — we do NOT dlopen it ourselves.
  *
- * Loading on WP8.1: we use our bionic_loader shim (LoadLibraryExW for
- * the ELF-in-PE wrapper or direct ELF loader). On Linux/macOS dev:
- * use bionic-translation's bionic_dlopen.
+ * JNI_OnLoad is exported by libapp.so but resolved through the host .so's
+ * dependency chain (bionic_dlopen handles NEEDED transitively on real ARM;
+ * on WP8.1 our ELF loader must do the same).
+ *
+ * Entry points use leyline_bridge naming (current APK), with fallback to
+ * the older bridge naming:
+ *   Java_com_discord_nativeapp_{leyline_,}bridge_WasmRuntime_native*
  */
 #include "guest_runtime.h"
 #include "bridge.h"
@@ -57,7 +60,8 @@ static void *resolve_entry(void *lib, const char *suffix)
 }
 
 struct GuestRuntime {
-    void *lib;
+    void *host_lib;   /* liblibdiscord_wasm_host.so */
+    void *app_lib;    /* libapp.so (may be NULL if host loads it internally) */
     jlong handle;
     fn_dispatch dispatch;
     fn_destroy  destroy;
@@ -69,6 +73,24 @@ GuestRuntime *guest_runtime_create(void)
     return rt;
 }
 
+/*
+ * Derive the libapp.so path from the host .so path.
+ * Both live in the same directory (e.g., apk-armeabi/lib/armeabi-v7a/).
+ */
+static void derive_app_path(const char *host_path, char *buf, size_t bufsz)
+{
+    const char *slash = strrchr(host_path, '/');
+    if (slash) {
+        size_t dirlen = (size_t)(slash - host_path + 1);
+        if (dirlen + 10 < bufsz) {
+            memcpy(buf, host_path, dirlen);
+            memcpy(buf + dirlen, "libapp.so", 10);
+            return;
+        }
+    }
+    snprintf(buf, bufsz, "libapp.so");
+}
+
 int guest_runtime_start(GuestRuntime *rt, const char *so_path,
                         void (*apply_sink)(const uint8_t *ops, size_t len, void *ctx),
                         void *apply_sink_ctx)
@@ -77,29 +99,57 @@ int guest_runtime_start(GuestRuntime *rt, const char *so_path,
     fn_create  create;
     fn_start   start;
     jint version;
+    char app_path[512];
 
     if (!rt || !so_path) return -1;
 
-    fprintf(stderr, "[guest] loading: %s\n", so_path);
-    rt->lib = DL_OPEN(so_path);
-    if (!rt->lib) {
-        fprintf(stderr, "[guest] LINK-FAIL: %s\n", DL_ERROR());
+    /*
+     * Step 1: Load liblibdiscord_wasm_host.so — this has all WasmRuntime
+     * entry points (nativeCreateLinked/Start/Dispatch/Destroy).
+     */
+    fprintf(stderr, "[guest] loading host lib: %s\n", so_path);
+    rt->host_lib = DL_OPEN(so_path);
+    if (!rt->host_lib) {
+        fprintf(stderr, "[guest] LINK-FAIL (host): %s\n", DL_ERROR());
         return -1;
     }
-    fprintf(stderr, "[guest] LINK-OK\n");
+    fprintf(stderr, "[guest] host LINK-OK\n");
 
-    /* Resolve entry points (try leyline_bridge naming first, fall back to bridge) */
-    onload       = (fn_onload)DL_SYM(rt->lib, "JNI_OnLoad");
-    create       = (fn_create)resolve_entry(rt->lib, "nativeCreateLinked");
-    start        = (fn_start)resolve_entry(rt->lib, "nativeStart");
-    rt->dispatch = (fn_dispatch)resolve_entry(rt->lib, "nativeDispatch");
-    rt->destroy  = (fn_destroy)resolve_entry(rt->lib, "nativeDestroy");
+    /* Resolve WasmRuntime entry points from the host lib */
+    create       = (fn_create)resolve_entry(rt->host_lib, "nativeCreateLinked");
+    start        = (fn_start)resolve_entry(rt->host_lib, "nativeStart");
+    rt->dispatch = (fn_dispatch)resolve_entry(rt->host_lib, "nativeDispatch");
+    rt->destroy  = (fn_destroy)resolve_entry(rt->host_lib, "nativeDestroy");
 
-    if (!onload || !create || !start || !rt->dispatch || !rt->destroy) {
-        fprintf(stderr, "[guest] LINK-FAIL: entry point missing "
-                "(onload=%p create=%p start=%p dispatch=%p destroy=%p)\n",
-                (void*)onload, (void*)create, (void*)start,
+    if (!create || !start || !rt->dispatch || !rt->destroy) {
+        fprintf(stderr, "[guest] LINK-FAIL: WasmRuntime entry missing "
+                "(create=%p start=%p dispatch=%p destroy=%p)\n",
+                (void*)create, (void*)start,
                 (void*)rt->dispatch, (void*)rt->destroy);
+        return -1;
+    }
+    fprintf(stderr, "[guest] WasmRuntime symbols resolved\n");
+
+    /*
+     * Step 2: Resolve JNI_OnLoad. Try the host lib first; if not there,
+     * load libapp.so from the same directory (it exports JNI_OnLoad).
+     */
+    onload = (fn_onload)DL_SYM(rt->host_lib, "JNI_OnLoad");
+    if (!onload) {
+        derive_app_path(so_path, app_path, sizeof(app_path));
+        fprintf(stderr, "[guest] JNI_OnLoad not in host lib, loading app: %s\n",
+                app_path);
+        rt->app_lib = DL_OPEN(app_path);
+        if (!rt->app_lib) {
+            fprintf(stderr, "[guest] LINK-FAIL (app): %s\n", DL_ERROR());
+            return -1;
+        }
+        fprintf(stderr, "[guest] app LINK-OK\n");
+        onload = (fn_onload)DL_SYM(rt->app_lib, "JNI_OnLoad");
+    }
+
+    if (!onload) {
+        fprintf(stderr, "[guest] LINK-FAIL: JNI_OnLoad not found in either lib\n");
         return -1;
     }
 
@@ -167,6 +217,8 @@ void guest_runtime_destroy(GuestRuntime *rt)
         rt->handle = 0;
     }
     bridge_set_apply_sink(NULL, NULL);
+    /* Note: we don't dlclose the libs — they may have atexit handlers
+     * and the process is about to exit anyway. */
     free(rt);
 }
 
