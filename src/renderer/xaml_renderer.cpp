@@ -102,6 +102,9 @@ static SolidColorBrush^ color_from_prop(const VtProp *p)
 #define RK_ALIGN          63
 #define RK_DIRECTION      147
 #define RK_GRAVITY        227
+#define RK_ABSOLUTE       0
+#define RK_POINTER_EVENTS 363
+#define RK_ZINDEX         562
 #define RK_JUSTIFY        260
 #define RK_MAX_WIDTH      296
 #define RK_MIN_HEIGHT     299
@@ -247,6 +250,16 @@ static double child_flex(const ViewNode *c, bool horizontal)
     if (prop_number(c, PROP_FLEX, &f) && f > 0) return f;
     if (prop_is(c, horizontal ? PROP_WIDTH : PROP_HEIGHT, "fill")) return 1;
     return 0;
+}
+
+/* "absolute" children are taken out of their parent's flow and laid over
+   it (press targets, focus rings, badges). */
+static bool child_absolute(const ViewNode *c)
+{
+    for (int32_t i = 0; i < c->prop_count; i++)
+        if (c->props[i].key == RK_ABSOLUTE)
+            return c->props[i].tag == WV_BOOL && c->props[i].v.boolean;
+    return false;
 }
 
 static bool flow_is_horizontal(const ViewNode *node)
@@ -657,6 +670,11 @@ static void base_slot(UIElement^ el, const ViewNode *c, viewkind_t vk, Thickness
     m.Right += extra.Right; m.Bottom += extra.Bottom;
     fe->Margin = m;
     fe->Visibility = Windows::UI::Xaml::Visibility::Visible;
+
+    /* paint/hit order among overlapping siblings, and click-through layers */
+    double z = 0;
+    Canvas::SetZIndex(fe, prop_number(c, RK_ZINDEX, &z) ? (int)z : 0);
+    fe->IsHitTestVisible = !prop_is(c, RK_POINTER_EVENTS, "none");
 }
 
 /* Lay the children of a row/column container out.
@@ -669,15 +687,19 @@ static void layout_flow(const ViewNode *node, Realized &r, const std::vector<Kid
     auto border = safe_cast<Border^>(r.el);
     bool horizontal = flow_is_horizontal(node);
     double gap = get_gap(node);
-    bool any_flex = false;
-    for (size_t i = 0; i < kids.size(); i++)
-        if (child_flex(kids[i].node, horizontal) > 0) { any_flex = true; break; }
+    bool any_flex = false, any_abs = false;
+    for (size_t i = 0; i < kids.size(); i++) {
+        if (child_absolute(kids[i].node)) any_abs = true;
+        else if (child_flex(kids[i].node, horizontal) > 0) any_flex = true;
+    }
+    /* overlaid (absolute) children need a Grid too: they span all of it */
+    bool want_grid = any_flex || any_abs;
 
     bool have_grid = dynamic_cast<Grid^>(r.container) != nullptr;
-    if (!r.container || have_grid != any_flex) {
+    if (!r.container || have_grid != want_grid) {
         release_children(r);
         Panel^ p;
-        if (any_flex) p = ref new Grid();
+        if (want_grid) p = ref new Grid();
         else p = ref new StackPanel();
         border->Child = p;
         r.container = p;
@@ -695,7 +717,7 @@ static void layout_flow(const ViewNode *node, Realized &r, const std::vector<Kid
     /* main-axis centring (buttons: a row with justify=center) */
     HorizontalAlignment pha = HorizontalAlignment::Stretch;
     VerticalAlignment pva = VerticalAlignment::Stretch;
-    if (sp && prop_is(node, RK_JUSTIFY, "center")) {
+    if (!any_flex && prop_is(node, RK_JUSTIFY, "center")) {
         if (horizontal) pha = HorizontalAlignment::Center;
         else            pva = VerticalAlignment::Center;
     }
@@ -706,14 +728,37 @@ static void layout_flow(const ViewNode *node, Realized &r, const std::vector<Kid
     bool start  = prop_is(node, RK_ALIGN, "start");
     bool end    = prop_is(node, RK_ALIGN, "end");
 
+    int slot = 0;            /* grid row/column of the next in-flow child */
+    int flow_count = 0;
+    for (size_t i = 0; i < kids.size(); i++)
+        if (!child_absolute(kids[i].node)) flow_count++;
+
     for (size_t i = 0; i < kids.size(); i++) {
         const ViewNode *c = kids[i].node;
         auto fe = dynamic_cast<FrameworkElement^>(kids[i].el);
         Thickness extra = Thickness(0);
-        if (gap > 0 && i > 0) {
+
+        if (grid && child_absolute(c)) {
+            /* laid over the whole container, placed by its own gravity/margin */
+            int span = flow_count > 0 ? flow_count : 1;
+            base_slot(kids[i].el, c, kids[i].vk, extra);
+            if (fe) {
+                Grid::SetRow(fe, 0);
+                Grid::SetColumn(fe, 0);
+                Grid::SetRowSpan(fe, horizontal ? 1 : span);
+                Grid::SetColumnSpan(fe, horizontal ? span : 1);
+            }
+            continue;
+        }
+
+        if (gap > 0 && slot > 0) {
             if (horizontal) extra.Left = gap; else extra.Top = gap;
         }
         base_slot(kids[i].el, c, kids[i].vk, extra);
+        if (fe) {
+            Grid::SetRowSpan(fe, 1);
+            Grid::SetColumnSpan(fe, 1);
+        }
 
         if (fe) {
             /* cross-axis alignment, unless the child asks to fill */
@@ -739,14 +784,15 @@ static void layout_flow(const ViewNode *node, Realized &r, const std::vector<Kid
                 auto cd = ref new ColumnDefinition();
                 cd->Width = len;
                 grid->ColumnDefinitions->Append(cd);
-                if (fe) { Grid::SetColumn(fe, (int)i); Grid::SetRow(fe, 0); }
+                if (fe) { Grid::SetColumn(fe, slot); Grid::SetRow(fe, 0); }
             } else {
                 auto rd = ref new RowDefinition();
                 rd->Height = len;
                 grid->RowDefinitions->Append(rd);
-                if (fe) { Grid::SetRow(fe, (int)i); Grid::SetColumn(fe, 0); }
+                if (fe) { Grid::SetRow(fe, slot); Grid::SetColumn(fe, 0); }
             }
         }
+        slot++;
     }
 }
 
