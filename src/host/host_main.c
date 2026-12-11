@@ -13,7 +13,9 @@
 #include "host_events.h"
 #include "view_tree.h"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include "xaml_renderer.h"
+#else
 #include "dev_websocket.h"
 #endif
 
@@ -62,6 +64,10 @@ static void apply_ops_sink(const uint8_t *ops, size_t len, void *ctx)
     (void)ctx;
     g_ops_batch_count++;
     view_tree_apply_ops(ops, len);
+
+#ifdef _WIN32
+    xaml_renderer_update();
+#endif
 
     if (g_ops_batch_count <= 5 || (g_ops_batch_count % 100) == 0)
         fprintf(stderr, "[host] ops batch #%lu: %d nodes, root=%d\n",
