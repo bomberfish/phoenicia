@@ -143,11 +143,18 @@ static void ops_wire_str(OpsBuf *b, const char *s)
     ops_bytes(b, (const uint8_t *)s, slen);
 }
 
+/* Write a tagged wire bool value: tag 1=false, 2=true (single byte). */
+static void ops_wire_bool(OpsBuf *b, int val)
+{
+    ops_u8(b, val ? 2 : 1);
+}
+
 /*
  * OP_CREATE: op(1), id(i32), kind_len(u16), kind(bytes),
  *            then inline props: count(u16), [key(u16), tagged_value]...
  * No WV_OBJ tag — wire_walk_ops reads the u16 count directly.
  */
+
 static void ops_create_empty(OpsBuf *b, int32_t id, const char *kind)
 {
     size_t klen = strlen(kind);
@@ -197,13 +204,6 @@ static void ops_free(OpsBuf *b)
     b->len = b->cap = 0;
 }
 
-/* Write a tagged wire bool value: tag(2) + u8 */
-static void ops_wire_bool(OpsBuf *b, int val)
-{
-    ops_u8(b, 2); /* WV_BOOL */
-    ops_u8(b, val ? 1 : 0);
-}
-
 /*
  * OP_CREATE with N props — writes the header; caller appends props inline.
  */
@@ -218,10 +218,11 @@ static void ops_create_begin(OpsBuf *b, int32_t id, const char *kind,
     ops_u16(b, nprops);
 }
 
-/* OP_DELETE: op(4), id(i32) */
+/* OP_DELETE: op(4), count(i32), [ids(i32)...] */
 static void ops_delete(OpsBuf *b, int32_t id)
 {
     ops_u8(b, OP_DELETE);
+    ops_i32(b, 1);
     ops_i32(b, id);
 }
 
@@ -281,55 +282,57 @@ static void make_networking_request_args(int32_t id, const char *method,
 /*
  * Build login screen view tree.
  *
- * Navigator (200)
- *   +-- Stack (201)
- *       +-- Text "Discord" (202)       — title
- *       +-- Text "Log in to continue" (203) — subtitle
- *       +-- TextInput (204)            — email, placeholder "Email"
- *       +-- TextInput (205)            — password, placeholder "Password"
- *       +-- View (206)                 — login button
- *       |   +-- Text "Log In" (207)
- *       +-- Text "" (208)              — error message area
+ * navigator (200)
+ *   +-- stack (201)
+ *       +-- text "Discord" (202)       — title
+ *       +-- text "Log in to continue" (203) — subtitle
+ *       +-- input (204)                — email, placeholder "Email"
+ *       +-- input (205)                — password, secure + placeholder "Password"
+ *       +-- view (206)                 — login button (pressable)
+ *       |   +-- text "Log In" (207)
+ *       +-- text "" (208)              — error message area
  */
 static void build_login_tree(OpsBuf *ops)
 {
     /* Navigator root */
-    ops_create_empty(ops, 200, "Navigator");
+    ops_create_empty(ops, 200, "navigator");
 
     /* Stack container */
-    ops_create_empty(ops, 201, "Stack");
+    ops_create_empty(ops, 201, "stack");
 
     /* Title */
-    ops_create_text(ops, 202, "Text", "Discord");
+    ops_create_text(ops, 202, "text", "Discord");
 
     /* Subtitle */
-    ops_create_text(ops, 203, "Text", "Log in to continue");
+    ops_create_text(ops, 203, "text", "Log in to continue");
 
     /* Email input with placeholder */
-    ops_create_begin(ops, 204, "TextInput", 2);
-    ops_u16(ops, 489);  /* placeholder */
+    ops_create_begin(ops, 204, "input", 2);
+    ops_u16(ops, 354);  /* placeholder */
     ops_wire_str(ops, "Email");
-    ops_u16(ops, 612);  /* enabled */
+    ops_u16(ops, 175);  /* enabled */
     ops_wire_bool(ops, 1);
 
-    /* Password input with placeholder */
-    ops_create_begin(ops, 205, "TextInput", 2);
-    ops_u16(ops, 489);  /* placeholder */
+    /* Password input: placeholder + secure + enabled */
+    ops_create_begin(ops, 205, "input", 3);
+    ops_u16(ops, 354);  /* placeholder */
     ops_wire_str(ops, "Password");
-    ops_u16(ops, 612);  /* enabled */
+    ops_u16(ops, 445);  /* secure */
+    ops_wire_bool(ops, 1);
+    ops_u16(ops, 175);  /* enabled */
     ops_wire_bool(ops, 1);
 
-    /* Login button (View with press handler + text child) */
-    ops_create_begin(ops, 206, "View", 2);
+    /* Login button (view with pressable + press handler + text child) */
+    ops_create_begin(ops, 206, "view", 2);
     ops_u16(ops, 614);  /* press */
     ops_wire_bool(ops, 1);
-    ops_u16(ops, 612);  /* enabled */
+    ops_u16(ops, 382);  /* pressable */
     ops_wire_bool(ops, 1);
 
-    ops_create_text(ops, 207, "Text", "Log In");
+    ops_create_text(ops, 207, "text", "Log In");
 
     /* Error text (empty initially) */
-    ops_create_text(ops, 208, "Text", "");
+    ops_create_text(ops, 208, "text", "");
 
     /* Wire up children */
     {
@@ -348,40 +351,40 @@ static void build_login_tree(OpsBuf *ops)
 /*
  * Build chat view tree — replaces login screen after auth.
  *
- *   1 View (root)
- *   +-- 10 View (sidebar)
- *   |   +-- 11 Text "# general"
- *   |   +-- 12 Text "# random"
- *   |   +-- 13 Text "# announcements"
- *   +-- 20 View (main panel)
- *       +-- 21 Text "general"
- *       +-- 30 ScrollView (message list)
+ *   1 view (root)
+ *   +-- 10 view (sidebar)
+ *   |   +-- 11 text "# general"
+ *   |   +-- 12 text "# random"
+ *   |   +-- 13 text "# announcements"
+ *   +-- 20 view (main panel)
+ *       +-- 21 text "general"
+ *       +-- 30 scroll (message list)
  *       |   +-- 100..122 (messages)
- *       +-- 40 TextInput (compose box)
+ *       +-- 40 input (compose box)
  */
 static void build_chat_tree(OpsBuf *ops)
 {
-    ops_create_empty(ops, 1, "View");
-    ops_create_empty(ops, 10, "View");
-    ops_create_text(ops, 11, "Text", "# general");
-    ops_create_text(ops, 12, "Text", "# random");
-    ops_create_text(ops, 13, "Text", "# announcements");
-    ops_create_empty(ops, 20, "View");
-    ops_create_text(ops, 21, "Text", "general");
-    ops_create_empty(ops, 30, "ScrollView");
-    ops_create_empty(ops, 100, "View");
-    ops_create_text(ops, 101, "Text", "Alice");
-    ops_create_text(ops, 102, "Text", "Hey everyone!");
-    ops_create_empty(ops, 110, "View");
-    ops_create_text(ops, 111, "Text", "Bob");
-    ops_create_text(ops, 112, "Text", "What's up?");
-    ops_create_empty(ops, 120, "View");
-    ops_create_text(ops, 121, "Text", "Alice");
-    ops_create_text(ops, 122, "Text", "Working on the WP Discord client :)");
+    ops_create_empty(ops, 1, "view");
+    ops_create_empty(ops, 10, "view");
+    ops_create_text(ops, 11, "text", "# general");
+    ops_create_text(ops, 12, "text", "# random");
+    ops_create_text(ops, 13, "text", "# announcements");
+    ops_create_empty(ops, 20, "view");
+    ops_create_text(ops, 21, "text", "general");
+    ops_create_empty(ops, 30, "scroll");
+    ops_create_empty(ops, 100, "view");
+    ops_create_text(ops, 101, "text", "Alice");
+    ops_create_text(ops, 102, "text", "Hey everyone!");
+    ops_create_empty(ops, 110, "view");
+    ops_create_text(ops, 111, "text", "Bob");
+    ops_create_text(ops, 112, "text", "What's up?");
+    ops_create_empty(ops, 120, "view");
+    ops_create_text(ops, 121, "text", "Alice");
+    ops_create_text(ops, 122, "text", "Working on the WP Discord client :)");
 
     /* Compose box with placeholder */
-    ops_create_begin(ops, 40, "TextInput", 1);
-    ops_u16(ops, 489);  /* placeholder */
+    ops_create_begin(ops, 40, "input", 1);
+    ops_u16(ops, 354);  /* placeholder */
     ops_wire_str(ops, "Message #general");
 
     {
