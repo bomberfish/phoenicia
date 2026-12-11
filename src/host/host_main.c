@@ -11,6 +11,11 @@
 #include "../bridge/wire.h"
 #include "guest_runtime.h"
 #include "host_events.h"
+#include "../renderer/view_tree.h"
+
+#ifndef _WIN32
+#include "dev_websocket.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,32 +49,21 @@ void phoenix_host_request_shutdown(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* Apply-ops sink (placeholder until XAML renderer is wired up)        */
+/* Apply-ops sink — feeds ops into the view tree                       */
 /* ------------------------------------------------------------------ */
 
 static unsigned long g_ops_batch_count;
 
 static void apply_ops_sink(const uint8_t *ops, size_t len, void *ctx)
 {
-    unsigned long counts[11];
-    int version;
-    unsigned long total;
-    int i;
-
     (void)ctx;
     g_ops_batch_count++;
+    view_tree_apply_ops(ops, len);
 
-    memset(counts, 0, sizeof(counts));
-    if (wire_count_ops(ops, len, counts, &version) == 0) {
-        total = 0;
-        for (i = 1; i <= 10; i++)
-            total += counts[i];
-        fprintf(stderr, "[host] ops batch #%lu: %lu ops (v%d)\n",
-                g_ops_batch_count, total, version);
-    } else {
-        fprintf(stderr, "[host] ops batch #%lu: parse error (%zu bytes)\n",
-                g_ops_batch_count, len);
-    }
+    if (g_ops_batch_count <= 5 || (g_ops_batch_count % 100) == 0)
+        fprintf(stderr, "[host] ops batch #%lu: %d nodes, root=%d\n",
+                g_ops_batch_count, view_tree_node_count(),
+                (int)view_tree_root());
 }
 
 /* ------------------------------------------------------------------ */
@@ -219,7 +213,8 @@ int phoenix_host_main(const char *so_path)
     fprintf(stderr, "[host] --- Phoenix host starting ---\n");
     fprintf(stderr, "[host] guest library: %s\n", so_path);
 
-    /* 1. Initialize bridge frame dispatcher */
+    /* 1. Initialize view tree and bridge frame dispatcher */
+    view_tree_init();
     bridge_init();
     fprintf(stderr, "[host] bridge_init OK\n");
 
@@ -229,7 +224,13 @@ int phoenix_host_main(const char *so_path)
 
     /* 3. Register all host module handlers */
     bridge_modules_init();
-    fprintf(stderr, "[host] bridge_modules_init OK (%d modules)\n", 6);
+    fprintf(stderr, "[host] bridge_modules_init OK\n");
+
+    /* 3b. Initialize platform backends */
+#ifndef _WIN32
+    dev_websocket_init();
+    fprintf(stderr, "[host] dev_websocket_init OK\n");
+#endif
 
     /* 4. Create guest runtime */
     rt = guest_runtime_create();
@@ -262,8 +263,10 @@ int phoenix_host_main(const char *so_path)
 
     /* 9. Shutdown */
     fprintf(stderr, "[host] shutting down...\n");
+    view_tree_dump(stderr);
     host_events_set_runtime(NULL);
     guest_runtime_destroy(rt);
+    view_tree_destroy();
     fprintf(stderr, "[host] --- Phoenix host stopped ---\n");
 
     return 0;

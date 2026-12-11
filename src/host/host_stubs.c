@@ -55,8 +55,8 @@ static jobject hostrules_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
     (void)ctx;
     switch (hdr->method) {
-    case 1634: /* signInRequired → true */
-        return reply_bool(env, hdr, 0, 1);
+    case 1634: /* signInRequired → false (guest owns login UI) */
+        return reply_bool(env, hdr, 0, 0);
     default:
         return NULL;
     }
