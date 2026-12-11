@@ -21,6 +21,7 @@ using namespace Windows::Web::Http;
 using namespace Windows::Web::Http::Headers;
 using namespace Windows::Storage::Streams;
 
+static char *strdup_safe(const char *s);
 static wp_http_response_cb s_callback;
 static void *s_callback_ctx;
 
@@ -55,6 +56,58 @@ static char *from_pstring(String^ ps)
                          buf, len, NULL, NULL);
     buf[len] = '\0';
     return buf;
+}
+
+/* "hr=0x80072f8f <message>": WinRT messages are often empty, and the
+   HRESULT is what tells a TLS/certificate failure from a DNS one. */
+static char *describe_exception(Exception^ ex)
+{
+    char *m = from_pstring(ex->Message);
+    size_t n = strlen(m) + 32;
+    char *out = (char *)malloc(n);
+    _snprintf(out, n, "hr=0x%08x %s", (unsigned)ex->HResult, m);
+    out[n - 1] = 0;
+    for (char *p = out; *p; p++) if (*p == '\r' || *p == '\n') *p = ' ';
+    free(m);
+    return out;
+}
+
+extern "C" void host_log(const char *msg);
+
+/* Diagnostic: one plain GET, result goes to the log only.  Used to find
+   out whether this phone's TLS stack and root store can reach a host. */
+extern "C" void wp_http_selftest(const char *url)
+{
+    char *u = strdup_safe(url);
+    try {
+        auto client = ref new HttpClient();
+        auto message = ref new HttpRequestMessage(HttpMethod::Get, ref new Uri(to_pstring_c(url)));
+        create_task(client->SendRequestAsync(message, HttpCompletionOption::ResponseContentRead))
+        .then([u](task<HttpResponseMessage^> t) {
+            char lb[500];
+            try {
+                auto resp = t.get();
+                auto buffer = create_task(resp->Content->ReadAsBufferAsync()).get();
+                _snprintf(lb, sizeof(lb), "[net-selftest] GET %s -> status %d, %u bytes",
+                          u, (int)resp->StatusCode, (unsigned)buffer->Length);
+            } catch (Exception^ ex) {
+                char *m = describe_exception(ex);
+                _snprintf(lb, sizeof(lb), "[net-selftest] GET %s FAILED: %s", u, m);
+                free(m);
+            }
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+            free(u);
+        }, task_continuation_context::use_arbitrary());
+    } catch (Exception^ ex) {
+        char lb[500];
+        char *m = describe_exception(ex);
+        _snprintf(lb, sizeof(lb), "[net-selftest] GET %s FAILED early: %s", url, m);
+        lb[sizeof(lb) - 1] = 0;
+        host_log(lb);
+        free(m);
+        free(u);
+    }
 }
 
 void wp_http_init(wp_http_response_cb cb, void *ctx)
@@ -192,7 +245,7 @@ void wp_http_send(wp_http_request_t *req_in)
             try {
                 response = sendTask.get();
             } catch (Exception^ ex) {
-                char *msg = from_pstring(ex->Message);
+                char *msg = describe_exception(ex);
                 if (s_callback)
                     s_callback(req_id, 0, NULL, NULL, 0, NULL, 0, msg, s_callback_ctx);
                 free(msg);
@@ -204,7 +257,7 @@ void wp_http_send(wp_http_request_t *req_in)
             try {
                 buffer = create_task(response->Content->ReadAsBufferAsync()).get();
             } catch (Exception^ ex) {
-                char *msg = from_pstring(ex->Message);
+                char *msg = describe_exception(ex);
                 if (s_callback)
                     s_callback(req_id, 0, NULL, NULL, 0, NULL, 0, msg, s_callback_ctx);
                 free(msg);
@@ -266,7 +319,7 @@ void wp_http_send(wp_http_request_t *req_in)
         }, task_continuation_context::use_arbitrary());
 
     } catch (Exception^ ex) {
-        char *msg = from_pstring(ex->Message);
+        char *msg = describe_exception(ex);
         if (s_callback) {
             s_callback(req->id, 0, NULL, NULL, 0, NULL, 0,
                        msg, s_callback_ctx);

@@ -201,6 +201,10 @@ static int32_t autotest_first_input(int32_t id)
 static void autotest_step(unsigned tick)
 {
     static const struct { unsigned at_tick; const char *action; const char *arg; } script[] = {
+        { 60,   "http",  "https://discord.com/api/v9/gateway" },   /* public, unauthenticated */
+        { 61,   "http",  "https://gateway.discord.gg/" },
+        { 62,   "http",  "https://cdn.discordapp.com/" },
+        { 63,   "http",  "https://www.microsoft.com/" },
         { 190,  "dump",  NULL },          /* ~3 s  */
         { 250,  "press", "Log In" },      /* ~4 s  */
         { 440,  "dump",  NULL },          /* ~7 s  */
@@ -218,6 +222,9 @@ static void autotest_step(unsigned tick)
             fprintf(stderr, "[autotest] tick %u: press \"%s\" -> node %d\n",
                     tick, script[i].arg, (int)id);
             if (id) host_press(id);
+        } else if (strcmp(script[i].action, "http") == 0) {
+            extern void wp_http_selftest(const char *url);
+            wp_http_selftest(script[i].arg);
         } else if (strcmp(script[i].action, "type") == 0) {
             int32_t id = autotest_first_input(view_tree_root());
             fprintf(stderr, "[autotest] tick %u: type \"%s\" into node %d\n",
@@ -230,10 +237,52 @@ static void autotest_step(unsigned tick)
 #define autotest_step(tick) ((void)0)
 #endif
 
+void host_log(const char *msg);
+
+/* Stall detector: if the tick loop stops advancing, say where the host
+   thread is (see elf_log_thread_sample in bionic_loader.c). */
+static volatile LONG g_tick_count;
+static HANDLE g_host_thread_dup;
+
+static DWORD WINAPI stall_watch_proc(LPVOID p)
+{
+    extern void elf_log_thread_sample(HANDLE th, const char *label);
+    LONG last = -1;
+    int reports = 0;
+    (void)p;
+    for (;;) {
+        Sleep(3000);
+        if (g_tick_count == last && g_running) {
+            if (reports < 6) {
+                char lb[200];
+                extern const char *volatile g_bridge_current;
+                extern volatile unsigned g_bridge_current_module, g_bridge_current_method;
+                const char *cur = g_bridge_current;
+                snprintf(lb, sizeof(lb), "[stall] tick loop stuck at tick %ld, inside host call: %s (module %u method %u)",
+                         (long)last, cur ? cur : "none", g_bridge_current_module, g_bridge_current_method);
+                host_log(lb);
+                elf_log_thread_sample(g_host_thread_dup, "host thread");
+                reports++;
+            }
+        } else if (reports) {
+            host_log("[stall] tick loop moving again");
+            reports = 0;
+        }
+        last = g_tick_count;
+    }
+    return 0;
+}
+
 static void run_tick_loop(GuestRuntime *rt)
 {
     g_tick_runtime = rt;
     g_shutdown_event = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
+
+    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                        &g_host_thread_dup, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        HANDLE w = CreateThread(NULL, 0, stall_watch_proc, NULL, 0, NULL);
+        if (w) CloseHandle(w);
+    }
 
     /* Tick on THIS thread, the one that called nativeStart.  On Android
        nativeStart and nativeDispatch come from the same thread, and this
@@ -245,6 +294,7 @@ static void run_tick_loop(GuestRuntime *rt)
             host_events_drain();
             guest_runtime_tick(g_tick_runtime);
             ++s_tick;
+            InterlockedIncrement(&g_tick_count);
             autotest_step(s_tick);
             /* how much is ARM-state recovery costing?  (10 s in, then every minute) */
             if (s_tick == 600 || (s_tick % 3750) == 0) {

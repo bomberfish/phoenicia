@@ -50,6 +50,11 @@ typedef struct {
 static ModuleSlot g_modules[MAX_MODULES];
 static int g_nmodules = 0;
 
+/* What the guest is calling into the host right now (NULL when nothing).
+   Read by the stall detector in host_main.c. */
+const char *volatile g_bridge_current;
+volatile unsigned g_bridge_current_module, g_bridge_current_method;
+
 int bridge_register_module(uint16_t module_id, bridge_module_handler_fn fn, void *ctx)
 {
     int i;
@@ -132,7 +137,9 @@ jobject bridge_invoke(JNIEnv *env, const uint8_t *frame, size_t len)
 
     /* 4 zero bytes = smuggled ops batch */
     if (!frame[0] && !frame[1] && !frame[2] && !frame[3]) {
+        g_bridge_current = "ops batch";
         bridge_apply_ops(env, frame + 4, len - 4);
+        g_bridge_current = NULL;
         return NULL;
     }
 
@@ -159,8 +166,15 @@ jobject bridge_invoke(JNIEnv *env, const uint8_t *frame, size_t len)
 
     /* Module dispatch */
     handler = find_module(h.module, &mctx);
-    if (handler)
-        return handler(env, &h, mctx);
+    if (handler) {
+        jobject r;
+        g_bridge_current = name ? name : "module";
+        g_bridge_current_module = h.module;
+        g_bridge_current_method = h.method;
+        r = handler(env, &h, mctx);
+        g_bridge_current = NULL;
+        return r;
+    }
 
     return NULL;
 }

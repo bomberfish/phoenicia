@@ -25,8 +25,7 @@ typedef struct {
     int64_t delay_ms;
     int active;
 #ifdef _WIN32
-    HANDLE thread;
-    HANDLE cancel_event;
+    HANDLE cancel_event;    /* owned by the timer thread; valid while set here */
 #else
     int cancelled;
 #endif
@@ -75,15 +74,12 @@ static void clear_timer(int32_t id)
     t = find_timer(id);
     if (t) {
 #ifdef _WIN32
-        if (t->cancel_event) {
+        /* Wake the timer thread and forget the slot.  Never wait for the
+           thread here: it needs this lock to finish, so joining it while
+           holding the lock deadlocks the guest's main thread (seen on
+           device as a frozen tick loop inside Timing.clearTimer). */
+        if (t->cancel_event)
             SetEvent(t->cancel_event);
-            if (t->thread) {
-                WaitForSingleObject(t->thread, INFINITE);
-                CloseHandle(t->thread);
-            }
-            CloseHandle(t->cancel_event);
-        }
-        t->thread = NULL;
         t->cancel_event = NULL;
 #else
         t->cancelled = 1;
@@ -94,34 +90,43 @@ static void clear_timer(int32_t id)
 }
 
 #ifdef _WIN32
+typedef struct {
+    int32_t id;
+    int64_t delay_ms;
+    HANDLE  evt;
+} TimerArgs;
+
 static DWORD WINAPI timer_thread_proc(LPVOID param)
 {
-    int32_t id = (int32_t)(intptr_t)param;
-    int64_t delay_ms;
+    TimerArgs *a = (TimerArgs *)param;
     TimerSlot *t;
-    HANDLE evt;
+    int fire = 0;
+    int i;
 
+    if (a->delay_ms > 0)
+        WaitForSingleObjectEx(a->evt, a->delay_ms > 0x7FFFFFFF ? 0x7FFFFFFF : (DWORD)a->delay_ms, FALSE);
+
+    /* Still our slot (same event handle)?  Then the timer was not cleared
+       or replaced, and it fires. */
     TIMING_LOCK();
-    t = find_timer(id);
-    delay_ms = t ? t->delay_ms : 0;
-    evt = t ? t->cancel_event : NULL;
-    TIMING_UNLOCK();
-
-    if (evt && delay_ms > 0) {
-        if (WaitForSingleObjectEx(evt, (DWORD)delay_ms, FALSE) != WAIT_TIMEOUT)
-            return 0;
+    t = NULL;
+    for (i = 0; i < MAX_TIMERS; i++) {
+        if (g_timers[i].active && g_timers[i].cancel_event == a->evt) {
+            t = &g_timers[i];
+            break;
+        }
     }
-
-    TIMING_LOCK();
-    t = find_timer(id);
     if (t) {
         t->active = 0;
-        t->thread = NULL;
+        t->cancel_event = NULL;
+        fire = 1;
     }
     TIMING_UNLOCK();
 
-    if (g_timer_fire_fn)
-        g_timer_fire_fn(id, g_timer_fire_ctx);
+    if (fire && g_timer_fire_fn)
+        g_timer_fire_fn(a->id, g_timer_fire_ctx);
+    CloseHandle(a->evt);
+    free(a);
     return 0;
 }
 #else
@@ -178,9 +183,24 @@ static void set_timer(int32_t id, int64_t delay_ms)
     slot->active = 1;
 
 #ifdef _WIN32
-    slot->cancel_event = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
-    slot->thread = CreateThread(NULL, 0, timer_thread_proc,
-                                (LPVOID)(intptr_t)id, 0, NULL);
+    {
+        TimerArgs *ta = (TimerArgs *)malloc(sizeof(*ta));
+        HANDLE th = NULL;
+        if (ta) {
+            ta->id = id;
+            ta->delay_ms = delay_ms;
+            ta->evt = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
+            slot->cancel_event = ta->evt;
+            th = CreateThread(NULL, 0, timer_thread_proc, ta, 0, NULL);
+        }
+        if (th) {
+            CloseHandle(th);
+        } else {
+            slot->active = 0;
+            slot->cancel_event = NULL;
+            if (ta) { if (ta->evt) CloseHandle(ta->evt); free(ta); }
+        }
+    }
     TIMING_UNLOCK();
 #else
     slot->cancelled = 0;

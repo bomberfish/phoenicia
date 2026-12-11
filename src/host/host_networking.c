@@ -21,6 +21,8 @@
 #include <string.h>
 #include <stdio.h>
 
+extern void host_log(const char *msg);
+
 extern void host_send_event(uint16_t event_id,
                             const uint8_t *args, size_t args_len,
                             const uint8_t *body, size_t body_len);
@@ -565,6 +567,18 @@ static void handle_request(const FrameHdr *hdr)
             }
         }
 
+        /* Log the request line only: never headers or bodies, they carry
+           credentials and tokens. */
+        {
+            char lb[400];
+            const char *q = strchr(req.url, '?');
+            int ulen = q ? (int)(q - req.url) : (int)strlen(req.url);
+            if (ulen > 300) ulen = 300;
+            snprintf(lb, sizeof(lb), "[net] #%d %s %.*s%s (%d headers, %u byte body)",
+                     (int)id, req.method, ulen, req.url, q ? "?..." : "",
+                     req.hdr_count, (unsigned)req.body_len);
+            host_log(lb);
+        }
         wp_http_send(&req);
         /* wp_http_send takes a shallow copy — its async callback
            owns the malloc'd data and calls free_request(). Do NOT
@@ -574,6 +588,8 @@ static void handle_request(const FrameHdr *hdr)
 
     wire_arena_free(&arena);
 }
+
+extern void host_log(const char *msg);
 
 static void handle_cancel(const FrameHdr *hdr)
 {
@@ -636,6 +652,13 @@ static void wp_http_response_handler(int32_t id, int status,
     }
     NET_UNLOCK();
 
+    {
+        char lb[300];
+        snprintf(lb, sizeof(lb), "[net] #%d -> status %d, %u byte body%s%.160s",
+                 (int)id, status, (unsigned)body_len,
+                 error ? ", error: " : "", error ? error : "");
+        host_log(lb);
+    }
     fire_response(id, status, hdr_names, hdr_vals, nhdr, body, body_len, error);
 }
 #endif
