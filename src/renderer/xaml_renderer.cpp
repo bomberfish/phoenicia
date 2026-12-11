@@ -1,0 +1,357 @@
+/*
+ * xaml_renderer.cpp — WP8.1 XAML renderer for the binary-ops view tree.
+ *
+ * Walks the ViewNode tree and creates/updates WP8.1 XAML controls.
+ * Uses u16 prop keys from view_tree.h instead of string property names.
+ *
+ * This file only compiles on WP8.1 (C++/CX). On dev builds, the
+ * stub at the bottom provides no-op implementations.
+ */
+
+#ifdef _WIN32
+
+#include "pch.h"
+#include "xaml_renderer.h"
+#include "view_tree.h"
+#include "host_input_events.h"
+#include "viewkind_map.h"
+
+#include <collection.h>
+#include <string>
+#include <map>
+
+using namespace Windows::UI;
+using namespace Windows::UI::Xaml;
+using namespace Windows::UI::Xaml::Controls;
+using namespace Windows::UI::Xaml::Media;
+using namespace Windows::UI::Xaml::Input;
+using namespace Platform;
+
+/* ---- Internal state ---- */
+
+static Panel^ s_root_panel = nullptr;
+static std::map<int32_t, UIElement^> s_elements;
+
+/* ---- Helpers ---- */
+
+static String^ to_pstr(const char *s)
+{
+    if (!s) return ref new String();
+    size_t len = strlen(s);
+    std::wstring ws(len, L'\0');
+    for (size_t i = 0; i < len; i++)
+        ws[i] = static_cast<wchar_t>(static_cast<unsigned char>(s[i]));
+    return ref new String(ws.c_str());
+}
+
+static SolidColorBrush^ brush_argb(uint32_t argb)
+{
+    Color c;
+    c.A = (argb >> 24) & 0xFF;
+    c.R = (argb >> 16) & 0xFF;
+    c.G = (argb >> 8) & 0xFF;
+    c.B = argb & 0xFF;
+    return ref new SolidColorBrush(c);
+}
+
+/* Apply a text prop (key 499) to a TextBlock if present. */
+static void apply_text_prop(TextBlock^ tb, const ViewNode *node)
+{
+    const char *text = view_tree_node_str(node, PROP_TEXT);
+    if (text)
+        tb->Text = to_pstr(text);
+}
+
+/* Apply color prop (key 129) as Foreground. */
+static void apply_color_prop(Control^ ctl, const ViewNode *node)
+{
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == PROP_COLOR && node->props[i].tag == 3) {
+            ctl->Foreground = brush_argb((uint32_t)node->props[i].v.i32);
+            return;
+        }
+    }
+}
+
+static void apply_color_prop_tb(TextBlock^ tb, const ViewNode *node)
+{
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == PROP_COLOR && node->props[i].tag == 3) {
+            tb->Foreground = brush_argb((uint32_t)node->props[i].v.i32);
+            return;
+        }
+    }
+}
+
+/* Apply background prop (key 90). */
+static void apply_bg_prop(Panel^ panel, const ViewNode *node)
+{
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == PROP_BACKGROUND && node->props[i].tag == 3) {
+            panel->Background = brush_argb((uint32_t)node->props[i].v.i32);
+            return;
+        }
+    }
+}
+
+static void apply_bg_border(Border^ border, const ViewNode *node)
+{
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == PROP_BACKGROUND && node->props[i].tag == 3) {
+            border->Background = brush_argb((uint32_t)node->props[i].v.i32);
+            return;
+        }
+    }
+}
+
+/* Apply font size prop (key 207). */
+static void apply_font_size_tb(TextBlock^ tb, const ViewNode *node)
+{
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == PROP_FONT_SIZE) {
+            if (node->props[i].tag == 5) /* f64 */
+                tb->FontSize = node->props[i].v.f64;
+            else if (node->props[i].tag == 3) /* i32 */
+                tb->FontSize = (double)node->props[i].v.i32;
+            return;
+        }
+    }
+}
+
+/* ---- ViewKind → XAML element factories ---- */
+
+static UIElement^ realize_node(const ViewNode *node);
+
+static void realize_children_into(Panel^ panel, const ViewNode *node)
+{
+    for (int32_t i = 0; i < node->nchildren; i++) {
+        const ViewNode *child = view_tree_get(node->children[i]);
+        if (!child) continue;
+        UIElement^ child_el = realize_node(child);
+        if (child_el)
+            panel->Children->Append(child_el);
+    }
+}
+
+static UIElement^ make_text(const ViewNode *node)
+{
+    auto tb = ref new TextBlock();
+    apply_text_prop(tb, node);
+    apply_color_prop_tb(tb, node);
+    apply_font_size_tb(tb, node);
+    tb->TextWrapping = TextWrapping::Wrap;
+    return tb;
+}
+
+static UIElement^ make_input(const ViewNode *node)
+{
+    bool secure = view_tree_node_bool(node, PROP_SECURE);
+    const char *placeholder = view_tree_node_str(node, PROP_PLACEHOLDER);
+    const char *value = view_tree_node_str(node, PROP_VALUE);
+    bool enabled = true;
+    if (!view_tree_node_bool(node, PROP_ENABLED))
+        enabled = view_tree_node_bool(node, PROP_ENABLED);
+
+    int32_t nid = node->id;
+
+    if (secure) {
+        auto pb = ref new PasswordBox();
+        if (placeholder)
+            pb->PlaceholderText = to_pstr(placeholder);
+        if (value)
+            pb->Password = to_pstr(value);
+
+        pb->PasswordChanged += ref new RoutedEventHandler(
+            [nid](Object^ sender, RoutedEventArgs^) {
+                auto box = dynamic_cast<PasswordBox^>(sender);
+                if (box) {
+                    std::wstring ws(box->Password->Data());
+                    std::string s(ws.begin(), ws.end());
+                    host_input_text_change(nid, s.c_str(), s.size());
+                }
+            });
+        return pb;
+    }
+
+    auto tb = ref new TextBox();
+    if (placeholder)
+        tb->PlaceholderText = to_pstr(placeholder);
+    if (value)
+        tb->Text = to_pstr(value);
+
+    tb->TextChanged += ref new TextChangedEventHandler(
+        [nid](Object^ sender, TextChangedEventArgs^) {
+            auto box = dynamic_cast<TextBox^>(sender);
+            if (box) {
+                std::wstring ws(box->Text->Data());
+                std::string s(ws.begin(), ws.end());
+                host_input_text_change(nid, s.c_str(), s.size());
+            }
+        });
+
+    /* Enter key sends submit */
+    tb->KeyDown += ref new KeyEventHandler(
+        [nid](Object^, Windows::UI::Xaml::Input::KeyRoutedEventArgs^ e) {
+            if (e->Key == Windows::System::VirtualKey::Enter) {
+                host_input_submit(nid);
+                e->Handled = true;
+            }
+        });
+
+    return tb;
+}
+
+static UIElement^ make_view(const ViewNode *node)
+{
+    auto border = ref new Border();
+    auto sp = ref new StackPanel();
+
+    apply_bg_border(border, node);
+    realize_children_into(sp, node);
+    border->Child = sp;
+
+    bool pressable = view_tree_node_bool(node, PROP_PRESSABLE);
+    if (pressable) {
+        int32_t nid = node->id;
+        border->Tapped += ref new TappedEventHandler(
+            [nid](Object^, TappedRoutedEventArgs^ e) {
+                host_press(nid);
+                e->Handled = true;
+            });
+    }
+
+    return border;
+}
+
+static UIElement^ make_scroll(const ViewNode *node)
+{
+    auto sv = ref new ScrollViewer();
+    auto sp = ref new StackPanel();
+
+    realize_children_into(sp, node);
+    sv->Content = sp;
+    sv->VerticalScrollBarVisibility = ScrollBarVisibility::Auto;
+
+    return sv;
+}
+
+static UIElement^ make_stack(const ViewNode *node)
+{
+    auto sp = ref new StackPanel();
+    apply_bg_prop(sp, node);
+    realize_children_into(sp, node);
+    return sp;
+}
+
+static UIElement^ make_navigator(const ViewNode *node)
+{
+    auto sp = ref new StackPanel();
+    realize_children_into(sp, node);
+    return sp;
+}
+
+static UIElement^ make_image(const ViewNode *node)
+{
+    auto img = ref new Image();
+    const char *src = view_tree_node_str(node, PROP_SRC);
+    if (!src)
+        src = view_tree_node_str(node, PROP_URI);
+    if (src) {
+        auto uri = ref new Windows::Foundation::Uri(to_pstr(src));
+        img->Source = ref new Imaging::BitmapImage(uri);
+    }
+    return img;
+}
+
+static UIElement^ make_stub(const ViewNode *node)
+{
+    auto tb = ref new TextBlock();
+    char label[128];
+    snprintf(label, sizeof(label), "[%s #%d]", node->kind, (int)node->id);
+    tb->Text = to_pstr(label);
+    tb->FontSize = 10;
+    tb->Opacity = 0.5;
+    return tb;
+}
+
+/* ---- Main realize dispatch ---- */
+
+static UIElement^ realize_node(const ViewNode *node)
+{
+    if (!node) return nullptr;
+
+    UIElement^ el = nullptr;
+    viewkind_t vk = viewkind_from_string(node->kind);
+
+    switch (vk) {
+    case VK_VIEW:       el = make_view(node); break;
+    case VK_TEXT:        el = make_text(node); break;
+    case VK_STACK:       el = make_stack(node); break;
+    case VK_IMAGE:       el = make_image(node); break;
+    case VK_SCROLL:
+    case VK_HSCROLL:     el = make_scroll(node); break;
+    case VK_NAVIGATOR:   el = make_navigator(node); break;
+    case VK_INPUT:       el = make_input(node); break;
+    case VK_LIST:        el = make_scroll(node); break;
+    case VK_FLOW:        el = make_stack(node); break;
+    case VK_SHEET:
+    case VK_MODAL:       el = make_view(node); break;
+    case VK_SPINNER: {
+        auto pr = ref new ProgressRing();
+        pr->IsActive = true;
+        el = pr;
+        break;
+    }
+    default:             el = make_stub(node); break;
+    }
+
+    if (el)
+        s_elements[node->id] = el;
+
+    return el;
+}
+
+/* ---- Public API ---- */
+
+extern "C" void xaml_renderer_init(void *root_panel)
+{
+    s_root_panel = reinterpret_cast<Panel^>(root_panel);
+    s_elements.clear();
+}
+
+extern "C" void xaml_renderer_update(void)
+{
+    if (!s_root_panel) return;
+
+    int32_t root_id = view_tree_root();
+    if (root_id == 0) return;
+
+    const ViewNode *root = view_tree_get(root_id);
+    if (!root) return;
+
+    s_root_panel->Children->Clear();
+    s_elements.clear();
+
+    UIElement^ root_el = realize_node(root);
+    if (root_el)
+        s_root_panel->Children->Append(root_el);
+}
+
+extern "C" void xaml_renderer_shutdown(void)
+{
+    if (s_root_panel) {
+        s_root_panel->Children->Clear();
+        s_root_panel = nullptr;
+    }
+    s_elements.clear();
+}
+
+#else /* !_WIN32 — dev build stubs */
+
+#include "xaml_renderer.h"
+
+void xaml_renderer_init(void *root_panel)   { (void)root_panel; }
+void xaml_renderer_update(void)             { }
+void xaml_renderer_shutdown(void)           { }
+
+#endif /* _WIN32 */
