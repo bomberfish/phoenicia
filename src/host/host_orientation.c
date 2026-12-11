@@ -7,6 +7,8 @@
 #include "bridge_modules.h"
 #include "wire.h"
 
+#include <stdlib.h>
+
 static jobject orientation_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
     WireWriter w;
@@ -22,8 +24,11 @@ static jobject orientation_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
     ww_u16(&w, 478); /* supported */
     ww_u8(&w, 1);    /* false */
     args = ww_take(&w, &args_len);
-
-    return bridge_make_reply(env, hdr, args, args_len, NULL, 0);
+    {
+        jobject result = bridge_make_reply(env, hdr, args, args_len, NULL, 0);
+        free(args);
+        return result;
+    }
 }
 
 void host_orientation_register(void)
