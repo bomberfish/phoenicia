@@ -1,0 +1,58 @@
+/*
+ * host_input_events.h — Host-to-guest UI input event delivery.
+ *
+ * These send VIEW EVENT frames (not host dispatch events) back to the guest
+ * when the user interacts with the UI — typing in an input field, pressing
+ * a button, or submitting a form.
+ *
+ * View event frames use a different wire format than host dispatch events:
+ *   {u32(0), u8(1), u8(1), i32(node_id), u16(event_key), wire_object(payload)}
+ * This was reverse-engineered from phoenix-qt ui_model.cc::dispatchView().
+ *
+ * Schema keys (from guest_prop_names.inc, verified against phoenix-qt):
+ *   changeText = 576, text = 499, eventCount = 811
+ *   press = 614, submit = 628
+ */
+#ifndef HOST_INPUT_EVENTS_H
+#define HOST_INPUT_EVENTS_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Send a text change event for an input node.
+ *
+ * This mimics the phoenix-qt UiModel::editText flow:
+ * - Increments a per-node event counter
+ * - Dispatches a "changeText" view event with {text, eventCount}
+ *
+ * The guest uses eventCount to reconcile stale updates (e.g. if the
+ * guest pushes a forceValue while the user is typing).
+ */
+void host_input_text_change(int32_t node_id, const char *text, size_t len);
+
+/*
+ * Send a submit event for an input node (e.g. pressing Enter/Return).
+ *
+ * Dispatches a "submit" view event with an empty payload.
+ * The node must have "submit" in its "on" prop array.
+ */
+void host_input_submit(int32_t node_id);
+
+/*
+ * Send a press event for a pressable node (button, link, etc.).
+ *
+ * Dispatches a "press" view event with an empty payload.
+ * The node must have "press" in its "on" prop array.
+ */
+void host_press(int32_t node_id);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HOST_INPUT_EVENTS_H */

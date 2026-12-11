@@ -90,6 +90,45 @@ void host_send_event(uint16_t event_id,
 }
 
 /*
+ * host_enqueue_frame — enqueue a pre-built frame for delivery.
+ *
+ * The frame bytes are copied. Thread-safe.
+ * Used by host_input_events for view-event frames that use
+ * a different wire format (kind=1) than host dispatch events (kind=3).
+ */
+void host_enqueue_frame(const uint8_t *frame, size_t frame_len)
+{
+    QueuedEvent *ev;
+    uint8_t *copy;
+
+    if (!g_runtime || !frame || !frame_len)
+        return;
+
+    copy = (uint8_t *)malloc(frame_len);
+    if (!copy)
+        return;
+    memcpy(copy, frame, frame_len);
+
+    ev = (QueuedEvent *)malloc(sizeof(QueuedEvent));
+    if (!ev) {
+        free(copy);
+        return;
+    }
+    ev->frame = copy;
+    ev->frame_len = frame_len;
+    ev->next = NULL;
+
+    EQ_LOCK();
+    if (g_eq_tail) {
+        g_eq_tail->next = ev;
+        g_eq_tail = ev;
+    } else {
+        g_eq_head = g_eq_tail = ev;
+    }
+    EQ_UNLOCK();
+}
+
+/*
  * host_events_drain — called from the MAIN THREAD only.
  *
  * Atomically detaches the entire queue, then delivers each event

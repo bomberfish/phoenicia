@@ -23,6 +23,11 @@ void host_send_event(uint16_t event_id,
                      const uint8_t *args, size_t args_len,
                      const uint8_t *body, size_t body_len);
 
+/* Enqueue a pre-built frame for delivery. Thread-safe. The frame is copied.
+ * Used by host_input_events for view-event frames (kind=1) which bypass
+ * the kind=3 wire_build_event wrapper. */
+void host_enqueue_frame(const uint8_t *frame, size_t frame_len);
+
 /* Deliver all queued events to the guest. MAIN THREAD ONLY. */
 void host_events_drain(void);
 
