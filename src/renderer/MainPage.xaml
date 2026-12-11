@@ -3,24 +3,30 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="using:WPDiscord"
-    Background="#313338">
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d"
+    Background="#FF1E1F22"
+    Loaded="OnPageLoaded">
 
-    <!-- Root container for the Phoenix view tree -->
-    <Grid x:Name="RootContainer">
-        <!-- The renderer populates this dynamically from ViewKind trees -->
+    <!-- Root container for the Phoenix renderer.
+         The Rust core's view tree gets realized as XAML children of RootPanel.
+         Overlay layers (sheets, modals, banners) go in OverlayPanel on top. -->
+    <Grid>
+        <Grid x:Name="RootPanel" />
+        <Grid x:Name="OverlayPanel" />
 
-        <!-- Loading overlay shown until Phoenix engine initializes -->
-        <Grid x:Name="LoadingOverlay" Background="#313338">
-            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
-                <ProgressRing x:Name="LoadingRing" IsActive="True"
-                              Width="48" Height="48"
-                              Foreground="#5865F2" />
-                <TextBlock Text="Loading Discord..."
-                           Foreground="#B5BAC1"
-                           FontSize="16"
-                           Margin="0,16,0,0"
-                           HorizontalAlignment="Center" />
-            </StackPanel>
-        </Grid>
+        <!-- Loading indicator shown until the core produces its first view tree -->
+        <StackPanel x:Name="LoadingPanel"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center">
+            <ProgressRing IsActive="True" Width="40" Height="40"
+                          Foreground="#FF5865F2" />
+            <TextBlock Text="Loading..."
+                       Foreground="#FFB5BAC1"
+                       FontSize="14"
+                       HorizontalAlignment="Center"
+                       Margin="0,12,0,0" />
+        </StackPanel>
     </Grid>
 </Page>

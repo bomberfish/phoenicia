@@ -1,44 +1,60 @@
 #include "pch.h"
 #include "MainPage.xaml.h"
 #include "renderer.h"
+#include "xaml_bridge.h"
 
 using namespace WPDiscord;
-using namespace Platform;
 using namespace Windows::UI::Core;
 using namespace Windows::UI::Xaml;
 using namespace Windows::UI::Xaml::Controls;
+using namespace Platform;
 
 MainPage::MainPage()
+    : m_initialized(false)
 {
     InitializeComponent();
-    renderer_set_root(RootContainer);
 }
 
-void MainPage::OnPhoenixReady()
+void MainPage::OnPageLoaded(Object^ sender, RoutedEventArgs^ e)
 {
+    if (m_initialized) return;
+
+    PhoenixRenderer::XamlBridge::Init(RootPanel);
+    renderer_init();
+    m_initialized = true;
+}
+
+void MainPage::UpdateViewTree(const char *json, int len)
+{
+    if (!m_initialized) return;
+
     Dispatcher->RunAsync(CoreDispatcherPriority::Normal,
-        ref new DispatchedHandler([this]() {
-            LoadingOverlay->Visibility = Windows::UI::Xaml::Visibility::Collapsed;
+        ref new DispatchedHandler([this, json, len]() {
+            HideLoadingPanel();
+
+            renderer_result_t result = renderer_update(json, len);
+            if (result != RENDERER_OK) {
+                ShowError("Failed to render view tree");
+            }
         }));
 }
 
-void MainPage::UpdateViewTree(String^ viewTreeJson)
+void MainPage::HideLoadingPanel()
 {
-    Dispatcher->RunAsync(CoreDispatcherPriority::Normal,
-        ref new DispatchedHandler([this, viewTreeJson]() {
-            ApplyViewTree(viewTreeJson);
-        }));
+    if (LoadingPanel->Visibility == Visibility::Visible)
+        LoadingPanel->Visibility = Visibility::Collapsed;
 }
 
-void MainPage::ApplyViewTree(String^ json)
+void MainPage::ShowError(String^ message)
 {
-    /* Convert Platform::String to UTF-8 for the C renderer */
-    const wchar_t* wstr = json->Data();
-    int len = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, NULL, 0, NULL, NULL);
-    char* utf8 = (char*)malloc(len);
-    WideCharToMultiByte(CP_UTF8, 0, wstr, -1, utf8, len, NULL, NULL);
+    auto tb = ref new TextBlock();
+    tb->Text = message;
+    tb->Foreground = PhoenixRenderer::BrushFromARGB(0xFFED4245);
+    tb->FontSize = 14;
+    tb->HorizontalAlignment = HorizontalAlignment::Center;
+    tb->VerticalAlignment = VerticalAlignment::Bottom;
+    tb->Margin = Thickness(0, 0, 0, 20);
 
-    renderer_update(utf8);
-
-    free(utf8);
+    OverlayPanel->Children->Clear();
+    OverlayPanel->Children->Append(tb);
 }

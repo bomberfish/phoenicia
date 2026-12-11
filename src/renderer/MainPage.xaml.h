@@ -9,10 +9,14 @@ namespace WPDiscord
     public:
         MainPage();
 
-        void OnPhoenixReady();
-        void UpdateViewTree(Platform::String^ viewTreeJson);
+    internal:
+        void UpdateViewTree(const char *json, int len);
 
     private:
-        void ApplyViewTree(Platform::String^ json);
+        void OnPageLoaded(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
+        void HideLoadingPanel();
+        void ShowError(Platform::String^ message);
+
+        bool m_initialized;
     };
 }
