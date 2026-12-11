@@ -14,21 +14,7 @@
 #include <stdint.h>
 #include <unistd.h>
 
-/* ---- host_websocket.c public API (no header yet) ---- */
-extern void host_websocket_set_ops(
-    int  (*open_fn)(int32_t id, const char *url, size_t url_len,
-                    const char *origin, size_t origin_len, void *ctx),
-    void (*close_fn)(int32_t id, int32_t code, void *ctx),
-    void (*send_binary_fn)(int32_t id, const uint8_t *data, size_t len, void *ctx),
-    void (*send_text_fn)(int32_t id, const uint8_t *data, size_t len, void *ctx),
-    void *ctx);
-
-extern void host_websocket_event_open(int32_t id);
-extern void host_websocket_event_text(int32_t id, const uint8_t *data, size_t len);
-extern void host_websocket_event_binary(int32_t id, const uint8_t *data, size_t len);
-extern void host_websocket_event_close(int32_t id, int32_t code,
-                                       const char *reason, size_t reason_len);
-extern void host_websocket_event_error(int32_t id, const char *message);
+#include "host_websocket.h"
 
 #define MAX_WS_CONNS 4
 #define RECV_BUF_SIZE (256 * 1024)
