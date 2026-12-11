@@ -46,3 +46,6 @@ void App::OnSuspending(Object^ sender, SuspendingEventArgs^ e)
     phoenix_host_request_shutdown();
     deferral->Complete();
 }
+
+#define DISABLE_XAML_GENERATED_MAIN
+#include "App.g.hpp"

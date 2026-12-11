@@ -76,6 +76,10 @@
       <SubType>Designer</SubType>
     </ApplicationDefinition>
     <AppxManifest Include="Package.appxmanifest" />
+    <Image Include="Assets\StoreLogo.png" />
+    <Image Include="Assets\SmallLogo.png" />
+    <Image Include="Assets\Logo.png" />
+    <Image Include="Assets\SplashScreen.png" />
   </ItemGroup>
 
   <!-- C++/CX entry point for WP8.1 (provides int main(Array<String^>^)) -->
@@ -354,12 +358,4 @@
   </ItemGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
-
-  <!-- XAML codegen output: MSBuild generates and compiles these but does not
-       auto-link them without explicit ClCompile entries in the project. -->
-  <ItemGroup>
-    <ClCompile Include="$(MSBuildProjectDirectory)\Generated Files\XamlTypeInfo.g.cpp" />
-    <ClCompile Include="$(MSBuildProjectDirectory)\Generated Files\XamlTypeInfo.Impl.g.cpp" />
-    <ClCompile Include="$(MSBuildProjectDirectory)\Generated Files\XamlLibMetadataProvider.g.cpp" />
-  </ItemGroup>
 </Project>

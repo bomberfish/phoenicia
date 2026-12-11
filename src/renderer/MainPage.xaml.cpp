@@ -41,8 +41,8 @@ void MainPage::UpdateViewTree(const char *json, int len)
 
 void MainPage::HideLoadingPanel()
 {
-    if (LoadingPanel->Visibility == Visibility::Visible)
-        LoadingPanel->Visibility = Visibility::Collapsed;
+    if (LoadingPanel->Visibility == Windows::UI::Xaml::Visibility::Visible)
+        LoadingPanel->Visibility = Windows::UI::Xaml::Visibility::Collapsed;
 }
 
 void MainPage::ShowError(String^ message)
@@ -51,10 +51,12 @@ void MainPage::ShowError(String^ message)
     tb->Text = message;
     tb->Foreground = PhoenixRenderer::BrushFromARGB(0xFFED4245);
     tb->FontSize = 14;
-    tb->HorizontalAlignment = HorizontalAlignment::Center;
-    tb->VerticalAlignment = VerticalAlignment::Bottom;
+    tb->HorizontalAlignment = Windows::UI::Xaml::HorizontalAlignment::Center;
+    tb->VerticalAlignment = Windows::UI::Xaml::VerticalAlignment::Bottom;
     tb->Margin = Thickness(0, 0, 0, 20);
 
     OverlayPanel->Children->Clear();
     OverlayPanel->Children->Append(tb);
 }
+
+#include "src\renderer\MainPage.g.hpp"
