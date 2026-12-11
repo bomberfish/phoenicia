@@ -12,6 +12,7 @@
 
 static jobject uimanager_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
+    (void)env;
     (void)ctx;
 
     switch (hdr->method) {

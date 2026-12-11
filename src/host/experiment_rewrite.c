@@ -408,8 +408,8 @@ int experiment_rewrite_ready(const char *body, size_t body_len,
 {
     const char *end = body + body_len;
     const char *p, *d_val, *d_start, *d_end;
-    const char *exp_key, *exp_val, *exp_end;
-    const char *apex_key, *apex_val, *apex_end;
+    const char *exp_val, *exp_end;
+    const char *apex_val, *apex_end;
     Buf result;
     int changed = 0;
 

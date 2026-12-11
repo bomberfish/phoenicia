@@ -17,6 +17,8 @@
 #include "dev_websocket.h"
 #endif
 
+#include "mock_guest.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -204,14 +206,18 @@ static void run_tick_loop(GuestRuntime *rt)
 int phoenix_host_main(const char *so_path)
 {
     GuestRuntime *rt;
+    int mock_mode = (so_path && strcmp(so_path, "--mock") == 0);
 
-    if (!so_path || !so_path[0]) {
+    if (!mock_mode && (!so_path || !so_path[0])) {
         fprintf(stderr, "[host] ERROR: no .so path\n");
         return -1;
     }
 
     fprintf(stderr, "[host] --- Phoenix host starting ---\n");
-    fprintf(stderr, "[host] guest library: %s\n", so_path);
+    if (mock_mode)
+        fprintf(stderr, "[host] mode: MOCK GUEST\n");
+    else
+        fprintf(stderr, "[host] guest library: %s\n", so_path);
 
     /* 1. Initialize view tree and bridge frame dispatcher */
     view_tree_init();
@@ -232,18 +238,31 @@ int phoenix_host_main(const char *so_path)
     fprintf(stderr, "[host] dev_websocket_init OK\n");
 #endif
 
-    /* 4. Create guest runtime */
+    /* 4. Set up ops delivery */
+    bridge_set_apply_sink(apply_ops_sink, NULL);
+
+    if (mock_mode) {
+        /* Run mock guest (no .so, no tick loop) */
+        mock_guest_run(apply_ops_sink, NULL);
+        fprintf(stderr, "\n[host] View tree after mock:\n");
+        view_tree_dump(stderr);
+        view_tree_destroy();
+        fprintf(stderr, "[host] --- Phoenix host stopped ---\n");
+        return 0;
+    }
+
+    /* 5. Create guest runtime */
     rt = guest_runtime_create();
     if (!rt) {
         fprintf(stderr, "[host] ERROR: guest_runtime_create failed\n");
         return -1;
     }
 
-    /* 5. Connect event delivery to guest */
+    /* 6. Connect event delivery to guest */
     host_events_set_runtime(rt);
     fprintf(stderr, "[host] host_events_set_runtime OK\n");
 
-    /* 6. Load .so, run JNI_OnLoad, nativeCreateLinked, nativeStart */
+    /* 7. Load .so, run JNI_OnLoad, nativeCreateLinked, nativeStart */
     if (guest_runtime_start(rt, so_path, apply_ops_sink, NULL) != 0) {
         fprintf(stderr, "[host] ERROR: guest_runtime_start failed\n");
         guest_runtime_destroy(rt);
@@ -252,16 +271,16 @@ int phoenix_host_main(const char *so_path)
     fprintf(stderr, "[host] guest started, handle=%ld\n",
             (long)guest_runtime_handle(rt));
 
-    /* 7. Fire initial lifecycle events */
+    /* 8. Fire initial lifecycle events */
     fire_initial_events();
     fprintf(stderr, "[host] initial events fired\n");
 
-    /* 8. Enter tick loop (blocks until shutdown) */
+    /* 9. Enter tick loop (blocks until shutdown) */
     g_running = 1;
     fprintf(stderr, "[host] entering tick loop\n");
     run_tick_loop(rt);
 
-    /* 9. Shutdown */
+    /* 10. Shutdown */
     fprintf(stderr, "[host] shutting down...\n");
     view_tree_dump(stderr);
     host_events_set_runtime(NULL);

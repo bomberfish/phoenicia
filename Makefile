@@ -2,7 +2,7 @@
 # Builds the host layer for testing. The ARM .so is not loaded on x86/arm64 dev hosts.
 
 CC = cc
-CFLAGS = -Wall -Wextra -std=c99 -g -Isrc/bridge -Isrc/host -Isrc/renderer -Isrc/platform -D_POSIX_C_SOURCE=200809L
+CFLAGS = -Wall -Wextra -std=c99 -g -Isrc/bridge -Isrc/host -Isrc/renderer -Isrc/platform -Isrc/test -D_POSIX_C_SOURCE=200809L
 LDFLAGS = -ldl -lpthread -lcurl
 
 BRIDGE_SRC = \
@@ -36,9 +36,12 @@ RENDERER_SRC = \
 PLATFORM_SRC = \
 	src/platform/dev_websocket.c
 
+TEST_SRC = \
+	src/test/mock_guest.c
+
 MAIN_SRC = src/main.c
 
-ALL_SRC = $(BRIDGE_SRC) $(HOST_SRC) $(RENDERER_SRC) $(PLATFORM_SRC) $(MAIN_SRC)
+ALL_SRC = $(BRIDGE_SRC) $(HOST_SRC) $(RENDERER_SRC) $(PLATFORM_SRC) $(TEST_SRC) $(MAIN_SRC)
 OBJ = $(ALL_SRC:.c=.o)
 
 TARGET = wp-discord
