@@ -2,7 +2,7 @@
 
 #include "MainPage.g.h"
 
-namespace WPDiscord
+namespace Phoenicia
 {
     public ref class MainPage sealed
     {

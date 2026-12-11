@@ -2,7 +2,7 @@
 
 #include "App.g.h"
 
-namespace WPDiscord
+namespace Phoenicia
 {
     ref class App sealed
     {

@@ -13,7 +13,7 @@
 
   <PropertyGroup Label="Globals">
     <ProjectGuid>{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}</ProjectGuid>
-    <RootNamespace>WPDiscord</RootNamespace>
+    <RootNamespace>Phoenicia</RootNamespace>
     <DefaultLanguage>en-US</DefaultLanguage>
     <MinimumVisualStudioVersion>12.0</MinimumVisualStudioVersion>
     <AppContainerApplication>true</AppContainerApplication>
@@ -64,18 +64,18 @@
     </Link>
   </ItemDefinitionGroup>
 
-  <!-- App scaffolding (C++/CX) -->
+  <!-- App scaffolding (C++/CX) — files at project root for WP8.1 XAML compiler -->
   <ItemGroup>
-    <ClCompile Include="src\app\pch.cpp">
+    <ClCompile Include="pch.cpp">
       <PrecompiledHeader>Create</PrecompiledHeader>
     </ClCompile>
-    <ClCompile Include="src\app\App.xaml.cpp" />
-    <ClInclude Include="src\app\pch.h" />
-    <ClInclude Include="src\app\App.xaml.h" />
-    <ApplicationDefinition Include="src\app\App.xaml">
+    <ClCompile Include="App.xaml.cpp" />
+    <ClInclude Include="pch.h" />
+    <ClInclude Include="App.xaml.h" />
+    <ApplicationDefinition Include="App.xaml">
       <SubType>Designer</SubType>
     </ApplicationDefinition>
-    <AppxManifest Include="src\app\Package.appxmanifest" />
+    <AppxManifest Include="Package.appxmanifest" />
   </ItemGroup>
 
   <!-- Entry point (C) -->
@@ -263,6 +263,12 @@
     <ClInclude Include="src\shim\bionic_loader.h" />
     <ClInclude Include="src\shim\bionic_symbols.h" />
     <ClInclude Include="src\shim\bionic_types.h" />
+    <ClCompile Include="src\shim\bionic_libc_ext.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClInclude Include="src\shim\bionic_libc_ext.h" />
   </ItemGroup>
 
   <!-- XAML renderer (C for tree, C++/CX for XAML) -->

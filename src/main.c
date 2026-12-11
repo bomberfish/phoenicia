@@ -1,6 +1,6 @@
 /*
  * main.c — Dev-build entry point for Phoenix host.
- * Usage: wp-discord <path-to-liblibdiscord_wasm_host.so>
+ * Usage: phoenicia <path-to-liblibdiscord_wasm_host.so>
  */
 #include "host/host_main.h"
 

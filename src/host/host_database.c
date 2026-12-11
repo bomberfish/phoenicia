@@ -92,7 +92,7 @@ static void ensure_base_path(void)
         char app_data[PATH_MAX_LEN];
         if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, app_data))) {
             snprintf(s_db_base_path, sizeof(s_db_base_path),
-                     "%s\\WPDiscord\\db", app_data);
+                     "%s\\Phoenicia\\db", app_data);
         } else {
             strncpy(s_db_base_path, ".\\db", sizeof(s_db_base_path));
         }

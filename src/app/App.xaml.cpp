@@ -5,7 +5,7 @@
 #include "../shim/bionic_loader.h"
 #include "../host/host_registry.h"
 
-using namespace WPDiscord;
+using namespace Phoenicia;
 using namespace Platform;
 using namespace Windows::ApplicationModel;
 using namespace Windows::ApplicationModel::Activation;

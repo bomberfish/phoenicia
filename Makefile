@@ -1,4 +1,4 @@
-# WP Discord — dev build (macOS/Linux)
+# Phoenicia — dev build (macOS/Linux)
 # Builds the host layer for testing. The ARM .so is not loaded on x86/arm64 dev hosts.
 
 CC = cc
@@ -46,7 +46,7 @@ MAIN_SRC = src/main.c
 ALL_SRC = $(BRIDGE_SRC) $(HOST_SRC) $(RENDERER_SRC) $(PLATFORM_SRC) $(TEST_SRC) $(MAIN_SRC)
 OBJ = $(ALL_SRC:.c=.o)
 
-TARGET = wp-discord
+TARGET = phoenicia
 
 .PHONY: all clean
 

@@ -490,7 +490,7 @@ static void build_chat_tree(OpsBuf *ops)
     ops_create_text(ops, 112, "text", "What's up?");
     ops_create_empty(ops, 120, "view");
     ops_create_text(ops, 121, "text", "Alice");
-    ops_create_text(ops, 122, "text", "Working on the WP Discord client :)");
+    ops_create_text(ops, 122, "text", "Working on the Phoenicia client :)");
 
     /* Compose box with placeholder */
     ops_create_begin(ops, 40, "input", 1);

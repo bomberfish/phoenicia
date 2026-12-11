@@ -3,7 +3,7 @@
          xmlns:m2="http://schemas.microsoft.com/appx/2013/manifest"
          xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest">
 
-  <Identity Name="WPDiscord" Publisher="CN=Developer" Version="1.0.0.0" />
+  <Identity Name="Phoenicia" Publisher="CN=Developer" Version="1.0.0.0" />
 
   <mp:PhoneIdentity PhoneProductId="a1b2c3d4-e5f6-7890-abcd-ef1234567890"
                      PhonePublisherId="00000000-0000-0000-0000-000000000000" />
@@ -26,7 +26,7 @@
   <Applications>
     <Application Id="App"
                  Executable="$targetnametoken$.exe"
-                 EntryPoint="WPDiscord.App">
+                 EntryPoint="Phoenicia.App">
       <m2:VisualElements
           DisplayName="Discord"
           Square150x150Logo="Assets\Logo.png"

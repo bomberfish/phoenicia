@@ -3,7 +3,7 @@
 #include "renderer.h"
 #include "xaml_bridge.h"
 
-using namespace WPDiscord;
+using namespace Phoenicia;
 using namespace Windows::UI::Core;
 using namespace Windows::UI::Xaml;
 using namespace Windows::UI::Xaml::Controls;
