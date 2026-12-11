@@ -147,6 +147,7 @@ void ww_u16(WireWriter *w, uint16_t v);
 void ww_i32(WireWriter *w, int32_t v);
 void ww_i64(WireWriter *w, int64_t v);
 void ww_f64(WireWriter *w, double v);
+void ww_real(WireWriter *w, double v);   /* tagged value: u8(5) + f64 */
 void ww_object(WireWriter *w, int32_t count);
 void ww_integer(WireWriter *w, int32_t v);
 void ww_long_integer(WireWriter *w, int64_t v);

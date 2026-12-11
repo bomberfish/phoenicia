@@ -1,7 +1,8 @@
 /*
  * xaml_renderer.cpp — WP8.1 XAML renderer for the binary-ops view tree.
  *
- * Walks the ViewNode tree and creates/updates WP8.1 XAML controls.
+ * Keeps one XAML element per view-tree node and updates it in place
+ * (incremental: see "Retained elements" below).
  * Uses u16 prop keys from view_tree.h instead of string property names.
  *
  * This file only compiles on WP8.1 (C++/CX). On dev builds, the
@@ -9,6 +10,7 @@
  */
 
 #include "pch.h"
+/* #define XAML_SELFTEST 1 */   /* drives the sign-in form by itself: see below */   /* drive the sign-in form by itself: see below */
 
 #ifdef _WIN32
 #include "xaml_renderer.h"
@@ -20,6 +22,7 @@
 #include <collection.h>
 #include <string>
 #include <map>
+#include <vector>
 
 using namespace Windows::UI;
 using namespace Windows::UI::Xaml;
@@ -31,7 +34,6 @@ using namespace Platform;
 /* ---- Internal state ---- */
 
 static Panel^ s_root_panel = nullptr;
-static std::map<int32_t, UIElement^> s_elements;
 
 /* ---- Helpers ---- */
 
@@ -95,68 +97,6 @@ static SolidColorBrush^ color_from_prop(const VtProp *p)
     return nullptr;
 }
 
-/* Apply a text prop (key 499) to a TextBlock if present. */
-static void apply_text_prop(TextBlock^ tb, const ViewNode *node)
-{
-    const char *text = view_tree_node_str(node, PROP_TEXT);
-    if (text)
-        tb->Text = to_pstr(text);
-}
-
-static void apply_color_prop(Control^ ctl, const ViewNode *node)
-{
-    for (int32_t i = 0; i < node->prop_count; i++) {
-        if (node->props[i].key == PROP_COLOR) {
-            auto b = color_from_prop(&node->props[i]);
-            if (b) { ctl->Foreground = b; return; }
-        }
-    }
-}
-
-static void apply_color_prop_tb(TextBlock^ tb, const ViewNode *node)
-{
-    for (int32_t i = 0; i < node->prop_count; i++) {
-        if (node->props[i].key == PROP_COLOR) {
-            auto b = color_from_prop(&node->props[i]);
-            if (b) { tb->Foreground = b; return; }
-        }
-    }
-}
-
-static void apply_bg_prop(Panel^ panel, const ViewNode *node)
-{
-    for (int32_t i = 0; i < node->prop_count; i++) {
-        if (node->props[i].key == PROP_BACKGROUND) {
-            auto b = color_from_prop(&node->props[i]);
-            if (b) { panel->Background = b; return; }
-        }
-    }
-}
-
-static void apply_bg_border(Border^ border, const ViewNode *node)
-{
-    for (int32_t i = 0; i < node->prop_count; i++) {
-        if (node->props[i].key == PROP_BACKGROUND) {
-            auto b = color_from_prop(&node->props[i]);
-            if (b) { border->Background = b; return; }
-        }
-    }
-}
-
-/* Apply font size prop (key 207). */
-static void apply_font_size_tb(TextBlock^ tb, const ViewNode *node)
-{
-    for (int32_t i = 0; i < node->prop_count; i++) {
-        if (node->props[i].key == PROP_FONT_SIZE) {
-            if (node->props[i].tag == WV_F64) /* f64 */
-                tb->FontSize = node->props[i].v.f64;
-            else if (node->props[i].tag == WV_I32) /* i32 */
-                tb->FontSize = (double)node->props[i].v.i32;
-            return;
-        }
-    }
-}
-
 /* Prop keys the real guest uses that view_tree.h has no name for yet
    (indices into guest_prop_names.inc). */
 #define RK_ALIGN          63
@@ -187,229 +127,96 @@ static bool prop_is(const ViewNode *node, uint16_t key, const char *value)
     const char *s = view_tree_node_str(node, key);
     return s && strcmp(s, value) == 0;
 }
+/* ---- Retained elements ----
+ *
+ * The renderer is incremental.  Every view-tree node keeps the XAML element
+ * that was made for it when the guest CREATEd it; later renders only touch
+ * what changed:
+ *
+ *   CREATE              -> a new element (the node's "gen" is new)
+ *   UPDATE              -> props re-applied to the SAME element (props_rev)
+ *   CHILDREN/CHILDEDITS -> existing child elements added to / removed from /
+ *                          reordered in the parent's panel (children_rev)
+ *   DELETE              -> the element is taken out and forgotten
+ *   FOCUS               -> Focus() on the node's control
+ *
+ * The invariant that matters most: an element is never destroyed, replaced
+ * or re-parented because one of its props (or a prop of anything else)
+ * changed.  A TextBox the user is typing into stays where it is, keeps the
+ * focus and keeps the on-screen keyboard up.
+ */
 
-/* ---- ViewKind → XAML element factories ---- */
+struct Realized {
+    UIElement^ el;          /* the node's element: what its parent places */
+    Panel^     container;   /* where its children go; null for a leaf */
+    Panel^     parent;      /* the panel currently holding el, or null */
+    Control^   input;       /* input: the TextBox/PasswordBox inside el */
+    viewkind_t vk;
+    bool       secure;      /* input: it is a PasswordBox */
+    uint32_t   gen;
+    uint32_t   props_rev;
+    uint32_t   children_rev;
+    std::vector<int32_t> placed;   /* ids of the children in container, in order */
+};
 
-static UIElement^ realize_node(const ViewNode *node);
+struct Kid {
+    int32_t         id;
+    const ViewNode *node;
+    UIElement^      el;
+    viewkind_t      vk;
+};
 
-static double get_gap(const ViewNode *node)
-{
-    for (int32_t i = 0; i < node->prop_count; i++) {
-        if (node->props[i].key == PROP_GAP) {
-            if (node->props[i].tag == WV_F64) return node->props[i].v.f64;
-            if (node->props[i].tag == WV_I32) return (double)node->props[i].v.i32;
-        }
-    }
-    return 0;
-}
+static std::map<int32_t, Realized> s_nodes;
+static int32_t s_root_id = 0;
 
-static void realize_children_into(Panel^ panel, const ViewNode *node)
-{
-    for (int32_t i = 0; i < node->nchildren; i++) {
-        const ViewNode *child = view_tree_get(node->children[i]);
-        if (!child) continue;
-        UIElement^ child_el = realize_node(child);
-        if (child_el)
-            panel->Children->Append(child_el);
-    }
-}
-
-static void realize_children_gap(StackPanel^ sp, const ViewNode *node, double gap)
-{
-    bool is_horiz = (sp->Orientation == Orientation::Horizontal);
-    int added = 0;
-    for (int32_t i = 0; i < node->nchildren; i++) {
-        const ViewNode *child = view_tree_get(node->children[i]);
-        if (!child) continue;
-        UIElement^ child_el = realize_node(child);
-        if (!child_el) continue;
-        if (gap > 0 && added > 0) {
-            auto fe = dynamic_cast<FrameworkElement^>(child_el);
-            if (fe) {
-                Thickness m = fe->Margin;
-                if (is_horiz) m.Left += gap;
-                else m.Top += gap;
-                fe->Margin = m;
-            }
-        }
-        sp->Children->Append(child_el);
-        added++;
-    }
-}
-
-static UIElement^ make_text(const ViewNode *node)
-{
-    auto tb = ref new TextBlock();
-    apply_text_prop(tb, node);
-    apply_color_prop_tb(tb, node);
-    apply_font_size_tb(tb, node);
-    tb->TextWrapping = TextWrapping::Wrap;
-    if (prop_is(node, RK_TEXT_ALIGN, "center")) {
-        tb->TextAlignment = TextAlignment::Center;
-        tb->HorizontalAlignment = HorizontalAlignment::Center;
-    }
-    if (prop_is(node, RK_TEXT_TRANSFORM, "uppercase")) {
-        std::wstring up(tb->Text->Data());
-        for (size_t ci = 0; ci < up.size(); ci++) up[ci] = towupper(up[ci]);
-        tb->Text = ref new String(up.c_str());
-    }
-    {
-        double v;
-        if (prop_number(node, PROP_FONT_SIZE, &v) && v > 0) tb->FontSize = v;
-        if (prop_number(node, RK_MAX_WIDTH, &v) && v > 0) tb->MaxWidth = v;
-        if (prop_number(node, PROP_MAX_LINES, &v) && v > 0) tb->MaxLines = (int)v;
-        if (prop_number(node, PROP_FONT_WEIGHT, &v)) {
-            if (v >= 700) tb->FontWeight = Windows::UI::Text::FontWeights::Bold;
-            else if (v >= 500) tb->FontWeight = Windows::UI::Text::FontWeights::SemiBold;
-        }
-    }
-
-    for (int32_t i = 0; i < node->prop_count; i++) {
-        if (node->props[i].key == PROP_MAX_LINES && node->props[i].tag == WV_I32) {
-            tb->MaxLines = node->props[i].v.i32;
-        } else if (node->props[i].key == PROP_FONT_WEIGHT && node->props[i].tag == WV_I32) {
-            int32_t w = node->props[i].v.i32;
-            if (w >= 700)
-                tb->FontWeight = Windows::UI::Text::FontWeights::Bold;
-            else if (w >= 500)
-                tb->FontWeight = Windows::UI::Text::FontWeights::SemiBold;
-        } else if (node->props[i].key == PROP_OPACITY) {
-            double op = (node->props[i].tag == WV_F64) ? node->props[i].v.f64
-                      : (node->props[i].tag == WV_I32) ? (double)node->props[i].v.i32
-                      : 1.0;
-            tb->Opacity = op;
-        }
-    }
-
-    return tb;
-}
-
-/* ---- Text inputs ----
- * The tree is rebuilt from scratch on every render, but an input control
- * must survive that: recreating a TextBox drops the focus, closes the
- * on-screen keyboard and loses the caret.  So input controls are kept per
- * node id and moved into the new tree.  s_setting_text suppresses the
- * change handlers while the host itself writes into a control. */
-static std::map<int32_t, Control^> s_inputs;
+/* What the guest knows (or itself asked) each input to contain.  A change
+   event whose text equals this is not the user's doing and is not sent. */
+static std::map<int32_t, std::wstring> s_known_text;
 static bool s_setting_text = false;
+
+static int s_stat_created, s_stat_updated, s_stat_relaid, s_stat_removed;
 
 extern "C" void host_log(const char *msg);
 
-/* Each input control lives in a wrapper Border made for the current tree.
-   The wrapper of the previous tree is remembered so the control can be
-   taken out of it explicitly: once a tree is no longer on screen XAML
-   does not report parents any more, so looking the old parent up fails
-   (and adding the control elsewhere then throws). */
-static std::map<int32_t, Border^> s_input_wrappers;
-
-static UIElement^ wrap_input(int32_t nid, Control^ ctl)
+static bool is_flow_kind(viewkind_t vk)
 {
-    auto old = s_input_wrappers.find(nid);
-    if (old != s_input_wrappers.end())
-        old->second->Child = nullptr;
-    auto wrapper = ref new Border();
-    wrapper->Child = ctl;
-    s_input_wrappers[nid] = wrapper;
-    return wrapper;
+    return vk == PVK_VIEW || vk == PVK_SHEET || vk == PVK_MODAL || vk == PVK_BANNER;
 }
 
-/* The text the guest wants shown, if it insists on one (forceValue newer
-   than the user's last edit), else NULL. */
-static const char *forced_text(const ViewNode *node)
+static bool is_layer_kind(viewkind_t vk)
 {
-    const ForceValue *fv = view_tree_node_force_value(node);
-    if (fv && fv->text && fv->event_count >= (int64_t)host_input_get_event_count(node->id))
-        return fv->text;
-    return NULL;
+    return vk == PVK_STACK || vk == PVK_FLOW;
 }
 
-static void sync_input(Control^ ctl, const ViewNode *node, bool fresh)
+static bool is_scroll_kind(viewkind_t vk)
 {
-    const char *want = forced_text(node);
-    if (!want && fresh) want = view_tree_node_str(node, PROP_VALUE);
-    if (!want) return;
-    String^ w = to_pstr(want);
-    s_setting_text = true;
-    auto pb = dynamic_cast<PasswordBox^>(ctl);
-    auto tb = dynamic_cast<TextBox^>(ctl);
-    if (pb && String::CompareOrdinal(pb->Password, w) != 0) pb->Password = w;
-    if (tb && String::CompareOrdinal(tb->Text, w) != 0) {
-        tb->Text = w;
-        tb->SelectionStart = w->Length();
-    }
-    s_setting_text = false;
+    return vk == PVK_SCROLL || vk == PVK_HSCROLL || vk == PVK_LIST;
 }
 
-static UIElement^ make_input(const ViewNode *node)
+static bool is_text_kind(viewkind_t vk)
 {
-    bool secure = view_tree_node_bool(node, PROP_SECURE);
-    const char *placeholder = view_tree_node_str(node, PROP_PLACEHOLDER);
-    int32_t nid = node->id;
+    return vk == PVK_TEXT || vk == PVK_MARKUP;
+}
 
-    auto found = s_inputs.find(nid);
-    if (found != s_inputs.end()) {
-        Control^ old = found->second;
-        bool was_secure = dynamic_cast<PasswordBox^>(old) != nullptr;
-        if (was_secure == secure) {
-            sync_input(old, node, false);
-            return wrap_input(nid, old);
-        }
-        s_inputs.erase(found);
-    }
+static SolidColorBrush^ prop_brush(const ViewNode *node, uint16_t key)
+{
+    for (int32_t i = 0; i < node->prop_count; i++)
+        if (node->props[i].key == key)
+            return color_from_prop(&node->props[i]);
+    return nullptr;
+}
 
-    Control^ ctl;
-    if (secure) {
-        auto pb = ref new PasswordBox();
-        if (placeholder) pb->PlaceholderText = to_pstr(placeholder);
-        pb->PasswordChanged += ref new RoutedEventHandler(
-            [nid](Object^ sender, RoutedEventArgs^) {
-                auto box = dynamic_cast<PasswordBox^>(sender);
-                if (box && !s_setting_text) {
-                    std::string u = to_utf8(box->Password);
-                    host_input_text_change(nid, u.c_str(), u.size());
-                }
-            });
-        pb->KeyDown += ref new KeyEventHandler(
-            [nid](Object^, Windows::UI::Xaml::Input::KeyRoutedEventArgs^ e) {
-                if (e->Key == Windows::System::VirtualKey::Enter) {
-                    host_input_submit(nid);
-                    e->Handled = true;
-                }
-            });
-        ctl = pb;
-    } else {
-        auto tb = ref new TextBox();
-        if (placeholder) tb->PlaceholderText = to_pstr(placeholder);
-        /* e-mail style keyboard, no autocorrect on credentials */
-        auto scope = ref new InputScope();
-        auto name = ref new InputScopeName();
-        name->NameValue = InputScopeNameValue::EmailSmtpAddress;
-        scope->Names->Append(name);
-        tb->InputScope = scope;
-        tb->IsSpellCheckEnabled = false;
-        tb->IsTextPredictionEnabled = false;
-        tb->TextChanged += ref new TextChangedEventHandler(
-            [nid](Object^ sender, TextChangedEventArgs^) {
-                auto box = dynamic_cast<TextBox^>(sender);
-                if (box && !s_setting_text) {
-                    std::string u = to_utf8(box->Text);
-                    host_input_text_change(nid, u.c_str(), u.size());
-                }
-            });
-        tb->KeyDown += ref new KeyEventHandler(
-            [nid](Object^, Windows::UI::Xaml::Input::KeyRoutedEventArgs^ e) {
-                if (e->Key == Windows::System::VirtualKey::Enter) {
-                    host_input_submit(nid);
-                    e->Handled = true;
-                }
-            });
-        ctl = tb;
-    }
-    ctl->HorizontalAlignment = HorizontalAlignment::Stretch;
-    ctl->MinWidth = 280;
-    s_inputs[nid] = ctl;
-    sync_input(ctl, node, true);
-    return wrap_input(nid, ctl);
+static bool node_pressable(const ViewNode *node)
+{
+    return view_tree_node_bool(node, PROP_PRESSABLE) ||
+           view_tree_node_has_event(node, "press");
+}
+
+static double get_gap(const ViewNode *node)
+{
+    double v = 0;
+    if (prop_number(node, PROP_GAP, &v)) return v;
+    return 0;
 }
 
 static Thickness get_thickness(const ViewNode *node, uint16_t prop_key)
@@ -432,44 +239,6 @@ static Thickness get_thickness(const ViewNode *node, uint16_t prop_key)
     return Thickness(0);
 }
 
-static Thickness get_padding(const ViewNode *node)
-{
-    return get_thickness(node, PROP_PADDING);
-}
-
-static Thickness get_margin(const ViewNode *node)
-{
-    return get_thickness(node, PROP_MARGIN);
-}
-
-static void apply_layout_props(FrameworkElement^ el, const ViewNode *node)
-{
-    for (int32_t i = 0; i < node->prop_count; i++) {
-        double dval = 0;
-        if (node->props[i].tag == WV_F64) dval = node->props[i].v.f64;
-        else if (node->props[i].tag == WV_I32) dval = (double)node->props[i].v.i32;
-
-        switch (node->props[i].key) {
-        case PROP_WIDTH:
-            if (dval > 0) el->Width = dval;
-            break;
-        case PROP_HEIGHT:
-            if (dval > 0) el->Height = dval;
-            break;
-        case PROP_OPACITY:
-            el->Opacity = dval;
-            break;
-        }
-    }
-    Thickness m = get_margin(node);
-    if (m.Left != 0 || m.Top != 0 || m.Right != 0 || m.Bottom != 0)
-        el->Margin = m;
-}
-
-/* Lay the children of a row/column container out.
- * Without flexible children a StackPanel does it.  With them (flex > 0:
- * spacers, "take the rest" areas) a Grid is used, with star-sized
- * rows/columns for the flexible children and auto-sized ones for the rest. */
 /* How much of the leftover main-axis space a child takes: its flex, or 1
    when its main-axis size is "fill". */
 static double child_flex(const ViewNode *c, bool horizontal)
@@ -480,29 +249,471 @@ static double child_flex(const ViewNode *c, bool horizontal)
     return 0;
 }
 
-static Panel^ build_flow(const ViewNode *node, bool horizontal)
+static bool flow_is_horizontal(const ViewNode *node)
 {
+    bool horizontal = prop_is(node, RK_DIRECTION, "row");
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == PROP_AXIS) {
+            if (node->props[i].tag == WV_I32 && node->props[i].v.i32 == 1)
+                horizontal = true;
+            else if (node->props[i].tag == WV_STR && node->props[i].v.str.data &&
+                     strncmp(node->props[i].v.str.data, "horizontal", 10) == 0)
+                horizontal = true;
+            break;
+        }
+    }
+    return horizontal;
+}
+
+/* ---- Applying a node's own props to its element (idempotent) ---- */
+
+static void apply_text(TextBlock^ tb, const ViewNode *node)
+{
+    String^ s = to_pstr(view_tree_node_str(node, PROP_TEXT));
+    if (prop_is(node, RK_TEXT_TRANSFORM, "uppercase")) {
+        std::wstring up(s->Data());
+        for (size_t ci = 0; ci < up.size(); ci++) up[ci] = towupper(up[ci]);
+        s = ref new String(up.c_str());
+    }
+    if (String::CompareOrdinal(tb->Text, s) != 0) tb->Text = s;
+
+    SolidColorBrush^ fg = prop_brush(node, PROP_COLOR);
+    if (fg) tb->Foreground = fg;
+    else tb->ClearValue(TextBlock::ForegroundProperty);
+
+    tb->TextWrapping = TextWrapping::Wrap;
+    tb->TextAlignment = prop_is(node, RK_TEXT_ALIGN, "center")
+        ? TextAlignment::Center : TextAlignment::Left;
+
+    double v;
+    if (prop_number(node, PROP_FONT_SIZE, &v) && v > 0) tb->FontSize = v;
+    else tb->ClearValue(TextBlock::FontSizeProperty);
+    if (prop_number(node, RK_MAX_WIDTH, &v) && v > 0) tb->MaxWidth = v;
+    else tb->ClearValue(FrameworkElement::MaxWidthProperty);
+    tb->MaxLines = (prop_number(node, PROP_MAX_LINES, &v) && v > 0) ? (int)v : 0;
+    if (prop_number(node, PROP_FONT_WEIGHT, &v) && v >= 700)
+        tb->FontWeight = Windows::UI::Text::FontWeights::Bold;
+    else if (prop_number(node, PROP_FONT_WEIGHT, &v) && v >= 500)
+        tb->FontWeight = Windows::UI::Text::FontWeights::SemiBold;
+    else
+        tb->FontWeight = Windows::UI::Text::FontWeights::Normal;
+    tb->Opacity = prop_number(node, PROP_OPACITY, &v) ? v : 1.0;
+}
+
+static void apply_view(Border^ border, const ViewNode *node)
+{
+    double v;
+    CornerRadius cr;
+    double radius = (prop_number(node, RK_RADIUS, &v) && v > 0) ? v : 0;
+    cr.TopLeft = cr.TopRight = cr.BottomLeft = cr.BottomRight = radius;
+    border->CornerRadius = cr;
+    border->MinHeight = (prop_number(node, RK_MIN_HEIGHT, &v) && v > 0) ? v : 0;
+
+    /* a pressable panel needs a brush to be hit-testable */
+    SolidColorBrush^ bg = prop_brush(node, PROP_BACKGROUND);
+    if (!bg && node_pressable(node))
+        bg = ref new SolidColorBrush(Windows::UI::Colors::Transparent);
+    border->Background = bg;
+    border->Padding = get_thickness(node, PROP_PADDING);
+
+    if (prop_number(node, PROP_WIDTH, &v) && v > 0) border->Width = v;
+    else border->ClearValue(FrameworkElement::WidthProperty);
+    if (prop_number(node, PROP_HEIGHT, &v) && v > 0) border->Height = v;
+    else border->ClearValue(FrameworkElement::HeightProperty);
+    border->Opacity = prop_number(node, PROP_OPACITY, &v) ? v : 1.0;
+}
+
+static void apply_panel_bg(Panel^ panel, const ViewNode *node)
+{
+    SolidColorBrush^ bg = prop_brush(node, PROP_BACKGROUND);
+    if (!bg && node_pressable(node))
+        bg = ref new SolidColorBrush(Windows::UI::Colors::Transparent);
+    panel->Background = bg;
+}
+
+static void apply_image(Image^ img, const ViewNode *node)
+{
+    const char *src = view_tree_node_str(node, PROP_SRC);
+    if (!src)
+        src = view_tree_node_str(node, PROP_URI);
+    String^ want = to_pstr(src);
+    String^ have = dynamic_cast<String^>(img->Tag);
+    if (have != nullptr && String::CompareOrdinal(have, want) == 0)
+        return;
+    img->Tag = want;
+    img->Source = nullptr;
+    if (src && *src) {
+        try {
+            auto uri = ref new Windows::Foundation::Uri(want);
+            img->Source = ref new Imaging::BitmapImage(uri);
+        } catch (...) {
+            /* not an absolute URI (a bundled asset name): nothing to show */
+        }
+    }
+}
+
+/* The text the guest wants shown, if it insists on one (forceValue newer
+   than the user's last edit), else NULL. */
+static const char *forced_text(const ViewNode *node)
+{
+    const ForceValue *fv = view_tree_node_force_value(node);
+    if (fv && fv->text && fv->event_count >= (int64_t)host_input_get_event_count(node->id))
+        return fv->text;
+    return NULL;
+}
+
+/* Never rewrites the text the user is typing: the control's content is
+   only replaced when the guest forces a value, or once when it is made. */
+static void apply_input(Control^ ctl, const ViewNode *node, bool fresh)
+{
+    const char *placeholder = view_tree_node_str(node, PROP_PLACEHOLDER);
+    String^ ph = to_pstr(placeholder);
+    auto pb = dynamic_cast<PasswordBox^>(ctl);
+    auto tb = dynamic_cast<TextBox^>(ctl);
+    if (pb && String::CompareOrdinal(pb->PlaceholderText, ph) != 0) pb->PlaceholderText = ph;
+    if (tb && String::CompareOrdinal(tb->PlaceholderText, ph) != 0) tb->PlaceholderText = ph;
+
+    const char *want = forced_text(node);
+    if (!want && fresh) want = view_tree_node_str(node, PROP_VALUE);
+    if (!want) return;
+
+    String^ w = to_pstr(want);
+    bool differs = (pb && String::CompareOrdinal(pb->Password, w) != 0) ||
+                   (tb && String::CompareOrdinal(tb->Text, w) != 0);
+    if (!differs) return;
+    s_known_text[node->id] = std::wstring(w->Data());
+    s_setting_text = true;
+    if (pb) pb->Password = w;
+    if (tb) {
+        tb->Text = w;
+        tb->SelectionStart = w->Length();
+    }
+    s_setting_text = false;
+}
+
+/* A change event from an input control: tell the guest, unless the text is
+   what the guest already has (the echo of a value the host wrote). */
+static void input_changed(int32_t nid, String^ text)
+{
+    if (s_setting_text) return;
+    std::wstring now(text ? text->Data() : L"");
+    auto known = s_known_text.find(nid);
+    if (known != s_known_text.end() && known->second == now) return;
+    if (known == s_known_text.end() && now.empty()) return;
+    s_known_text[nid] = now;
+    std::string u = to_utf8(text);
+    host_input_text_change(nid, u.c_str(), u.size());
+}
+
+static Control^ create_input(int32_t nid, bool secure)
+{
+    Control^ ctl;
+    if (secure) {
+        auto pb = ref new PasswordBox();
+        pb->PasswordChanged += ref new RoutedEventHandler(
+            [nid](Object^ sender, RoutedEventArgs^) {
+                auto box = dynamic_cast<PasswordBox^>(sender);
+                if (box) input_changed(nid, box->Password);
+            });
+        ctl = pb;
+    } else {
+        auto tb = ref new TextBox();
+        /* e-mail style keyboard, no autocorrect on credentials */
+        auto scope = ref new InputScope();
+        auto name = ref new InputScopeName();
+        name->NameValue = InputScopeNameValue::EmailSmtpAddress;
+        scope->Names->Append(name);
+        tb->InputScope = scope;
+        tb->IsSpellCheckEnabled = false;
+        tb->IsTextPredictionEnabled = false;
+        tb->TextChanged += ref new TextChangedEventHandler(
+            [nid](Object^ sender, TextChangedEventArgs^) {
+                auto box = dynamic_cast<TextBox^>(sender);
+                if (box) input_changed(nid, box->Text);
+            });
+        ctl = tb;
+    }
+    ctl->KeyDown += ref new KeyEventHandler(
+        [nid](Object^, Windows::UI::Xaml::Input::KeyRoutedEventArgs^ e) {
+            if (e->Key == Windows::System::VirtualKey::Enter) {
+                host_input_submit(nid);
+                e->Handled = true;
+            }
+        });
+    ctl->HorizontalAlignment = HorizontalAlignment::Stretch;
+    ctl->MinWidth = 280;
+    return ctl;
+}
+
+/* ---- Creating the element for a node (once per CREATE) ---- */
+
+static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
+{
+    int32_t nid = node->id;
+    r.el = nullptr;
+    r.container = nullptr;
+    r.parent = nullptr;
+    r.input = nullptr;
+    r.vk = vk;
+    r.secure = false;
+    r.placed.clear();
+
+    if (is_flow_kind(vk)) {
+        auto border = ref new Border();
+        auto sp = ref new StackPanel();
+        border->Child = sp;
+        r.el = border;
+        r.container = sp;
+    } else if (is_text_kind(vk)) {
+        r.el = ref new TextBlock();
+    } else if (is_layer_kind(vk) || vk == PVK_NAVIGATOR) {
+        auto grid = ref new Grid();
+        r.el = grid;
+        r.container = grid;
+    } else if (is_scroll_kind(vk)) {
+        auto sv = ref new ScrollViewer();
+        auto sp = ref new StackPanel();
+        sv->Content = sp;
+        sv->VerticalScrollBarVisibility = ScrollBarVisibility::Auto;
+        r.el = sv;
+        r.container = sp;
+    } else if (vk == PVK_IMAGE) {
+        r.el = ref new Image();
+    } else if (vk == PVK_INPUT) {
+        /* The control sits in a Border of its own for good, so that it
+           keeps the margins of its phone style whatever the parent does
+           with the slot. */
+        r.secure = view_tree_node_bool(node, PROP_SECURE) != 0;
+        r.input = create_input(nid, r.secure);
+        auto wrapper = ref new Border();
+        wrapper->Child = r.input;
+        r.el = wrapper;
+    } else if (vk == PVK_SPINNER) {
+        auto pr = ref new ProgressRing();
+        pr->IsActive = true;
+        r.el = pr;
+    } else {
+        auto tb = ref new TextBlock();
+        char label[128];
+        _snprintf(label, sizeof(label), "[%s #%d]", node->kind, (int)node->id);
+        label[sizeof(label) - 1] = 0;
+        tb->Text = to_pstr(label);
+        tb->FontSize = 10;
+        tb->Opacity = 0.5;
+        r.el = tb;
+    }
+
+    /* The real guest marks pressable nodes of any kind by listing "press"
+       in "on", and may do so in a later UPDATE: decide when tapped. */
+    if (vk != PVK_INPUT) {
+        r.el->Tapped += ref new TappedEventHandler(
+            [nid](Object^, TappedRoutedEventArgs^ e) {
+                bool pressable;
+                view_tree_lock();
+                const ViewNode *n = view_tree_get(nid);
+                pressable = n && node_pressable(n);
+                view_tree_unlock();
+                if (pressable) {
+                    host_press(nid);
+                    e->Handled = true;
+                }
+            });
+    }
+    s_stat_created++;
+}
+
+static void apply_props(const ViewNode *node, Realized &r, bool fresh)
+{
+    viewkind_t vk = r.vk;
+    if (is_flow_kind(vk)) {
+        apply_view(safe_cast<Border^>(r.el), node);
+    } else if (is_text_kind(vk)) {
+        apply_text(safe_cast<TextBlock^>(r.el), node);
+    } else if (is_layer_kind(vk) || vk == PVK_NAVIGATOR) {
+        apply_panel_bg(safe_cast<Panel^>(r.el), node);
+    } else if (vk == PVK_IMAGE) {
+        apply_image(safe_cast<Image^>(r.el), node);
+    } else if (vk == PVK_INPUT) {
+        apply_input(r.input, node, fresh);
+    }
+    if (!fresh) s_stat_updated++;
+}
+
+/* ---- Placing children: existing elements are moved, never remade ---- */
+
+static void remove_from_panel(Panel^ panel, UIElement^ el)
+{
+    unsigned int idx = 0;
+    if (panel && el && panel->Children->IndexOf(el, &idx))
+        panel->Children->RemoveAt(idx);
+}
+
+/* Empty a container (it is about to be replaced). */
+static void release_children(Realized &r)
+{
+    for (size_t i = 0; i < r.placed.size(); i++) {
+        auto it = s_nodes.find(r.placed[i]);
+        if (it != s_nodes.end() && it->second.parent == r.container)
+            it->second.parent = nullptr;
+    }
+    if (r.container) r.container->Children->Clear();
+    r.placed.clear();
+}
+
+/* Make r.container hold exactly the kids, in order.  Children that are
+   already in the right place are not touched at all. */
+static void place_children(Realized &r, const std::vector<Kid> &kids)
+{
+    Panel^ container = r.container;
+    bool same = r.placed.size() == kids.size();
+    for (size_t i = 0; same && i < kids.size(); i++) {
+        auto it = s_nodes.find(kids[i].id);
+        if (r.placed[i] != kids[i].id || it == s_nodes.end() ||
+            it->second.parent != container)
+            same = false;
+    }
+    if (same) return;
+
+    /* take out what is no longer a child */
+    for (size_t i = 0; i < r.placed.size(); i++) {
+        int32_t old = r.placed[i];
+        bool keep = false;
+        for (size_t k = 0; k < kids.size(); k++)
+            if (kids[k].id == old) { keep = true; break; }
+        if (keep) continue;
+        auto it = s_nodes.find(old);
+        if (it != s_nodes.end() && it->second.parent == container) {
+            remove_from_panel(container, it->second.el);
+            it->second.parent = nullptr;
+        }
+    }
+
+    /* put each child at its index */
+    for (size_t i = 0; i < kids.size(); i++) {
+        auto it = s_nodes.find(kids[i].id);
+        if (it == s_nodes.end()) continue;
+        Realized &c = it->second;
+        unsigned int size = container->Children->Size;
+        unsigned int at = (unsigned int)i < size ? (unsigned int)i : size;
+        if (c.parent != container) {
+            if (c.parent) remove_from_panel(c.parent, c.el);
+            size = container->Children->Size;
+            at = (unsigned int)i < size ? (unsigned int)i : size;
+            if (at >= size) container->Children->Append(c.el);
+            else container->Children->InsertAt(at, c.el);
+            c.parent = container;
+        } else {
+            unsigned int idx = 0;
+            if (!container->Children->IndexOf(c.el, &idx)) {
+                if (at >= size) container->Children->Append(c.el);
+                else container->Children->InsertAt(at, c.el);
+            } else if (idx != at && at < size) {
+                container->Children->RemoveAt(idx);
+                size = container->Children->Size;
+                if (at >= size) container->Children->Append(c.el);
+                else container->Children->InsertAt(at, c.el);
+            }
+        }
+    }
+
+    r.placed.clear();
+    for (size_t i = 0; i < kids.size(); i++)
+        r.placed.push_back(kids[i].id);
+}
+
+/* The part of an element's placement that comes from its own props:
+   alignment (text-align, gravity) and margin.  "extra" is what the parent
+   adds to the margin (gap, padding). */
+static void base_slot(UIElement^ el, const ViewNode *c, viewkind_t vk, Thickness extra)
+{
+    auto fe = dynamic_cast<FrameworkElement^>(el);
+    if (!fe) return;
+
+    HorizontalAlignment ha = HorizontalAlignment::Stretch;
+    VerticalAlignment va = VerticalAlignment::Stretch;
+    if (is_text_kind(vk) && prop_is(c, RK_TEXT_ALIGN, "center"))
+        ha = HorizontalAlignment::Center;
+
+    const char *gravity = view_tree_node_str(c, RK_GRAVITY);
+    if (gravity) {
+        if (strstr(gravity, "bottom")) va = VerticalAlignment::Bottom;
+        else if (strstr(gravity, "top")) va = VerticalAlignment::Top;
+        else if (strstr(gravity, "center_vertical")) va = VerticalAlignment::Center;
+        if (strstr(gravity, "center_horizontal")) ha = HorizontalAlignment::Center;
+        else if (strstr(gravity, "right") || strstr(gravity, "end")) ha = HorizontalAlignment::Right;
+        else if (strstr(gravity, "left") || strstr(gravity, "start")) ha = HorizontalAlignment::Left;
+        if (strcmp(gravity, "center") == 0) {
+            va = VerticalAlignment::Center;
+            ha = HorizontalAlignment::Center;
+        }
+    }
+    fe->HorizontalAlignment = ha;
+    fe->VerticalAlignment = va;
+
+    Thickness m = Thickness(0);
+    if (is_flow_kind(vk) || is_layer_kind(vk))
+        m = get_thickness(c, PROP_MARGIN);
+    m.Left += extra.Left; m.Top += extra.Top;
+    m.Right += extra.Right; m.Bottom += extra.Bottom;
+    fe->Margin = m;
+    fe->Visibility = Windows::UI::Xaml::Visibility::Visible;
+}
+
+/* Lay the children of a row/column container out.
+ * Without flexible children a StackPanel does it.  With them (flex > 0:
+ * spacers, "take the rest" areas) a Grid is used, with star-sized
+ * rows/columns for the flexible children and auto-sized ones for the rest.
+ * The panel is only swapped when that choice changes. */
+static void layout_flow(const ViewNode *node, Realized &r, const std::vector<Kid> &kids)
+{
+    auto border = safe_cast<Border^>(r.el);
+    bool horizontal = flow_is_horizontal(node);
     double gap = get_gap(node);
     bool any_flex = false;
-    for (int32_t i = 0; i < node->nchildren; i++) {
-        const ViewNode *c = view_tree_get(node->children[i]);
-        if (c && child_flex(c, horizontal) > 0) { any_flex = true; break; }
+    for (size_t i = 0; i < kids.size(); i++)
+        if (child_flex(kids[i].node, horizontal) > 0) { any_flex = true; break; }
+
+    bool have_grid = dynamic_cast<Grid^>(r.container) != nullptr;
+    if (!r.container || have_grid != any_flex) {
+        release_children(r);
+        Panel^ p;
+        if (any_flex) p = ref new Grid();
+        else p = ref new StackPanel();
+        border->Child = p;
+        r.container = p;
     }
-    bool centre  = prop_is(node, RK_ALIGN, "center");
-    bool start   = prop_is(node, RK_ALIGN, "start");
-    bool end     = prop_is(node, RK_ALIGN, "end");
+    place_children(r, kids);
 
-    Grid^ grid = any_flex ? ref new Grid() : nullptr;
-    StackPanel^ sp = any_flex ? nullptr : ref new StackPanel();
-    if (sp && horizontal) sp->Orientation = Orientation::Horizontal;
+    Grid^ grid = dynamic_cast<Grid^>(r.container);
+    StackPanel^ sp = dynamic_cast<StackPanel^>(r.container);
+    if (sp) sp->Orientation = horizontal ? Orientation::Horizontal : Orientation::Vertical;
+    if (grid) {
+        grid->RowDefinitions->Clear();
+        grid->ColumnDefinitions->Clear();
+    }
 
-    int added = 0;
-    for (int32_t i = 0; i < node->nchildren; i++) {
-        const ViewNode *c = view_tree_get(node->children[i]);
-        if (!c) continue;
-        UIElement^ el = realize_node(c);
-        if (!el) continue;
-        auto fe = dynamic_cast<FrameworkElement^>(el);
+    /* main-axis centring (buttons: a row with justify=center) */
+    HorizontalAlignment pha = HorizontalAlignment::Stretch;
+    VerticalAlignment pva = VerticalAlignment::Stretch;
+    if (sp && prop_is(node, RK_JUSTIFY, "center")) {
+        if (horizontal) pha = HorizontalAlignment::Center;
+        else            pva = VerticalAlignment::Center;
+    }
+    r.container->HorizontalAlignment = pha;
+    r.container->VerticalAlignment = pva;
+
+    bool centre = prop_is(node, RK_ALIGN, "center");
+    bool start  = prop_is(node, RK_ALIGN, "start");
+    bool end    = prop_is(node, RK_ALIGN, "end");
+
+    for (size_t i = 0; i < kids.size(); i++) {
+        const ViewNode *c = kids[i].node;
+        auto fe = dynamic_cast<FrameworkElement^>(kids[i].el);
+        Thickness extra = Thickness(0);
+        if (gap > 0 && i > 0) {
+            if (horizontal) extra.Left = gap; else extra.Top = gap;
+        }
+        base_slot(kids[i].el, c, kids[i].vk, extra);
 
         if (fe) {
             /* cross-axis alignment, unless the child asks to fill */
@@ -517,11 +728,6 @@ static Panel^ build_flow(const ViewNode *node, bool horizontal)
                 else if (start) fe->VerticalAlignment = VerticalAlignment::Top;
                 else if (end) fe->VerticalAlignment = VerticalAlignment::Bottom;
             }
-            if (gap > 0 && added > 0) {
-                Thickness m = fe->Margin;
-                if (horizontal) m.Left += gap; else m.Top += gap;
-                fe->Margin = m;
-            }
         }
 
         if (grid) {
@@ -533,256 +739,398 @@ static Panel^ build_flow(const ViewNode *node, bool horizontal)
                 auto cd = ref new ColumnDefinition();
                 cd->Width = len;
                 grid->ColumnDefinitions->Append(cd);
-                if (fe) Grid::SetColumn(fe, added);
+                if (fe) { Grid::SetColumn(fe, (int)i); Grid::SetRow(fe, 0); }
             } else {
                 auto rd = ref new RowDefinition();
                 rd->Height = len;
                 grid->RowDefinitions->Append(rd);
-                if (fe) Grid::SetRow(fe, added);
+                if (fe) { Grid::SetRow(fe, (int)i); Grid::SetColumn(fe, 0); }
             }
-            grid->Children->Append(el);
-        } else {
-            sp->Children->Append(el);
-        }
-        added++;
-    }
-    if (grid) return grid;
-    return sp;
-}
-
-static UIElement^ make_view(const ViewNode *node)
-{
-    auto border = ref new Border();
-    bool horizontal = prop_is(node, RK_DIRECTION, "row");
-
-    for (int32_t i = 0; i < node->prop_count; i++) {
-        if (node->props[i].key == PROP_AXIS) {
-            if (node->props[i].tag == WV_I32 && node->props[i].v.i32 == 1)
-                horizontal = true;
-            else if (node->props[i].tag == WV_STR && node->props[i].v.str.data &&
-                     strncmp(node->props[i].v.str.data, "horizontal", 10) == 0)
-                horizontal = true;
-            break;
         }
     }
+}
 
-    {
-        double v;
-        if (prop_number(node, RK_RADIUS, &v) && v > 0) {
-            CornerRadius cr;
-            cr.TopLeft = cr.TopRight = cr.BottomLeft = cr.BottomRight = v;
-            border->CornerRadius = cr;
+static void layout_children(const ViewNode *node, Realized &r, const std::vector<Kid> &kids)
+{
+    viewkind_t vk = r.vk;
+    s_stat_relaid++;
+
+    if (is_flow_kind(vk)) {
+        layout_flow(node, r, kids);
+        return;
+    }
+
+    place_children(r, kids);
+
+    if (is_layer_kind(vk)) {
+        /* a z-stack: children are layered on top of each other (background
+           image, content, overlays).  Grid has no Padding on 8.1: give it
+           to the children as margin. */
+        Thickness pad = get_thickness(node, PROP_PADDING);
+        for (size_t i = 0; i < kids.size(); i++) {
+            auto fe = dynamic_cast<FrameworkElement^>(kids[i].el);
+            base_slot(kids[i].el, kids[i].node, kids[i].vk, pad);
+            if (fe) { Grid::SetRow(fe, 0); Grid::SetColumn(fe, 0); }
         }
-        if (prop_number(node, RK_MIN_HEIGHT, &v) && v > 0)
-            border->MinHeight = v;
-    }
-
-    apply_bg_border(border, node);
-    border->Padding = get_padding(node);
-    apply_layout_props(border, node);
-
-    Panel^ flow = build_flow(node, horizontal);
-    /* main-axis centring (buttons: a row with justify=center) */
-    if (prop_is(node, RK_JUSTIFY, "center") && dynamic_cast<StackPanel^>(flow)) {
-        if (horizontal) flow->HorizontalAlignment = HorizontalAlignment::Center;
-        else            flow->VerticalAlignment = VerticalAlignment::Center;
-    }
-    border->Child = flow;
-    return border;
-}
-
-static UIElement^ make_scroll(const ViewNode *node)
-{
-    auto sv = ref new ScrollViewer();
-    auto sp = ref new StackPanel();
-
-    realize_children_into(sp, node);
-    sv->Content = sp;
-    sv->VerticalScrollBarVisibility = ScrollBarVisibility::Auto;
-
-    return sv;
-}
-
-/* "stack" is a z-stack: children are layered on top of each other
- * (background image, content, overlays); "gravity" places a child. */
-static UIElement^ make_stack(const ViewNode *node)
-{
-    auto grid = ref new Grid();
-    apply_bg_prop(grid, node);
-    grid->Margin = get_margin(node);
-    {
-        Thickness pad = get_padding(node);
-        /* Grid has no Padding on 8.1: give it to the children as margin */
-        for (int32_t i = 0; i < node->nchildren; i++) {
-            const ViewNode *c = view_tree_get(node->children[i]);
-            if (!c) continue;
-            UIElement^ el = realize_node(c);
-            if (!el) continue;
-            auto fe = dynamic_cast<FrameworkElement^>(el);
-            if (fe) {
-                Thickness m = fe->Margin;
-                m.Left += pad.Left; m.Top += pad.Top; m.Right += pad.Right; m.Bottom += pad.Bottom;
-                fe->Margin = m;
+    } else if (vk == PVK_NAVIGATOR) {
+        /* only the indexed child shows (the last one without an index) */
+        int32_t idx = -1;
+        for (int32_t i = 0; i < node->prop_count; i++) {
+            if (node->props[i].key == PROP_INDEX && node->props[i].tag == WV_I32) {
+                idx = node->props[i].v.i32;
+                break;
             }
-            grid->Children->Append(el);
         }
-    }
-    return grid;
-}
-
-static UIElement^ make_navigator(const ViewNode *node)
-{
-    auto grid = ref new Grid();
-    int32_t idx = -1;
-
-    /* Read index prop to determine which child to show */
-    for (int32_t i = 0; i < node->prop_count; i++) {
-        if (node->props[i].key == PROP_INDEX && node->props[i].tag == WV_I32) {
-            idx = node->props[i].v.i32;
-            break;
+        /* idx counts the node's children; kids may have skipped missing ones */
+        for (size_t i = 0; i < kids.size(); i++) {
+            int32_t pos = -1;
+            for (int32_t k = 0; k < node->nchildren; k++)
+                if (node->children[k] == kids[i].id) { pos = k; break; }
+            bool show = (idx >= 0) ? (pos == idx) : (pos == node->nchildren - 1);
+            auto fe = dynamic_cast<FrameworkElement^>(kids[i].el);
+            base_slot(kids[i].el, kids[i].node, kids[i].vk, Thickness(0));
+            if (fe) { Grid::SetRow(fe, 0); Grid::SetColumn(fe, 0); }
+            kids[i].el->Visibility = show ? Windows::UI::Xaml::Visibility::Visible
+                                          : Windows::UI::Xaml::Visibility::Collapsed;
         }
+    } else {
+        for (size_t i = 0; i < kids.size(); i++)
+            base_slot(kids[i].el, kids[i].node, kids[i].vk, Thickness(0));
     }
-
-    /* Show only the indexed child (or last child if no index) */
-    for (int32_t i = 0; i < node->nchildren; i++) {
-        const ViewNode *child = view_tree_get(node->children[i]);
-        if (!child) continue;
-        UIElement^ child_el = realize_node(child);
-        if (!child_el) continue;
-
-        if (idx >= 0) {
-            child_el->Visibility = (i == idx)
-                ? Visibility::Visible : Visibility::Collapsed;
-        } else {
-            child_el->Visibility = (i == node->nchildren - 1)
-                ? Visibility::Visible : Visibility::Collapsed;
-        }
-        grid->Children->Append(child_el);
-    }
-    return grid;
 }
 
-static UIElement^ make_image(const ViewNode *node)
+/* Forget a node's element and take it off the screen. */
+static void discard_node(int32_t id)
 {
-    auto img = ref new Image();
-    const char *src = view_tree_node_str(node, PROP_SRC);
-    if (!src)
-        src = view_tree_node_str(node, PROP_URI);
-    if (src) {
-        auto uri = ref new Windows::Foundation::Uri(to_pstr(src));
-        img->Source = ref new Imaging::BitmapImage(uri);
-    }
-    return img;
+    auto it = s_nodes.find(id);
+    if (it == s_nodes.end()) return;
+    try {
+        if (it->second.parent)
+            remove_from_panel(it->second.parent, it->second.el);
+    } catch (...) { }
+    s_nodes.erase(it);
+    s_known_text.erase(id);
+    s_stat_removed++;
 }
 
-static UIElement^ make_stub(const ViewNode *node)
+/* Bring the element of node `id` (and everything under it) up to date.
+ * Returns the element; *changed says whether the node itself was made or
+ * had its props re-applied, which means its parent must place it again. */
+static UIElement^ sync_node(int32_t id, bool *changed, int depth)
 {
-    auto tb = ref new TextBlock();
-    char label[128];
-    _snprintf(label, sizeof(label), "[%s #%d]", node->kind, (int)node->id);
-    tb->Text = to_pstr(label);
-    tb->FontSize = 10;
-    tb->Opacity = 0.5;
-    return tb;
-}
-
-/* ---- Main realize dispatch ---- */
-
-static UIElement^ realize_node(const ViewNode *node)
-{
+    *changed = false;
+    if (depth > 256) return nullptr;
+    const ViewNode *node = view_tree_get(id);
     if (!node) return nullptr;
-
-    UIElement^ el = nullptr;
     viewkind_t vk = viewkind_from_string(node->kind);
 
-    switch (vk) {
-    case PVK_VIEW:       el = make_view(node); break;
-    case PVK_TEXT:        el = make_text(node); break;
-    case PVK_STACK:       el = make_stack(node); break;
-    case PVK_IMAGE:       el = make_image(node); break;
-    case PVK_SCROLL:
-    case PVK_HSCROLL:     el = make_scroll(node); break;
-    case PVK_NAVIGATOR:   el = make_navigator(node); break;
-    case PVK_INPUT:       el = make_input(node); break;
-    case PVK_LIST:        el = make_scroll(node); break;
-    case PVK_FLOW:        el = make_stack(node); break;
-    case PVK_SHEET:
-    case PVK_MODAL:
-    case PVK_BANNER:      el = make_view(node); break;
-    case PVK_MARKUP:      el = make_text(node); break;
-    case PVK_SPINNER: {
-        auto pr = ref new ProgressRing();
-        pr->IsActive = true;
-        el = pr;
-        break;
-    }
-    default:             el = make_stub(node); break;
-    }
-
-    if (el) {
-        auto fe = dynamic_cast<FrameworkElement^>(el);
-        const char *gravity = view_tree_node_str(node, RK_GRAVITY);
-        if (fe && gravity) {
-            if (strstr(gravity, "bottom")) fe->VerticalAlignment = VerticalAlignment::Bottom;
-            else if (strstr(gravity, "top")) fe->VerticalAlignment = VerticalAlignment::Top;
-            else if (strstr(gravity, "center_vertical")) fe->VerticalAlignment = VerticalAlignment::Center;
-            if (strstr(gravity, "center_horizontal")) fe->HorizontalAlignment = HorizontalAlignment::Center;
-            else if (strstr(gravity, "right") || strstr(gravity, "end")) fe->HorizontalAlignment = HorizontalAlignment::Right;
-            else if (strstr(gravity, "left") || strstr(gravity, "start")) fe->HorizontalAlignment = HorizontalAlignment::Left;
-            if (strcmp(gravity, "center") == 0) {
-                fe->VerticalAlignment = VerticalAlignment::Center;
-                fe->HorizontalAlignment = HorizontalAlignment::Center;
-            }
+    auto it = s_nodes.find(id);
+    if (it != s_nodes.end()) {
+        Realized &old = it->second;
+        bool stale = old.gen != node->gen || old.vk != vk;
+        /* a TextBox cannot turn into a PasswordBox */
+        if (!stale && vk == PVK_INPUT && old.props_rev != node->props_rev &&
+            old.secure != (view_tree_node_bool(node, PROP_SECURE) != 0))
+            stale = true;
+        if (stale) {
+            discard_node(id);
+            it = s_nodes.end();
         }
-
-        /* The real guest marks pressable nodes of any kind by listing
-           "press" in "on".  A panel needs a brush to be hit-testable. */
-        if (view_tree_node_bool(node, PROP_PRESSABLE) ||
-            view_tree_node_has_event(node, "press")) {
-            int32_t nid = node->id;
-            auto panel = dynamic_cast<Panel^>(el);
-            auto border = dynamic_cast<Border^>(el);
-            if (panel && !panel->Background)
-                panel->Background = ref new SolidColorBrush(Windows::UI::Colors::Transparent);
-            if (border && !border->Background)
-                border->Background = ref new SolidColorBrush(Windows::UI::Colors::Transparent);
-            el->Tapped += ref new TappedEventHandler(
-                [nid](Object^, TappedRoutedEventArgs^ e) {
-                    host_press(nid);
-                    e->Handled = true;
-                });
-        }
-        s_elements[node->id] = el;
     }
 
-    return el;
+    bool fresh = false;
+    if (it == s_nodes.end()) {
+        Realized made;
+        create_element(node, vk, made);
+        if (!made.el) return nullptr;
+        made.gen = node->gen;
+        made.props_rev = 0;
+        made.children_rev = 0;
+        it = s_nodes.insert(std::make_pair(id, made)).first;
+        fresh = true;
+    }
+    Realized &r = it->second;       /* stays valid: std::map, and only
+                                       other ids are inserted below */
+
+    if (fresh || r.props_rev != node->props_rev) {
+        apply_props(node, r, fresh);
+        r.props_rev = node->props_rev;
+        *changed = true;
+    }
+
+    if (r.container) {
+        bool relay = *changed || r.children_rev != node->children_rev;
+        std::vector<Kid> kids;
+        for (int32_t i = 0; i < node->nchildren; i++) {
+            bool child_changed = false;
+            int32_t cid = node->children[i];
+            if (cid == id) continue;
+            UIElement^ cel = sync_node(cid, &child_changed, depth + 1);
+            if (!cel) continue;
+            bool dup = false;
+            for (size_t k = 0; k < kids.size(); k++)
+                if (kids[k].id == cid) { dup = true; break; }
+            if (dup) continue;
+            Kid kid;
+            kid.id = cid;
+            kid.node = view_tree_get(cid);
+            kid.el = cel;
+            kid.vk = s_nodes[cid].vk;
+            if (!kid.node) continue;
+            kids.push_back(kid);
+            if (child_changed) relay = true;
+        }
+        /* a child that sits somewhere else by now has to be fetched back */
+        if (!relay) {
+            if (r.placed.size() != kids.size()) relay = true;
+            for (size_t k = 0; !relay && k < kids.size(); k++)
+                if (s_nodes[kids[k].id].parent != r.container) relay = true;
+        }
+        if (relay)
+            layout_children(node, r, kids);
+        r.children_rev = node->children_rev;
+    }
+    return r.el;
 }
+
+static void reset_all(void)
+{
+    try { s_root_panel->Children->Clear(); } catch (...) { }
+    s_nodes.clear();
+    s_known_text.clear();
+    s_root_id = 0;
+}
+
+/* FOCUS op: give the keyboard to the node's control.  A control made in
+   this very render is not in the live tree yet and refuses the focus, so
+   try again shortly. */
+static void focus_node(int32_t id, int tries_left)
+{
+    auto it = s_nodes.find(id);
+    if (it == s_nodes.end()) return;
+    Control^ ctl = it->second.input;
+    if (!ctl) ctl = dynamic_cast<Control^>(it->second.el);
+    if (!ctl) return;
+    bool ok = false;
+    try { ok = ctl->Focus(FocusState::Programmatic); } catch (...) { }
+    {
+        char lb[96];
+        _snprintf(lb, sizeof(lb), "[xaml] focus node=%d %s", (int)id,
+                  ok ? "ok" : (tries_left > 0 ? "not yet" : "refused"));
+        lb[sizeof(lb) - 1] = 0;
+        host_log(lb);
+    }
+    if (ok || tries_left <= 0) return;
+    auto timer = ref new DispatcherTimer();
+    Windows::Foundation::TimeSpan ts;
+    ts.Duration = 1500000;    /* 150 ms */
+    timer->Interval = ts;
+    timer->Tick += ref new Windows::Foundation::EventHandler<Object^>(
+        [timer, id, tries_left](Object^, Object^) {
+            timer->Stop();
+            focus_node(id, tries_left - 1);
+        });
+    timer->Start();
+}
+
+static void do_render_inner(void)
+{
+    view_tree_lock();
+    try {
+        int32_t root_id = view_tree_root();
+        const ViewNode *root = root_id ? view_tree_get(root_id) : NULL;
+        if (root) {
+            bool changed = false;
+            UIElement^ root_el = sync_node(root_id, &changed, 0);
+            auto rit = s_nodes.find(root_id);
+            if (root_el && rit != s_nodes.end()) {
+                Realized &rr = rit->second;
+                if (rr.parent != s_root_panel || s_root_id != root_id) {
+                    if (s_root_id != root_id) {
+                        auto old = s_nodes.find(s_root_id);
+                        if (old != s_nodes.end() && old->second.parent == s_root_panel)
+                            old->second.parent = nullptr;
+                    }
+                    if (rr.parent && rr.parent != s_root_panel)
+                        remove_from_panel(rr.parent, rr.el);
+                    s_root_panel->Children->Clear();
+                    s_root_panel->Children->Append(root_el);
+                    rr.parent = s_root_panel;
+                    s_root_id = root_id;
+                    changed = true;
+                }
+                if (changed)
+                    base_slot(root_el, root, rr.vk, Thickness(0));
+            }
+
+            /* DELETE: forget the elements of nodes that are gone */
+            std::vector<int32_t> gone;
+            for (auto it = s_nodes.begin(); it != s_nodes.end(); ++it)
+                if (!view_tree_get(it->first)) gone.push_back(it->first);
+            for (size_t i = 0; i < gone.size(); i++)
+                discard_node(gone[i]);
+        }
+    } catch (...) {
+        view_tree_unlock();
+        throw;
+    }
+    view_tree_unlock();
+}
+
+/* ---- Self-test (off unless XAML_SELFTEST is defined) ----
+ * Drives the sign-in form without a finger: presses "Log In" on the welcome
+ * screen, focuses the e-mail box, types into it one character at a time and
+ * reports after every guest round trip whether the TextBox is still the
+ * same object and still has the keyboard focus.  Then the same for the
+ * password box.  Nothing is submitted; the fields are emptied at the end. */
+#ifdef XAML_SELFTEST
+static int s_st_step = 0;
+static int s_st_wait = 0;
+static int32_t s_st_input[2];
+static Object^ s_st_obj[2];
+
+static int32_t st_find_press_target(const char *label)
+{
+    int32_t found = 0;
+    view_tree_lock();
+    for (auto it = s_nodes.begin(); it != s_nodes.end() && !found; ++it) {
+        const ViewNode *n = view_tree_get(it->first);
+        if (!n || !node_pressable(n)) continue;
+        for (int32_t i = 0; i < n->nchildren; i++) {
+            const ViewNode *c = view_tree_get(n->children[i]);
+            const char *t = c ? view_tree_node_str(c, PROP_TEXT) : NULL;
+            if (t && strcmp(t, label) == 0) { found = n->id; break; }
+        }
+    }
+    view_tree_unlock();
+    return found;
+}
+
+static void st_log(const char *what, int idx)
+{
+    char lb[240];
+    auto it = s_nodes.find(s_st_input[idx]);
+    Object^ now = it != s_nodes.end() ? (Object^)it->second.input : nullptr;
+    Object^ focused = FocusManager::GetFocusedElement();
+    auto tb = dynamic_cast<TextBox^>(now);
+    auto pb = dynamic_cast<PasswordBox^>(now);
+    unsigned len = tb ? tb->Text->Length() : pb ? pb->Password->Length() : 0;
+    _snprintf(lb, sizeof(lb),
+              "[selftest] %s: node=%d same_control=%s has_focus=%s text_len=%u guest_events=%d",
+              what, (int)s_st_input[idx],
+              (now != nullptr && dynamic_cast<Control^>(now) == dynamic_cast<Control^>(s_st_obj[idx])) ? "YES" : "NO",
+              (now != nullptr && dynamic_cast<Control^>(focused) != nullptr &&
+               dynamic_cast<Control^>(focused) == dynamic_cast<Control^>(now)) ? "YES" : "NO",
+              len, host_input_get_event_count(s_st_input[idx]));
+    lb[sizeof(lb) - 1] = 0;
+    host_log(lb);
+}
+
+static void st_tick(DispatcherTimer^ timer)
+{
+    char lb[160];
+    if (s_st_step == 0) {
+        int32_t target = st_find_press_target("Log In");
+        if (!target) { if (++s_st_wait > 40) { host_log("[selftest] no Log In button"); timer->Stop(); } return; }
+        _snprintf(lb, sizeof(lb), "[selftest] pressing Log In (node %d)", (int)target);
+        host_log(lb);
+        host_press(target);
+        s_st_step = 1; s_st_wait = 0;
+        return;
+    }
+    if (s_st_step == 1) {
+        s_st_input[0] = s_st_input[1] = 0;
+        for (auto it = s_nodes.begin(); it != s_nodes.end(); ++it) {
+            if (it->second.vk != PVK_INPUT) continue;
+            int k = it->second.secure ? 1 : 0;
+            if (!s_st_input[k]) { s_st_input[k] = it->first; s_st_obj[k] = it->second.input; }
+        }
+        if (!s_st_input[0] || !s_st_input[1]) {
+            if (++s_st_wait > 40) { host_log("[selftest] inputs never appeared"); timer->Stop(); }
+            return;
+        }
+        if (++s_st_wait < 4) return;       /* let the screen settle */
+        bool ok = safe_cast<Control^>(s_st_obj[0])->Focus(FocusState::Programmatic);
+        _snprintf(lb, sizeof(lb), "[selftest] focus e-mail box (node %d): %s",
+                  (int)s_st_input[0], ok ? "ok" : "refused");
+        host_log(lb);
+        s_st_step = 2;
+        return;
+    }
+    if (s_st_step >= 2 && s_st_step < 8) {
+        auto tb = safe_cast<TextBox^>(s_st_obj[0]);
+        if (s_st_step > 2) st_log("e-mail after keystroke", 0);
+        if (s_st_step < 7) {
+            tb->Text = tb->Text + "a";
+            tb->SelectionStart = tb->Text->Length();
+        }
+        s_st_step++;
+        return;
+    }
+    if (s_st_step == 8) {
+        bool ok = safe_cast<Control^>(s_st_obj[1])->Focus(FocusState::Programmatic);
+        _snprintf(lb, sizeof(lb), "[selftest] focus password box (node %d): %s",
+                  (int)s_st_input[1], ok ? "ok" : "refused");
+        host_log(lb);
+        s_st_step = 9;
+        return;
+    }
+    if (s_st_step >= 9 && s_st_step < 15) {
+        auto pb = safe_cast<PasswordBox^>(s_st_obj[1]);
+        if (s_st_step > 9) st_log("password after keystroke", 1);
+        if (s_st_step < 14) pb->Password = pb->Password + "b";
+        s_st_step++;
+        return;
+    }
+    st_log("e-mail at the end", 0);
+    safe_cast<TextBox^>(s_st_obj[0])->Text = "";
+    safe_cast<PasswordBox^>(s_st_obj[1])->Password = "";
+    host_log("[selftest] done, fields emptied");
+    timer->Stop();
+}
+
+static void st_start(void)
+{
+    static bool started = false;
+    if (started) return;
+    started = true;
+    auto timer = ref new DispatcherTimer();
+    Windows::Foundation::TimeSpan ts;
+    ts.Duration = 7000000;    /* 0.7 s */
+    timer->Interval = ts;
+    timer->Tick += ref new Windows::Foundation::EventHandler<Object^>(
+        [timer](Object^, Object^) {
+            try { st_tick(timer); }
+            catch (...) { host_log("[selftest] threw"); timer->Stop(); }
+        });
+    timer->Start();
+}
+#endif /* XAML_SELFTEST */
 
 /* ---- Public API ---- */
 
 extern "C" void xaml_renderer_init(void *root_panel)
 {
     s_root_panel = reinterpret_cast<Panel^>(root_panel);
-    s_elements.clear();
+    s_nodes.clear();
+    s_known_text.clear();
+    s_root_id = 0;
 }
-
-extern "C" void host_log(const char *msg);
-
-static void do_render_inner(void);
 
 /* Diagnostic: sizes and positions of the realized elements after layout. */
 static void log_layout(void)
 {
     char lb[300];
     int total = 0, sized = 0, shown = 0;
+    view_tree_lock();
     try {
         _snprintf(lb, sizeof(lb), "[xaml] layout: root panel %.0fx%.0f, window %.0fx%.0f",
                   s_root_panel->ActualWidth, s_root_panel->ActualHeight,
                   Window::Current->Bounds.Width, Window::Current->Bounds.Height);
         lb[sizeof(lb) - 1] = 0;
         host_log(lb);
-        for (auto it = s_elements.begin(); it != s_elements.end(); ++it) {
-            auto fe = dynamic_cast<FrameworkElement^>(it->second);
+        for (auto it = s_nodes.begin(); it != s_nodes.end(); ++it) {
+            auto fe = dynamic_cast<FrameworkElement^>(it->second.el);
             const ViewNode *node = view_tree_get(it->first);
             if (!fe || !node) continue;
             total++;
@@ -810,6 +1158,35 @@ static void log_layout(void)
     } catch (...) {
         host_log("[xaml] layout report failed");
     }
+    view_tree_unlock();
+}
+
+static void log_render_failure(int n, const char *what, unsigned hr)
+{
+    char lb[300];
+    _snprintf(lb, sizeof(lb), "[xaml] render #%d FAILED: %s hr=%08x", n, what, hr);
+    lb[sizeof(lb) - 1] = 0;
+    host_log(lb);
+}
+
+/* One guarded pass.  Returns false if it threw. */
+static bool render_pass(int n)
+{
+    try {
+        do_render_inner();
+        return true;
+    } catch (Platform::Exception^ e) {
+        char msg[160];
+        size_t len = 0;
+        msg[0] = 0;
+        wcstombs_s(&len, msg, sizeof(msg), e->Message->Data(), _TRUNCATE);
+        log_render_failure(n, msg, (unsigned)e->HResult);
+    } catch (const std::exception &e) {
+        log_render_failure(n, e.what(), 0);
+    } catch (...) {
+        log_render_failure(n, "unknown exception", 0);
+    }
+    return false;
 }
 
 /* Runs on the UI thread.  An exception escaping a dispatched handler would
@@ -817,101 +1194,71 @@ static void log_layout(void)
 static void do_render(void)
 {
     static int s_renders = 0;
+    static bool s_in_render = false;
+    static bool s_again = false;
     char lb[300];
-    try {
-        do_render_inner();
-        if (s_renders == 0) {
-            /* first tree is up: take the "Loading..." indicator away
-               (it sits on top of RootPanel in MainPage.xaml) */
-            auto host = dynamic_cast<FrameworkElement^>(s_root_panel->Parent);
-            auto lp = host ? dynamic_cast<UIElement^>(host->FindName("LoadingPanel")) : nullptr;
-            if (lp) lp->Visibility = Windows::UI::Xaml::Visibility::Collapsed;
-            host_log(lp ? "[xaml] loading panel hidden" : "[xaml] loading panel NOT FOUND");
+
+    /* a XAML call made by a render can come back in here: finish first */
+    if (s_in_render) { s_again = true; return; }
+    s_in_render = true;
+
+    do {
+        s_again = false;
+        s_stat_created = s_stat_updated = s_stat_relaid = s_stat_removed = 0;
+
+        if (!render_pass(s_renders + 1)) {
+            /* the retained elements can no longer be trusted: start over
+               (this loses the keyboard focus, but keeps the UI alive) */
+            host_log("[xaml] rebuilding every element from scratch");
+            reset_all();
+            render_pass(s_renders + 1);
         }
-        if (s_renders < 4) {
-            /* once layout has certainly run, report what actually got a size */
-            auto timer = ref new DispatcherTimer();
-            Windows::Foundation::TimeSpan ts;
-            ts.Duration = 8000000;    /* 0.8 s in 100 ns units */
-            timer->Interval = ts;
-            timer->Tick += ref new Windows::Foundation::EventHandler<Object^>(
-                [timer](Object^, Object^) {
-                    timer->Stop();
-                    log_layout();
-                });
-            timer->Start();
-        }
-        if (s_renders < 5) {
-            _snprintf(lb, sizeof(lb), "[xaml] render #%d ok: %u elements realized, root panel children=%u",
-                      s_renders + 1, (unsigned)s_elements.size(),
-                      (unsigned)s_root_panel->Children->Size);
-            lb[sizeof(lb) - 1] = 0;
-            host_log(lb);
-        }
-    } catch (Platform::Exception^ e) {
-        char msg[160];
-        size_t n = 0;
-        msg[0] = 0;
-        wcstombs_s(&n, msg, sizeof(msg), e->Message->Data(), _TRUNCATE);
-        _snprintf(lb, sizeof(lb), "[xaml] render #%d FAILED: WinRT exception hr=%08x %s",
-                  s_renders + 1, (unsigned)e->HResult, msg);
-        lb[sizeof(lb) - 1] = 0;
-        host_log(lb);
-    } catch (const std::exception &e) {
-        _snprintf(lb, sizeof(lb), "[xaml] render #%d FAILED: C++ exception %s", s_renders + 1, e.what());
-        lb[sizeof(lb) - 1] = 0;
-        host_log(lb);
-    } catch (...) {
-        _snprintf(lb, sizeof(lb), "[xaml] render #%d FAILED: unknown exception", s_renders + 1);
-        lb[sizeof(lb) - 1] = 0;
-        host_log(lb);
-    }
-    s_renders++;
-}
 
-static void do_render_inner(void)
-{
-    int32_t root_id = view_tree_root();
-    if (root_id == 0) return;
-
-    const ViewNode *root = view_tree_get(root_id);
-    if (!root) return;
-
-    /* which input has the keyboard? */
-    int32_t focused_id = 0;
-    {
-        auto focused = dynamic_cast<Control^>(FocusManager::GetFocusedElement());
-        if (focused) {
-            for (auto it = s_inputs.begin(); it != s_inputs.end(); ++it)
-                if (it->second == focused) { focused_id = it->first; break; }
-        }
-    }
-
-    s_root_panel->Children->Clear();
-    s_elements.clear();
-
-    UIElement^ root_el = realize_node(root);
-    if (root_el)
-        s_root_panel->Children->Append(root_el);
-
-    /* forget inputs whose node is gone; give the keyboard back */
-    for (auto it = s_inputs.begin(); it != s_inputs.end(); ) {
-        if (!view_tree_get(it->first)) {
-            auto w = s_input_wrappers.find(it->first);
-            if (w != s_input_wrappers.end()) {
-                w->second->Child = nullptr;
-                s_input_wrappers.erase(w);
+        try {
+            bool have_tree = !s_nodes.empty();
+            if (s_renders == 0 && have_tree) {
+                /* first tree is up: take the "Loading..." indicator away
+                   (it sits on top of RootPanel in MainPage.xaml) */
+                auto host = dynamic_cast<FrameworkElement^>(s_root_panel->Parent);
+                auto lp = host ? dynamic_cast<UIElement^>(host->FindName("LoadingPanel")) : nullptr;
+                if (lp) lp->Visibility = Windows::UI::Xaml::Visibility::Collapsed;
+                host_log(lp ? "[xaml] loading panel hidden" : "[xaml] loading panel NOT FOUND");
             }
-            it = s_inputs.erase(it);
-        } else {
-            ++it;
+            if (s_renders < 4 && have_tree) {
+                /* once layout has certainly run, report what actually got a size */
+                auto timer = ref new DispatcherTimer();
+                Windows::Foundation::TimeSpan ts;
+                ts.Duration = 8000000;    /* 0.8 s in 100 ns units */
+                timer->Interval = ts;
+                timer->Tick += ref new Windows::Foundation::EventHandler<Object^>(
+                    [timer](Object^, Object^) {
+                        timer->Stop();
+                        log_layout();
+                    });
+                timer->Start();
+            }
+            if (s_stat_created || s_stat_updated || s_stat_relaid || s_stat_removed) {
+                if (s_renders < 200 || (s_renders % 50) == 0) {
+                    _snprintf(lb, sizeof(lb),
+                              "[xaml] render #%d: created=%d updated=%d relaid=%d removed=%d (elements=%u)",
+                              s_renders + 1, s_stat_created, s_stat_updated, s_stat_relaid,
+                              s_stat_removed, (unsigned)s_nodes.size());
+                    lb[sizeof(lb) - 1] = 0;
+                    host_log(lb);
+                }
+            }
+#ifdef XAML_SELFTEST
+            if (have_tree) st_start();
+#endif
+            int32_t focus_id = view_tree_take_focus_request();
+            if (focus_id) focus_node(focus_id, 5);
+        } catch (...) {
+            host_log("[xaml] post-render step failed");
         }
-    }
-    if (focused_id) {
-        auto it = s_inputs.find(focused_id);
-        if (it != s_inputs.end())
-            it->second->Focus(FocusState::Programmatic);
-    }
+        if (!s_nodes.empty()) s_renders++;
+    } while (s_again);
+
+    s_in_render = false;
 }
 
 extern "C" void xaml_renderer_update(void)
@@ -937,7 +1284,9 @@ extern "C" void xaml_renderer_shutdown(void)
         s_root_panel->Children->Clear();
         s_root_panel = nullptr;
     }
-    s_elements.clear();
+    s_nodes.clear();
+    s_known_text.clear();
+    s_root_id = 0;
 }
 
 #else /* !_WIN32 — dev build stubs */

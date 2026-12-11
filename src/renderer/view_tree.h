@@ -93,10 +93,29 @@ typedef struct {
     int32_t  cap_children;
     int         event_count;
     ForceValue  force_value;
+    /* Change tracking for incremental renderers.  All three are taken from
+     * one counter that only grows:
+     *   gen           set when the node is CREATEd (a re-created id differs)
+     *   props_rev     set whenever its props change (CREATE, UPDATE)
+     *   children_rev  set whenever its child list changes */
+    uint32_t    gen;
+    uint32_t    props_rev;
+    uint32_t    children_rev;
 } ViewNode;
 
 void view_tree_init(void);
 void view_tree_destroy(void);
+
+/* The tree is written by the host thread (ops batches) and read by the UI
+ * thread (renderer).  view_tree_apply_ops takes this lock itself; a reader
+ * on another thread holds it for as long as it uses ViewNode pointers.
+ * Recursive. */
+void view_tree_lock(void);
+void view_tree_unlock(void);
+
+/* The node the guest last asked to focus (FOCUS op), once: returns the id
+ * and forgets the request.  0 if there is none pending. */
+int32_t view_tree_take_focus_request(void);
 
 /* Process an ops batch from the guest. */
 void view_tree_apply_ops(const uint8_t *batch, size_t len);

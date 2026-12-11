@@ -552,6 +552,14 @@ void ww_f64(WireWriter *w, double v)
     ww_raw(w, b, 8);
 }
 
+/* A double as a wire VALUE: tag 5, then the 8 bytes (ww_f64 alone writes
+   only the bytes, which is not a decodable value). */
+void ww_real(WireWriter *w, double v)
+{
+    ww_u8(w, 5);
+    ww_f64(w, v);
+}
+
 void ww_object(WireWriter *w, int32_t count)
 {
     ww_u8(w, 8);

@@ -11,6 +11,10 @@
  *   key 671: density (f64)
  *   key 674: screenWidth (f64)
  *   key 675: screenHeight (f64)
+ *
+ * Every field value is a tagged wire value; the doubles must go out with
+ * ww_real (tag 5 + 8 bytes).  Writing the bare 8 bytes made the guest
+ * reject the whole reply ("the reply is malformed").
  */
 #include "bridge.h"
 #include "bridge_modules.h"
@@ -19,10 +23,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Lumia 1020: 768x1280 @ 332 DPI (WXGA, ~2.075 density) */
-#define SCREEN_W  768.0
-#define SCREEN_H  1280.0
-#define DENSITY   2.075
+/* Lumia 1020: 768x1280 physical pixels at scale factor 2, so the XAML
+ * window is 384x640 logical units.  The guest wants logical units plus the
+ * density (as phoenix-qt sends: window size and devicePixelRatio). */
+#define SCREEN_W  384.0
+#define SCREEN_H  640.0
+#define DENSITY   2.0
 
 static const char *g_capabilities[] = {
     "DeviceInfo",
@@ -59,16 +65,16 @@ static jobject handle_constants(JNIEnv *env, const FrameHdr *hdr)
         ww_string_c(&w, g_capabilities[i]);
 
     ww_u16(&w, 649); /* smallestScreenWidth */
-    ww_f64(&w, SCREEN_W < SCREEN_H ? SCREEN_W : SCREEN_H);
+    ww_real(&w, SCREEN_W < SCREEN_H ? SCREEN_W : SCREEN_H);
 
     ww_u16(&w, 671); /* density */
-    ww_f64(&w, DENSITY);
+    ww_real(&w, DENSITY);
 
     ww_u16(&w, 674); /* screenWidth */
-    ww_f64(&w, SCREEN_W);
+    ww_real(&w, SCREEN_W);
 
     ww_u16(&w, 675); /* screenHeight */
-    ww_f64(&w, SCREEN_H);
+    ww_real(&w, SCREEN_H);
 
     args = ww_take(&w, &args_len);
     result = bridge_make_reply(env, hdr, args, args_len, NULL, 0);

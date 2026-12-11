@@ -196,7 +196,7 @@ static jobject textmetrics_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
         ww_init(&w);
         ww_object(&w, 1);
         ww_u16(&w, 0);
-        ww_f64(&w, width);
+        ww_real(&w, width);
         a = ww_take(&w, &al);
         r = bridge_make_reply(env, hdr, a, al, NULL, 0);
         free(a);

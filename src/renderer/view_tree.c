@@ -39,6 +39,39 @@ static int32_t  s_root;
 static int32_t  s_focused;
 static int       s_node_count;
 static int       s_frame_requested;
+static int32_t   s_focus_request;
+static uint32_t  s_rev;            /* source of gen / props_rev / children_rev */
+
+#ifdef _WIN32
+#include <windows.h>
+static CRITICAL_SECTION s_lock;
+static volatile LONG    s_lock_state;   /* 0 none, 1 being made, 2 ready */
+static void lock_ready(void)
+{
+    if (s_lock_state == 2) return;
+    if (InterlockedCompareExchange(&s_lock_state, 1, 0) == 0) {
+        InitializeCriticalSectionEx(&s_lock, 0, 0);
+        InterlockedExchange(&s_lock_state, 2);
+    } else {
+        while (s_lock_state != 2) { /* spin: the other thread is a few instructions away */ }
+    }
+}
+void view_tree_lock(void)   { lock_ready(); EnterCriticalSection(&s_lock); }
+void view_tree_unlock(void) { LeaveCriticalSection(&s_lock); }
+#else
+void view_tree_lock(void)   { }
+void view_tree_unlock(void) { }
+#endif
+
+int32_t view_tree_take_focus_request(void)
+{
+    int32_t id;
+    view_tree_lock();
+    id = s_focus_request;
+    s_focus_request = 0;
+    view_tree_unlock();
+    return id;
+}
 
 /* ---- Hash table ---- */
 
@@ -463,6 +496,8 @@ static void detach_node(int32_t id)
             if (s->node.children[j] != id)
                 s->node.children[w++] = s->node.children[j];
         }
+        if (w != s->node.nchildren)
+            s->node.children_rev = ++s_rev;
         s->node.nchildren = w;
     }
 }
@@ -492,6 +527,9 @@ static void ops_cb(uint8_t op, int32_t id,
         node_set_props(&slot->node, props);
         extract_force_value(&slot->node, props);
         node_set_children(&slot->node, kids, nkids);
+        slot->node.gen = ++s_rev;
+        slot->node.props_rev = slot->node.gen;
+        slot->node.children_rev = slot->node.gen;
         break;
     }
     case OP_UPDATE: {
@@ -500,6 +538,7 @@ static void ops_cb(uint8_t op, int32_t id,
             return;
         node_merge_props(&slot->node, props);
         extract_force_value(&slot->node, props);
+        slot->node.props_rev = ++s_rev;
         break;
     }
     case OP_CHILDREN: {
@@ -507,6 +546,7 @@ static void ops_cb(uint8_t op, int32_t id,
         if (!slot)
             return;
         node_set_children(&slot->node, kids, nkids);
+        slot->node.children_rev = ++s_rev;
         break;
     }
     case OP_DELETE: {
@@ -521,6 +561,7 @@ static void ops_cb(uint8_t op, int32_t id,
         break;
     case OP_FOCUS:
         s_focused = id;
+        s_focus_request = id;
         break;
     case OP_REQUESTFRAME:
         s_frame_requested = 1;
@@ -530,6 +571,7 @@ static void ops_cb(uint8_t op, int32_t id,
         if (!slot || nedits <= 0)
             return;
         node_apply_child_edits(&slot->node, edits, nedits);
+        slot->node.children_rev = ++s_rev;
         break;
     }
     default:
@@ -566,8 +608,10 @@ void view_tree_destroy(void)
 
 void view_tree_apply_ops(const uint8_t *batch, size_t len)
 {
+    view_tree_lock();
     s_frame_requested = 0;
     wire_walk_ops(batch, len, ops_cb, NULL);
+    view_tree_unlock();
 }
 
 int32_t view_tree_root(void)
