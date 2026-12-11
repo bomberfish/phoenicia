@@ -19,6 +19,7 @@
 #include "bridge.h"
 #include "bridge_modules.h"
 #include "wire.h"
+#include "experiment_rewrite.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -81,6 +82,15 @@ void host_websocket_event_text(int32_t id, const uint8_t *data, size_t len)
     WireWriter w;
     uint8_t *args;
     size_t args_len;
+    char *rewritten = NULL;
+    size_t rw_len = 0;
+    const uint8_t *body = data;
+    size_t body_len = len;
+
+    if (experiment_rewrite_ready((const char *)data, len, &rewritten, &rw_len)) {
+        body = (const uint8_t *)rewritten;
+        body_len = rw_len;
+    }
 
     ww_init(&w);
     ww_object(&w, 2);
@@ -90,8 +100,9 @@ void host_websocket_event_text(int32_t id, const uint8_t *data, size_t len)
     ww_string_c(&w, "text");
     args = ww_take(&w, &args_len);
 
-    host_send_event(374, args, args_len, data, len);
+    host_send_event(374, args, args_len, body, body_len);
     free(args);
+    free(rewritten);
 }
 
 void host_websocket_event_binary_ex(int32_t id, const uint8_t *data, size_t len,
