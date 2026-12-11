@@ -165,6 +165,11 @@
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
+    <ClCompile Include="src\host\ws_inflate.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
     <ClCompile Include="src\host\host_database.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
@@ -226,6 +231,7 @@
     <ClInclude Include="src\host\host_input_events.h" />
     <ClInclude Include="src\host\host_main.h" />
     <ClInclude Include="src\host\host_websocket.h" />
+    <ClInclude Include="src\host\ws_inflate.h" />
     <ClInclude Include="src\host\experiment_patch.h" />
     <ClInclude Include="src\host\experiment_rewrite.h" />
   </ItemGroup>

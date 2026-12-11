@@ -10,7 +10,7 @@
  *   293 = sendText   (Id, body)
  *   440 = adopt/open (same as 291)
  *
- * Socket events delivered via host_send_event(374, args, body).
+ * Socket events delivered via host_send_event(378 "@ws", args, body).
  * Wire keys: Id=417, Url=422, Origin=441, CloseCode=442, SocketEvent=443
  *
  * The actual socket I/O is done by platform callbacks registered via
@@ -37,6 +37,12 @@ typedef struct {
 } WsOps;
 
 static WsOps g_ws_ops;
+
+/* "@ws" in the guest's event table.  (374 is "@updates": socket events sent
+ * there are silently ignored and the gateway never comes up.) */
+#define WS_EVENT 378
+
+extern void host_log(const char *msg);
 
 /* Event delivery — provided by host main */
 extern void host_send_event(uint16_t event_id,
@@ -74,7 +80,8 @@ void host_websocket_event_open(int32_t id)
     ww_string_c(&w, "open");
     args = ww_take(&w, &args_len);
 
-    host_send_event(374, args, args_len, NULL, 0);
+    host_log("[ws] event open");
+    host_send_event(WS_EVENT, args, args_len, NULL, 0);
     free(args);
 }
 
@@ -91,6 +98,7 @@ void host_websocket_event_text(int32_t id, const uint8_t *data, size_t len)
     if (experiment_rewrite_ready((const char *)data, len, &rewritten, &rw_len)) {
         body = (const uint8_t *)rewritten;
         body_len = rw_len;
+        host_log("[ws] READY rewritten (text)");
     }
 
     ww_init(&w);
@@ -101,7 +109,7 @@ void host_websocket_event_text(int32_t id, const uint8_t *data, size_t len)
     ww_string_c(&w, "text");
     args = ww_take(&w, &args_len);
 
-    host_send_event(374, args, args_len, body, body_len);
+    host_send_event(WS_EVENT, args, args_len, body, body_len);
     free(args);
     free(rewritten);
 }
@@ -123,6 +131,16 @@ void host_websocket_event_binary_ex(int32_t id, const uint8_t *data, size_t len,
     uint8_t *args;
     size_t args_len;
     int has_stats = (wire_bytes >= 0);
+    char *rewritten = NULL;
+    size_t rw_len = 0;
+
+    /* Decoded gateway JSON delivered as binary: enrol READY like the text path. */
+    if (len > 0 && data[0] == '{' &&
+        experiment_rewrite_ready((const char *)data, len, &rewritten, &rw_len)) {
+        data = (const uint8_t *)rewritten;
+        len = rw_len;
+        host_log("[ws] READY rewritten (binary)");
+    }
 
     ww_init(&w);
     ww_object(&w, 2 + (has_stats ? 4 : 0));
@@ -142,8 +160,9 @@ void host_websocket_event_binary_ex(int32_t id, const uint8_t *data, size_t len,
     }
     args = ww_take(&w, &args_len);
 
-    host_send_event(374, args, args_len, data, len);
+    host_send_event(WS_EVENT, args, args_len, data, len);
     free(args);
+    free(rewritten);
 }
 
 void host_websocket_event_close(int32_t id, int32_t code,
@@ -154,6 +173,12 @@ void host_websocket_event_close(int32_t id, int32_t code,
     size_t args_len;
     int has_code = (code != 0);
     int has_reason = (reason && reason_len > 0);
+    {
+        char lb[400];
+        snprintf(lb, sizeof(lb), "[ws] event close id=%d code=%d reason=%.*s", (int)id, (int)code,
+                 (int)(reason_len > 300 ? 300 : reason_len), reason ? reason : "");
+        host_log(lb);
+    }
 
     ww_init(&w);
     ww_object(&w, 2 + has_code + has_reason);
@@ -171,7 +196,7 @@ void host_websocket_event_close(int32_t id, int32_t code,
     }
     args = ww_take(&w, &args_len);
 
-    host_send_event(374, args, args_len, NULL, 0);
+    host_send_event(WS_EVENT, args, args_len, NULL, 0);
     free(args);
 }
 
@@ -181,6 +206,11 @@ void host_websocket_event_error(int32_t id, const char *message)
     uint8_t *args;
     size_t args_len;
     int has_msg = (message && message[0]);
+    {
+        char lb[600];
+        snprintf(lb, sizeof(lb), "[ws] event error id=%d msg=%.500s", (int)id, message ? message : "");
+        host_log(lb);
+    }
 
     ww_init(&w);
     ww_object(&w, 2 + has_msg);
@@ -194,7 +224,7 @@ void host_websocket_event_error(int32_t id, const char *message)
     }
     args = ww_take(&w, &args_len);
 
-    host_send_event(374, args, args_len, NULL, 0);
+    host_send_event(WS_EVENT, args, args_len, NULL, 0);
     free(args);
 }
 
@@ -236,6 +266,13 @@ static void handle_open(const FrameHdr *hdr)
         origin_len = 0;
     }
 
+    {
+        char lb[400];
+        snprintf(lb, sizeof(lb), "[ws] open id=%d method=%u url=%.*s origin=%.*s",
+                 (int)id, (unsigned)hdr->method, (int)(url_len > 200 ? 200 : url_len), url_str,
+                 (int)(origin_len > 80 ? 80 : origin_len), origin_str);
+        host_log(lb);
+    }
     if (g_ws_ops.open)
         g_ws_ops.open(id, url_str, url_len, origin_str, origin_len, g_ws_ops.ctx);
 
@@ -267,6 +304,11 @@ static void handle_close(const FrameHdr *hdr)
     if (code_val && code_val->tag == WV_I32)
         code = code_val->v.i32;
 
+    {
+        char lb[100];
+        snprintf(lb, sizeof(lb), "[ws] close id=%d code=%d", (int)id, (int)code);
+        host_log(lb);
+    }
     if (g_ws_ops.close)
         g_ws_ops.close(id, code, g_ws_ops.ctx);
 
@@ -293,6 +335,16 @@ static void handle_send(const FrameHdr *hdr, int is_text)
     }
     id = id_val->v.i32;
 
+    {
+        static int s_sends = 0;
+        if (s_sends < 40) {
+            char lb[100];
+            s_sends++;
+            snprintf(lb, sizeof(lb), "[ws] send id=%d %s %u bytes", (int)id,
+                     is_text ? "text" : "binary", (unsigned)hdr->body_len);
+            host_log(lb);
+        }
+    }
     if (is_text) {
         if (g_ws_ops.send_text)
             g_ws_ops.send_text(id, hdr->body, hdr->body_len, g_ws_ops.ctx);

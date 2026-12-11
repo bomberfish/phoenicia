@@ -7,6 +7,7 @@
 #include "pch.h"
 #include "wp_websocket.h"
 #include "host_websocket.h"
+#include "ws_inflate.h"
 
 #include <collection.h>
 #include <ppltasks.h>
@@ -20,14 +21,36 @@ using namespace Windows::Foundation;
 using namespace Windows::Networking::Sockets;
 using namespace Windows::Storage::Streams;
 
+extern "C" void host_log(const char *msg);
+
 #define MAX_SOCKETS 16
+
+/* Log the first few received frames of each kind (size + leading bytes). */
+static void log_rx(int32_t id, const char *kind, const uint8_t *p, size_t len)
+{
+    static volatile LONG s_n = 0;
+    char lb[200];
+    int n, i;
+    if (s_n >= 60) return;
+    InterlockedIncrement(&s_n);
+    n = _snprintf_s(lb, sizeof(lb), _TRUNCATE, "[ws] rx id=%d %s %u bytes:", (int)id, kind, (unsigned)len);
+    for (i = 0; i < 16 && (size_t)i < len && n > 0 && n < (int)sizeof(lb) - 4; i++)
+        n += _snprintf_s(lb + n, sizeof(lb) - n, _TRUNCATE, " %02x", p[i]);
+    host_log(lb);
+}
 
 struct WpSocket {
     int32_t id;
     int active;
     MessageWebSocket^ socket;
     DataWriter^ writer;
+    /* "compress=zlib-stream": the host inflates, as the guest expects. */
+    WsInflate *inflater;
+    uint8_t *pending;
+    size_t pending_len, pending_cap;
 };
+
+#define WS_MAX_MESSAGE (64u * 1024u * 1024u)
 
 static WpSocket s_sockets[MAX_SOCKETS];
 static CRITICAL_SECTION s_ws_lock;
@@ -64,6 +87,11 @@ static void free_socket(WpSocket *ws)
 {
     ws->writer = nullptr;
     ws->socket = nullptr;
+    ws_inflate_free(ws->inflater);
+    ws->inflater = NULL;
+    free(ws->pending);
+    ws->pending = NULL;
+    ws->pending_len = ws->pending_cap = 0;
     ws->active = 0;
 }
 
@@ -77,6 +105,77 @@ static String^ narrow_to_wide(const char *s, size_t len)
     return ref new String(buf);
 }
 
+/* Compressed transport: collect frames until the zlib sync marker, inflate,
+ * and hand the guest the decoded message.  Returns 0 if this socket is not
+ * compressed (the caller forwards the bytes untouched). */
+static int rx_compressed(int32_t id, const uint8_t *data, size_t len)
+{
+    uint8_t *out = NULL;
+    size_t out_len = 0, wire = 0;
+    int rc = 1, bad = 0;
+    ULONGLONG t0 = GetTickCount64(), t1;
+
+    WS_LOCK();
+    WpSocket *ws = find_socket(id);
+    if (!ws || !ws->inflater) {
+        WS_UNLOCK();
+        return 0;
+    }
+    if (len > WS_MAX_MESSAGE - ws->pending_len) {
+        bad = 1;
+    } else {
+        if (ws->pending_len + len > ws->pending_cap) {
+            size_t cap = ws->pending_cap ? ws->pending_cap : 16384;
+            while (cap < ws->pending_len + len) cap *= 2;
+            uint8_t *p = (uint8_t *)realloc(ws->pending, cap);
+            if (p) { ws->pending = p; ws->pending_cap = cap; } else bad = 1;
+        }
+        if (!bad) {
+            memcpy(ws->pending + ws->pending_len, data, len);
+            ws->pending_len += len;
+            if (ws->pending_len >= 4 &&
+                memcmp(ws->pending + ws->pending_len - 4, "\x00\x00\xff\xff", 4) == 0) {
+                wire = ws->pending_len;
+                if (ws_inflate_message(ws->inflater, ws->pending, ws->pending_len,
+                                       &out, &out_len, WS_MAX_MESSAGE) != 0)
+                    bad = 1;
+                else
+                    rc = 2;
+                ws->pending_len = 0;
+            }
+        }
+    }
+    if (bad) {
+        host_log("[ws] inflate failed, closing socket");
+        try { if (ws->socket) ws->socket->Close(1007, ""); } catch (Exception^) {}
+    }
+    WS_UNLOCK();
+
+    if (rc == 2) {
+        static volatile LONG s_n = 0;
+        t1 = GetTickCount64();
+        if (s_n < 40) {
+            char lb[240];
+            InterlockedIncrement(&s_n);
+            _snprintf_s(lb, sizeof(lb), _TRUNCATE, "[ws] inflated id=%d %u -> %u bytes in %u ms: %.120s",
+                        (int)id, (unsigned)wire, (unsigned)out_len, (unsigned)(t1 - t0), "");
+            {
+                size_t n = strlen(lb), k = out_len < 100 ? out_len : 100, i;
+                for (i = 0; i < k && n + 1 < sizeof(lb); i++) {
+                    unsigned char ch = out[i];
+                    lb[n++] = (ch >= 32 && ch < 127) ? (char)ch : '.';
+                }
+                lb[n] = 0;
+            }
+            host_log(lb);
+        }
+        host_websocket_event_binary_ex(id, out, out_len, (int64_t)wire,
+                                       (int64_t)t0, (int64_t)(t1 - t0));
+        free(out);
+    }
+    return 1;
+}
+
 /* Platform callbacks for host_websocket_set_ops() */
 
 static int wp_ws_open(int32_t id, const char *url, size_t url_len,
@@ -85,6 +184,12 @@ static int wp_ws_open(int32_t id, const char *url, size_t url_len,
     (void)ctx;
 
     WS_LOCK();
+    /* Reopening an id replaces the old connection. */
+    WpSocket *old = find_socket(id);
+    if (old) {
+        try { if (old->socket) old->socket->Close(1000, ""); } catch (Exception^) {}
+        free_socket(old);
+    }
     WpSocket *ws = alloc_socket(id);
     WS_UNLOCK();
 
@@ -125,17 +230,23 @@ static int wp_ws_open(int32_t id, const char *url, size_t url_len,
                             WideCharToMultiByte(CP_UTF8, 0,
                                 str->Data(), str->Length(),
                                 buf, blen, NULL, NULL);
+                            log_rx(sock_id, "text", (const uint8_t *)buf, (size_t)blen);
                             host_websocket_event_text(sock_id,
                                 (const uint8_t *)buf, (size_t)blen);
                             free(buf);
                         } else {
                             auto arr = ref new Array<uint8_t>(len);
                             reader->ReadBytes(arr);
-                            host_websocket_event_binary(sock_id,
-                                arr->Data, (size_t)len);
+                            log_rx(sock_id, "binary", arr->Data, (size_t)len);
+                            if (!rx_compressed(sock_id, arr->Data, (size_t)len))
+                                host_websocket_event_binary(sock_id,
+                                    arr->Data, (size_t)len);
                         }
-                    } catch (Exception^) {
-                        /* Ignore read errors during close */
+                    } catch (Exception^ ex) {
+                        /* Read errors happen when the connection drops. */
+                        char eb[120];
+                        _snprintf_s(eb, sizeof(eb), _TRUNCATE, "[ws] rx id=%d failed hr=%08x", (int)sock_id, (unsigned)ex->HResult);
+                        host_log(eb);
                     }
                 });
 
@@ -164,11 +275,24 @@ static int wp_ws_open(int32_t id, const char *url, size_t url_len,
                     WS_UNLOCK();
                 });
 
-        /* Build URI — ensure wss:// */
-        char *url_z = (char *)malloc(url_len + 1);
+        /* Build URI.  The host has an inflate but no Zstandard decoder, so a
+           request for zstd-stream is turned into zlib-stream; either way the
+           guest receives decoded messages. */
+        char *url_z = (char *)malloc(url_len + 16);
         memcpy(url_z, url, url_len);
         url_z[url_len] = '\0';
-        auto uri = ref new Uri(narrow_to_wide(url_z, url_len));
+        {
+            char *z = strstr(url_z, "compress=zstd-stream");
+            if (z) memcpy(z, "compress=zlib-stream", 20);
+            if (strstr(url_z, "compress=zlib-stream")) {
+                WS_LOCK();
+                ws->inflater = ws_inflate_new();
+                WS_UNLOCK();
+                host_log(z ? "[ws] transport compression: zstd-stream requested, using zlib-stream"
+                           : "[ws] transport compression: zlib-stream");
+            }
+        }
+        auto uri = ref new Uri(narrow_to_wide(url_z, strlen(url_z)));
         free(url_z);
 
         create_task(ws->socket->ConnectAsync(uri))

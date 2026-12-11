@@ -160,6 +160,26 @@ jobject bridge_invoke(JNIEnv *env, const uint8_t *frame, size_t len)
     (void)name;
 #endif
 
+    /* Log each distinct module.method the guest calls, once. */
+    {
+        static uint32_t s_seen[256];
+        static int s_nseen = 0;
+        uint32_t key = ((uint32_t)h.module << 16) | (uint32_t)(h.method & 0xFFFF);
+        int k, found = 0;
+        extern void host_log(const char *msg);
+        for (k = 0; k < s_nseen; k++) if (s_seen[k] == key) { found = 1; break; }
+        if (!found && s_nseen < 256) {
+            char lb[160];
+            void *tmpctx;
+            s_seen[s_nseen++] = key;
+            snprintf(lb, sizeof(lb), "[bridge] first invoke %s(%u).%u req=%d args=%d body=%u%s",
+                     name ? name : "mod", (unsigned)h.module, (unsigned)h.method,
+                     (int)h.req, (int)h.args_len, (unsigned)h.body_len,
+                     find_module(h.module, &tmpctx) ? "" : " [NO HANDLER]");
+            host_log(lb);
+        }
+    }
+
     /* Invoke sink gets first crack */
     if (sink)
         return sink(env, &h, sctx);
