@@ -202,10 +202,10 @@ static VtProp prop_from_wv(uint16_t key, const Wv *wv)
         break;
     }
     case WV_RECT:
-        p.v.rect[0] = val->v.rect[0];
-        p.v.rect[1] = val->v.rect[1];
-        p.v.rect[2] = val->v.rect[2];
-        p.v.rect[3] = val->v.rect[3];
+        p.v.rect[0] = wv->v.rect[0];
+        p.v.rect[1] = wv->v.rect[1];
+        p.v.rect[2] = wv->v.rect[2];
+        p.v.rect[3] = wv->v.rect[3];
         break;
     default:
         break;

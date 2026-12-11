@@ -75,7 +75,7 @@ static uint32_t parse_hex_color(const char *s, int len)
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
-static SolidColorBrush^ color_from_prop(const ViewProp *p)
+static SolidColorBrush^ color_from_prop(const VtProp *p)
 {
     if (p->tag == 3) return brush_argb((uint32_t)p->v.i32);
     if (p->tag == 6 && p->v.str.data)
@@ -297,6 +297,34 @@ static UIElement^ make_input(const ViewNode *node)
     return tb;
 }
 
+static Thickness get_thickness(const ViewNode *node, uint16_t prop_key)
+{
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == prop_key) {
+            if (node->props[i].tag == 9) {
+                const float *r = node->props[i].v.rect;
+                return Thickness((double)r[3], (double)r[0],
+                                 (double)r[1], (double)r[2]);
+            }
+            double p = 0;
+            if (node->props[i].tag == 5) p = node->props[i].v.f64;
+            else if (node->props[i].tag == 3) p = (double)node->props[i].v.i32;
+            if (p > 0) return Thickness(p);
+        }
+    }
+    return Thickness(0);
+}
+
+static Thickness get_padding(const ViewNode *node)
+{
+    return get_thickness(node, PROP_PADDING);
+}
+
+static Thickness get_margin(const ViewNode *node)
+{
+    return get_thickness(node, PROP_MARGIN);
+}
+
 static void apply_layout_props(FrameworkElement^ el, const ViewNode *node)
 {
     for (int32_t i = 0; i < node->prop_count; i++) {
@@ -321,36 +349,6 @@ static void apply_layout_props(FrameworkElement^ el, const ViewNode *node)
         el->Margin = m;
 }
 
-static Thickness get_thickness(const ViewNode *node, uint16_t prop_key)
-{
-    for (int32_t i = 0; i < node->prop_count; i++) {
-        if (node->props[i].key == prop_key) {
-            if (node->props[i].tag == 9) {
-                /* RECT: 4 floats in wire order (top, right, bottom, left)
-                 * WP8.1 Thickness is (left, top, right, bottom) */
-                const float *r = node->props[i].v.rect;
-                return Thickness((double)r[3], (double)r[0],
-                                 (double)r[1], (double)r[2]);
-            }
-            double p = 0;
-            if (node->props[i].tag == 5) p = node->props[i].v.f64;
-            else if (node->props[i].tag == 3) p = (double)node->props[i].v.i32;
-            if (p > 0) return Thickness(p);
-        }
-    }
-    return Thickness(0);
-}
-
-static Thickness get_padding(const ViewNode *node)
-{
-    return get_thickness(node, PROP_PADDING);
-}
-
-static Thickness get_margin(const ViewNode *node)
-{
-    return get_thickness(node, PROP_MARGIN);
-}
-
 static UIElement^ make_view(const ViewNode *node)
 {
     auto border = ref new Border();
@@ -370,7 +368,11 @@ static UIElement^ make_view(const ViewNode *node)
     apply_bg_border(border, node);
     border->Padding = get_padding(node);
     apply_layout_props(border, node);
-    realize_children_into(sp, node);
+    double gap = get_gap(node);
+    if (gap > 0)
+        realize_children_gap(sp, node, gap);
+    else
+        realize_children_into(sp, node);
     border->Child = sp;
 
     bool pressable = view_tree_node_bool(node, PROP_PRESSABLE);
@@ -414,7 +416,11 @@ static UIElement^ make_stack(const ViewNode *node)
         }
     }
 
-    realize_children_into(sp, node);
+    double gap = get_gap(node);
+    if (gap > 0)
+        realize_children_gap(sp, node, gap);
+    else
+        realize_children_into(sp, node);
     return sp;
 }
 
