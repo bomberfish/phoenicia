@@ -53,13 +53,7 @@ void bridge_modules_init(void)
     host_networking_register();
     host_websocket_register();
 
-    /* Access (1) + AccessSignIn (1255) deliberately NOT registered.
-     * phoenix-qt returns NULL for these — the guest owns the entire
-     * login state machine via its own UI, HTTP (Networking 43), and
-     * Storage (52) for token persistence. Registering Access handlers
-     * risks steering the guest into an OAuth/platform path we can't
-     * support. Code kept in host_access.c for future reference. */
-    /* host_access_register(); */
+    host_access_register();
 
     host_appstate_register();
     host_crypto_register();
