@@ -1,16 +1,41 @@
 /*
  * Host module: DeviceInfo (24)
- * Reports device constants spoofed as Android to Discord servers.
+ * Returns device constants spoofed as an Android device.
  */
 #include "host_common.h"
 #include "host_registry.h"
 #include <stdarg.h>
 
-/* Method IDs */
-#define DEVINFO_CONSTANTS     114
-#define DEVINFO_SET_TEXT_ZOOM 1699
+#define DEVICEINFO_CONSTANTS    114
+#define DEVICEINFO_SET_ZOOM     1699
 
-static int s_text_zoom = 100;
+static const char *DEVICE_CONSTANTS_JSON =
+    "{"
+    "\"os\":\"android\","
+    "\"osVersion\":\"5.0\","
+    "\"device\":\"Lumia 1020\","
+    "\"model\":\"Nokia Lumia 1020\","
+    "\"manufacturer\":\"Nokia\","
+    "\"brand\":\"Nokia\","
+    "\"sdkInt\":21,"
+    "\"densityDpi\":332,"
+    "\"widthPixels\":768,"
+    "\"heightPixels\":1280,"
+    "\"locale\":\"en_US\","
+    "\"timezone\":\"America/New_York\","
+    "\"appVersion\":\"356207\","
+    "\"appVersionName\":\"256.5\","
+    "\"buildNumber\":\"356207\","
+    "\"isEmulator\":false,"
+    "\"isTablet\":false,"
+    "\"hasNotch\":false,"
+    "\"statusBarHeight\":24,"
+    "\"navigationBarHeight\":48,"
+    "\"safeAreaInsets\":{\"top\":24,\"bottom\":0,\"left\":0,\"right\":0},"
+    "\"fontScale\":1.0,"
+    "\"screenWidth\":768,"
+    "\"screenHeight\":1280"
+    "}";
 
 int host_deviceinfo_handler(int method_id, const char *args_json,
                             const uint8_t *body, size_t body_len,
@@ -21,42 +46,14 @@ int host_deviceinfo_handler(int method_id, const char *args_json,
     *result_body_len = 0;
 
     switch (method_id) {
-    case DEVINFO_CONSTANTS: {
+    case DEVICEINFO_CONSTANTS:
         HOST_LOG("DeviceInfo.constants");
-        *result_json = json_result(
-            "{"
-            "\"os\":\"android\","
-            "\"osVersion\":\"5.0\","
-            "\"device\":\"Lumia 1020\","
-            "\"model\":\"Nokia Lumia 1020\","
-            "\"manufacturer\":\"Nokia\","
-            "\"brand\":\"Nokia\","
-            "\"sdkInt\":21,"
-            "\"densityDpi\":332,"
-            "\"widthPixels\":768,"
-            "\"heightPixels\":1280,"
-            "\"locale\":\"en_US\","
-            "\"timezone\":\"America/New_York\","
-            "\"appVersion\":\"356207\","
-            "\"appVersionName\":\"256.5\","
-            "\"buildNumber\":\"356207\","
-            "\"codePushVersion\":null,"
-            "\"isEmulator\":false,"
-            "\"isTablet\":false,"
-            "\"hasFoldSeam\":false,"
-            "\"systemName\":\"Android\","
-            "\"fingerprint\":\"Nokia/Lumia1020/lumia1020:5.0/LRX21M/356207:user/release-keys\","
-            "\"supportedAbis\":[\"armeabi-v7a\",\"armeabi\"],"
-            "\"textZoom\":%d"
-            "}", s_text_zoom);
+        *result_json = json_result("%s", DEVICE_CONSTANTS_JSON);
         return 0;
-    }
-    case DEVINFO_SET_TEXT_ZOOM: {
-        s_text_zoom = json_get_int(args_json, "zoom", 100);
-        HOST_LOG("DeviceInfo.setTextZoom %d", s_text_zoom);
+    case DEVICEINFO_SET_ZOOM:
+        HOST_LOG("DeviceInfo.setTextZoom (no-op)");
         *result_json = json_result("{\"ok\":true}");
         return 0;
-    }
     default:
         *result_json = json_result(
             "{\"error\":\"unknown_method\",\"module\":24,\"method\":%d}",
