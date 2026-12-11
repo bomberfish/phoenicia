@@ -12,6 +12,21 @@
 #include <string.h>
 #include <stdio.h>
 
+extern void host_log(const char *msg);
+
+/* WP8.1 memory-mapped file APIs — declared here because the phone SDK headers
+ * don't always expose them through the standard windows.h path. */
+#ifndef _MEMORYAPI_MMAP_DECL
+#define _MEMORYAPI_MMAP_DECL
+WINBASEAPI HANDLE WINAPI CreateFileMappingFromApp(
+    HANDLE hFile, PSECURITY_ATTRIBUTES sa, ULONG flProtect,
+    ULONG64 dwMaximumSize, PCWSTR lpName);
+WINBASEAPI PVOID WINAPI MapViewOfFileFromApp(
+    HANDLE hFileMappingObject, ULONG dwDesiredAccess,
+    ULONG64 dwFileOffset, SIZE_T dwNumberOfBytesToMap);
+WINBASEAPI BOOL WINAPI UnmapViewOfFile(LPCVOID lpBaseAddress);
+#endif
+
 #ifndef PAGE_EXECUTE_READWRITE
 #define PAGE_EXECUTE_READWRITE 0x40
 #endif
@@ -222,12 +237,23 @@ static elf_soinfo_t g_loaded[MAX_LOADED];
 static int g_loaded_count;
 
 /* ========================================================================
- * File reading helper
+ * File I/O helpers — memory-mapped for large files, malloc for small
  * ======================================================================== */
 
-static uint8_t *read_file(const char *path, size_t *out_size)
+typedef struct {
+    const uint8_t *data;
+    size_t         size;
+    HANDLE         file_handle;
+    HANDLE         mapping_handle;
+    int            is_mapped;    /* 1 = mmap'd, 0 = malloc'd */
+} file_view_t;
+
+static int file_view_open(file_view_t *fv, const char *path)
 {
     wchar_t wpath[MAX_PATH];
+    memset(fv, 0, sizeof(*fv));
+    fv->file_handle = INVALID_HANDLE_VALUE;
+
     MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH);
 
     CREATEFILE2_EXTENDED_PARAMETERS params;
@@ -235,46 +261,220 @@ static uint8_t *read_file(const char *path, size_t *out_size)
     params.dwSize = sizeof(params);
     params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
 
-    HANDLE h = CreateFile2(wpath, GENERIC_READ, FILE_SHARE_READ,
-                           OPEN_EXISTING, &params);
-    if (h == INVALID_HANDLE_VALUE) return NULL;
+    fv->file_handle = CreateFile2(wpath, GENERIC_READ, FILE_SHARE_READ,
+                                  OPEN_EXISTING, &params);
+    if (fv->file_handle == INVALID_HANDLE_VALUE) return -1;
 
     FILE_STANDARD_INFO info;
-    if (!GetFileInformationByHandleEx(h, FileStandardInfo, &info, sizeof(info))) {
-        CloseHandle(h);
-        return NULL;
+    if (!GetFileInformationByHandleEx(fv->file_handle, FileStandardInfo,
+                                      &info, sizeof(info))) {
+        CloseHandle(fv->file_handle);
+        fv->file_handle = INVALID_HANDLE_VALUE;
+        return -1;
     }
 
-    size_t file_size = (size_t)info.EndOfFile.QuadPart;
-    uint8_t *buf = (uint8_t*)malloc(file_size);
-    if (!buf) { CloseHandle(h); return NULL; }
+    fv->size = (size_t)info.EndOfFile.QuadPart;
 
-    DWORD bytes_read;
-    /* Read in chunks for large files */
-    size_t total_read = 0;
-    while (total_read < file_size) {
-        DWORD chunk = (DWORD)((file_size - total_read > 0x7FFFFFFF) ?
-                              0x7FFFFFFF : (file_size - total_read));
-        if (!ReadFile(h, buf + total_read, chunk, &bytes_read, NULL) || bytes_read == 0) {
-            free(buf);
-            CloseHandle(h);
-            return NULL;
+    /* Try memory-mapped I/O first (no extra malloc, OS pages in on demand) */
+    fv->mapping_handle = CreateFileMappingFromApp(
+        fv->file_handle, NULL, PAGE_READONLY, 0, NULL);
+    if (fv->mapping_handle) {
+        fv->data = (const uint8_t *)MapViewOfFileFromApp(
+            fv->mapping_handle, FILE_MAP_READ, 0, 0);
+        if (fv->data) {
+            fv->is_mapped = 1;
+            return 0;
         }
-        total_read += bytes_read;
+        CloseHandle(fv->mapping_handle);
+        fv->mapping_handle = NULL;
     }
 
-    CloseHandle(h);
-    *out_size = file_size;
-    return buf;
+    /* Fallback: malloc + ReadFile (small files, or if mmap not available) */
+    {
+        uint8_t *buf = (uint8_t*)malloc(fv->size);
+        DWORD bytes_read;
+        size_t total_read = 0;
+        if (!buf) {
+            CloseHandle(fv->file_handle);
+            fv->file_handle = INVALID_HANDLE_VALUE;
+            return -1;
+        }
+        while (total_read < fv->size) {
+            DWORD chunk = (DWORD)((fv->size - total_read > 0x7FFFFFFF) ?
+                                  0x7FFFFFFF : (fv->size - total_read));
+            if (!ReadFile(fv->file_handle, buf + total_read, chunk,
+                          &bytes_read, NULL) || bytes_read == 0) {
+                free(buf);
+                CloseHandle(fv->file_handle);
+                fv->file_handle = INVALID_HANDLE_VALUE;
+                return -1;
+            }
+            total_read += bytes_read;
+        }
+        fv->data = buf;
+        fv->is_mapped = 0;
+    }
+    return 0;
+}
+
+static void file_view_close(file_view_t *fv)
+{
+    if (fv->is_mapped) {
+        if (fv->data) UnmapViewOfFile((void*)fv->data);
+        if (fv->mapping_handle) CloseHandle(fv->mapping_handle);
+    } else {
+        free((void*)fv->data);
+    }
+    if (fv->file_handle != INVALID_HANDLE_VALUE)
+        CloseHandle(fv->file_handle);
+    memset(fv, 0, sizeof(*fv));
+    fv->file_handle = INVALID_HANDLE_VALUE;
 }
 
 /* ========================================================================
  * 32-bit ARM ELF loading
  * ======================================================================== */
 
+/* Android packed relocations (SLEB128/LEB128 encoded) */
+#define DT_ANDROID_REL   0x6000000f
+#define DT_ANDROID_RELSZ 0x60000010
+
+static uint32_t read_uleb128(const uint8_t **pp, const uint8_t *end)
+{
+    uint32_t result = 0;
+    int shift = 0;
+    while (*pp < end) {
+        uint8_t b = *(*pp)++;
+        result |= (uint32_t)(b & 0x7f) << shift;
+        if (!(b & 0x80)) break;
+        shift += 7;
+    }
+    return result;
+}
+
+static int32_t read_sleb128(const uint8_t **pp, const uint8_t *end)
+{
+    int32_t result = 0;
+    int shift = 0;
+    uint8_t b;
+    while (*pp < end) {
+        b = *(*pp)++;
+        result |= (int32_t)(b & 0x7f) << shift;
+        shift += 7;
+        if (!(b & 0x80)) {
+            if (shift < 32 && (b & 0x40))
+                result |= -(1 << shift);
+            break;
+        }
+    }
+    return result;
+}
+
+static void apply_one_reloc(elf_soinfo_t *si, uint32_t r_offset,
+                            uint32_t r_info, Elf32_Addr min_vaddr)
+{
+    uint32_t type = ELF32_R_TYPE(r_info);
+    uint32_t sym  = ELF32_R_SYM(r_info);
+    uint32_t *target = (uint32_t*)(si->base + r_offset - min_vaddr);
+
+    switch (type) {
+    case R_ARM_RELATIVE:
+        *target += (uint32_t)(uintptr_t)si->base - min_vaddr;
+        break;
+    case R_ARM_ABS32:
+    case R_ARM_GLOB_DAT:
+    case R_ARM_JUMP_SLOT: {
+        const char *sym_name = si->strtab + si->symtab32[sym].st_name;
+        void *resolved = resolve_symbol(sym_name);
+        if (!resolved && ELF32_ST_BIND(si->symtab32[sym].st_info) != STB_WEAK) {
+            OutputDebugStringA("ELF: unresolved: ");
+            OutputDebugStringA(sym_name);
+            OutputDebugStringA("\n");
+        }
+        *target = (uint32_t)(uintptr_t)(resolved ? resolved : (void*)0);
+        break;
+    }
+    case R_ARM_REL32: {
+        const char *sym_name = si->strtab + si->symtab32[sym].st_name;
+        void *resolved = resolve_symbol(sym_name);
+        if (resolved)
+            *target = (uint32_t)((uintptr_t)resolved - (uintptr_t)target);
+        break;
+    }
+    case R_ARM_NONE:
+        break;
+    default:
+        break;
+    }
+}
+
+static int apply_android_rel(elf_soinfo_t *si, const uint8_t *packed,
+                             size_t packed_size, Elf32_Addr min_vaddr)
+{
+    const uint8_t *p = packed;
+    const uint8_t *end = packed + packed_size;
+    uint32_t reloc_count = 0;
+
+    /* Verify "APS2" signature */
+    if (packed_size < 4 || p[0] != 'A' || p[1] != 'P' ||
+        p[2] != 'S' || p[3] != '2') {
+        set_error("Bad ANDROID_REL signature");
+        return -1;
+    }
+    p += 4;
+
+    reloc_count = read_uleb128(&p, end);
+    if (!reloc_count) return 0;
+
+    uint32_t r_offset = read_uleb128(&p, end);
+    uint32_t r_info = 0;
+
+    while (p < end) {
+        uint32_t group_size  = read_uleb128(&p, end);
+        uint32_t group_flags = read_uleb128(&p, end);
+        uint32_t grouped_by_info = group_flags & 1;
+        uint32_t grouped_by_offset_delta = group_flags & 2;
+        uint32_t grouped_by_addend = group_flags & 4;
+        (void)grouped_by_addend; /* REL, not RELA — no addend */
+
+        uint32_t group_r_info = 0;
+        uint32_t group_offset_delta = 0;
+
+        if (grouped_by_info)
+            group_r_info = read_uleb128(&p, end);
+        if (grouped_by_offset_delta)
+            group_offset_delta = read_uleb128(&p, end);
+        if (grouped_by_addend)
+            read_sleb128(&p, end); /* skip addend for REL */
+
+        for (uint32_t i = 0; i < group_size && p <= end; i++) {
+            uint32_t offset_delta;
+            if (grouped_by_offset_delta) {
+                offset_delta = group_offset_delta;
+            } else {
+                offset_delta = read_uleb128(&p, end);
+            }
+            r_offset += offset_delta;
+
+            if (grouped_by_info) {
+                r_info = group_r_info;
+            } else {
+                r_info = read_uleb128(&p, end);
+            }
+
+            if (!grouped_by_addend && (group_flags & 8))
+                read_sleb128(&p, end); /* per-entry addend, skip */
+
+            apply_one_reloc(si, r_offset, r_info, min_vaddr);
+        }
+    }
+    return 0;
+}
+
 static int load_elf32(elf_soinfo_t *si, const uint8_t *file_data, size_t file_size)
 {
     const Elf32_Ehdr *ehdr = (const Elf32_Ehdr*)file_data;
+    char lb[256];
 
     if (ehdr->e_machine != EM_ARM) {
         set_error("Not an ARM ELF (machine=%d)", ehdr->e_machine);
@@ -303,16 +503,24 @@ static int load_elf32(elf_soinfo_t *si, const uint8_t *file_data, size_t file_si
     max_vaddr = (max_vaddr + 0xFFF) & ~0xFFF;
     si->size = max_vaddr - min_vaddr;
 
-    /* Allocate memory (RWX so we can relocate then set proper protections) */
+    snprintf(lb, sizeof(lb), "[elf32] need %u bytes (%u MB), vaddr=[%08x,%08x)",
+             (unsigned)si->size, (unsigned)(si->size >> 20),
+             (unsigned)min_vaddr, (unsigned)max_vaddr);
+    host_log(lb);
+
+    /* MEM_COMMIT already zeros pages — no memset needed */
     si->base = (uint8_t*)VirtualAlloc(NULL, si->size,
                                        MEM_COMMIT | MEM_RESERVE,
                                        PAGE_EXECUTE_READWRITE);
     if (!si->base) {
+        snprintf(lb, sizeof(lb), "[elf32] VirtualAlloc FAILED for %u bytes, err=%u",
+                 (unsigned)si->size, (unsigned)GetLastError());
+        host_log(lb);
         set_error("VirtualAlloc failed for %u bytes", (unsigned)si->size);
         return -1;
     }
-
-    memset(si->base, 0, si->size);
+    snprintf(lb, sizeof(lb), "[elf32] VirtualAlloc OK at %p", (void*)si->base);
+    host_log(lb);
 
     /* Load PT_LOAD segments */
     for (int i = 0; i < ehdr->e_phnum; i++) {
@@ -324,9 +532,13 @@ static int load_elf32(elf_soinfo_t *si, const uint8_t *file_data, size_t file_si
                 set_error("PT_LOAD segment extends past file end");
                 return -1;
             }
+            snprintf(lb, sizeof(lb), "[elf32] LOAD seg: off=%08x sz=%08x -> %p",
+                     (unsigned)phdr[i].p_offset, (unsigned)phdr[i].p_filesz, (void*)dest);
+            host_log(lb);
             memcpy(dest, file_data + phdr[i].p_offset, phdr[i].p_filesz);
         }
     }
+    host_log("[elf32] segments loaded");
 
     /* Find PT_DYNAMIC */
     for (int i = 0; i < ehdr->e_phnum; i++) {
@@ -343,11 +555,13 @@ static int load_elf32(elf_soinfo_t *si, const uint8_t *file_data, size_t file_si
 
     /* Parse dynamic section */
     Elf32_Addr base_off = (Elf32_Addr)(uintptr_t)si->base - min_vaddr;
-    size_t rel_size = 0, relsz = 0, pltrelsz = 0;
+    size_t relsz = 0, pltrelsz = 0;
     int pltrel_type = 0;
     Elf32_Addr jmprel = 0, rel_addr = 0;
     Elf32_Addr init_array_addr = 0;
     size_t init_array_sz = 0;
+    Elf32_Addr android_rel_addr = 0;
+    size_t android_rel_sz = 0;
 
     for (Elf32_Dyn *d = si->dynamic32; d->d_tag != DT_NULL; d++) {
         switch (d->d_tag) {
@@ -390,8 +604,15 @@ static int load_elf32(elf_soinfo_t *si, const uint8_t *file_data, size_t file_si
         case DT_GNU_HASH:
             si->gnu_hash = (uint32_t*)(d->d_un.d_ptr + base_off);
             break;
+        case DT_ANDROID_REL:
+            android_rel_addr = d->d_un.d_ptr;
+            break;
+        case DT_ANDROID_RELSZ:
+            android_rel_sz = d->d_un.d_val;
+            break;
         }
     }
+    host_log("[elf32] dynamic parsed");
 
     if (rel_addr) {
         si->rel = (Elf32_Rel*)(rel_addr + base_off);
@@ -406,64 +627,43 @@ static int load_elf32(elf_soinfo_t *si, const uint8_t *file_data, size_t file_si
         si->init_array_count = init_array_sz / sizeof(Elf32_Addr);
     }
 
-    /* Apply relocations */
-    for (size_t i = 0; i < si->rel_count; i++) {
-        uint32_t type = ELF32_R_TYPE(si->rel[i].r_info);
-        uint32_t sym  = ELF32_R_SYM(si->rel[i].r_info);
-        uint32_t *target = (uint32_t*)(si->base + si->rel[i].r_offset - min_vaddr);
+    /* Apply standard relocations */
+    snprintf(lb, sizeof(lb), "[elf32] relocs: rel=%u plt=%u android=%u",
+             (unsigned)si->rel_count, (unsigned)si->plt_rel_count,
+             (unsigned)android_rel_sz);
+    host_log(lb);
 
-        switch (type) {
-        case R_ARM_RELATIVE:
-            *target += (uint32_t)(uintptr_t)si->base - min_vaddr;
-            break;
-        case R_ARM_ABS32:
-        case R_ARM_GLOB_DAT:
-        case R_ARM_JUMP_SLOT: {
-            const char *sym_name = si->strtab + si->symtab32[sym].st_name;
-            void *resolved = resolve_symbol(sym_name);
-            if (!resolved && ELF32_ST_BIND(si->symtab32[sym].st_info) != STB_WEAK) {
-                /* Log but don't fail — use a stub that crashes if called */
-                OutputDebugStringA("ELF: unresolved symbol: ");
-                OutputDebugStringA(sym_name);
-                OutputDebugStringA("\n");
-            }
-            *target = (uint32_t)(uintptr_t)(resolved ? resolved : (void*)0);
-            break;
-        }
-        case R_ARM_REL32: {
-            const char *sym_name = si->strtab + si->symtab32[sym].st_name;
-            void *resolved = resolve_symbol(sym_name);
-            if (resolved) {
-                *target = (uint32_t)((uintptr_t)resolved - (uintptr_t)target);
-            }
-            break;
-        }
-        case R_ARM_NONE:
-            break;
-        default:
-            OutputDebugStringA("ELF: unknown ARM reloc type\n");
-            break;
-        }
+    for (size_t i = 0; i < si->rel_count; i++) {
+        apply_one_reloc(si, si->rel[i].r_offset, si->rel[i].r_info, min_vaddr);
     }
+    host_log("[elf32] standard relocs done");
 
     /* Apply PLT relocations */
     for (size_t i = 0; i < si->plt_rel_count; i++) {
         uint32_t type = ELF32_R_TYPE(si->plt_rel[i].r_info);
-        uint32_t sym  = ELF32_R_SYM(si->plt_rel[i].r_info);
-        uint32_t *target = (uint32_t*)(si->base + si->plt_rel[i].r_offset - min_vaddr);
-
         if (type == R_ARM_JUMP_SLOT) {
-            const char *sym_name = si->strtab + si->symtab32[sym].st_name;
-            void *resolved = resolve_symbol(sym_name);
-            if (resolved) {
-                *target = (uint32_t)(uintptr_t)resolved;
-            } else if (ELF32_ST_BIND(si->symtab32[sym].st_info) != STB_WEAK) {
-                OutputDebugStringA("ELF: unresolved PLT: ");
-                OutputDebugStringA(sym_name);
-                OutputDebugStringA("\n");
-            }
+            apply_one_reloc(si, si->plt_rel[i].r_offset,
+                            si->plt_rel[i].r_info, min_vaddr);
         }
     }
+    host_log("[elf32] PLT relocs done");
+
+    /* Apply Android packed relocations (APS2 format) */
+    if (android_rel_addr && android_rel_sz) {
+        const uint8_t *packed = (const uint8_t*)(android_rel_addr + base_off);
+        snprintf(lb, sizeof(lb), "[elf32] applying ANDROID_REL (%u bytes packed)",
+                 (unsigned)android_rel_sz);
+        host_log(lb);
+        if (apply_android_rel(si, packed, android_rel_sz, min_vaddr) != 0) {
+            host_log("[elf32] ANDROID_REL failed");
+            return -1;
+        }
+        host_log("[elf32] ANDROID_REL done");
+    }
+
+    snprintf(lb, sizeof(lb), "[elf32] init: func=%08x array=%u entries",
+             (unsigned)si->init_func, (unsigned)si->init_array_count);
+    host_log(lb);
 
     return 0;
 }
@@ -657,6 +857,11 @@ static int load_elf64(elf_soinfo_t *si, const uint8_t *file_data, size_t file_si
 elf_soinfo_t *elf_dlopen(const char *path, int flags)
 {
     (void)flags;
+    {
+        char lb[600];
+        snprintf(lb, sizeof(lb), "[elf] dlopen: %s", path);
+        host_log(lb);
+    }
 
     EnterCriticalSection(&g_loader_lock);
     g_error_buf[0] = 0;
@@ -676,21 +881,20 @@ elf_soinfo_t *elf_dlopen(const char *path, int flags)
         return NULL;
     }
 
-    /* Read the file */
-    size_t file_size = 0;
-    uint8_t *file_data = read_file(path, &file_size);
-    if (!file_data) {
-        set_error("Failed to read: %s", path);
+    host_log("[elf] opening file view");
+    file_view_t fv;
+    if (file_view_open(&fv, path) != 0) {
+        set_error("Failed to open: %s", path);
         LeaveCriticalSection(&g_loader_lock);
         return NULL;
     }
 
     /* Validate ELF magic */
-    if (file_size < 16 ||
-        file_data[0] != ELFMAG0 || file_data[1] != ELFMAG1 ||
-        file_data[2] != ELFMAG2 || file_data[3] != ELFMAG3) {
+    if (fv.size < 16 ||
+        fv.data[0] != ELFMAG0 || fv.data[1] != ELFMAG1 ||
+        fv.data[2] != ELFMAG2 || fv.data[3] != ELFMAG3) {
         set_error("Not an ELF file: %s", path);
-        free(file_data);
+        file_view_close(&fv);
         LeaveCriticalSection(&g_loader_lock);
         return NULL;
     }
@@ -700,17 +904,26 @@ elf_soinfo_t *elf_dlopen(const char *path, int flags)
     strncpy(si->path, path, MAX_PATH - 1);
     si->ref_count = 1;
 
+    {
+        char lb[128];
+        snprintf(lb, sizeof(lb), "[elf] file open OK, %u bytes, class=%d, mmap=%d",
+                 (unsigned)fv.size, fv.data[4], fv.is_mapped);
+        host_log(lb);
+    }
+
     int ret;
-    if (file_data[4] == ELFCLASS64) {
-        ret = load_elf64(si, file_data, file_size);
-    } else if (file_data[4] == ELFCLASS32) {
-        ret = load_elf32(si, file_data, file_size);
+    if (fv.data[4] == ELFCLASS64) {
+        ret = load_elf64(si, fv.data, fv.size);
+    } else if (fv.data[4] == ELFCLASS32) {
+        ret = load_elf32(si, fv.data, fv.size);
     } else {
-        set_error("Unknown ELF class: %d", file_data[4]);
+        set_error("Unknown ELF class: %d", fv.data[4]);
         ret = -1;
     }
 
-    free(file_data);
+    /* Release the file view ASAP — segments are already copied to VirtualAlloc'd memory */
+    file_view_close(&fv);
+    host_log(ret == 0 ? "[elf] load_elf OK" : "[elf] load_elf FAILED");
 
     if (ret != 0) {
         if (si->base) VirtualFree(si->base, 0, MEM_RELEASE);
@@ -723,18 +936,26 @@ elf_soinfo_t *elf_dlopen(const char *path, int flags)
     LeaveCriticalSection(&g_loader_lock);
 
     /* Call init functions */
+    host_log("[elf] calling init functions");
     if (!si->is_64bit) {
         if (si->init_func) {
             typedef void (*init_fn)(void);
+            host_log("[elf] calling DT_INIT");
             ((init_fn)(uintptr_t)si->init_func)();
+            host_log("[elf] DT_INIT returned");
         }
         if (si->init_array) {
+            char lb2[128];
+            snprintf(lb2, sizeof(lb2), "[elf] calling %u init_array entries",
+                     (unsigned)si->init_array_count);
+            host_log(lb2);
             for (size_t i = 0; i < si->init_array_count; i++) {
                 if (si->init_array[i] && si->init_array[i] != (Elf32_Addr)-1) {
                     typedef void (*init_fn)(void);
                     ((init_fn)(uintptr_t)si->init_array[i])();
                 }
             }
+            host_log("[elf] init_array done");
         }
     } else {
         if (si->init_func64) {
