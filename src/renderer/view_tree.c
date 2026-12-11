@@ -704,10 +704,41 @@ static void dump_node(FILE *out, int32_t id, int depth, int max_depth)
         fprintf(out, " \"%.60s\"", text);
     }
 
+    text = view_tree_node_str(node, PROP_VALUE);
+    if (text) {
+        fprintf(out, " value=\"%.60s\"", text);
+    }
+
     uri = view_tree_node_str(node, PROP_URI);
     if (uri) {
         fprintf(out, " <%.80s>", uri);
     }
+
+    /* raw props: key:tag=value (see guest_prop_names.inc for the keys) */
+    {
+        int32_t pi;
+        fprintf(out, " {");
+        for (pi = 0; pi < node->prop_count; pi++) {
+            const VtProp *p = &node->props[pi];
+            if (p->key == PROP_TEXT || p->key == PROP_URI) continue;
+            if (p->tag == WV_I32)      fprintf(out, " %u:i=%d", p->key, (int)p->v.i32);
+            else if (p->tag == WV_I64) fprintf(out, " %u:l=%d", p->key, (int)p->v.i64);
+            else if (p->tag == WV_BOOL) fprintf(out, " %u:b=%d", p->key, p->v.boolean);
+            else if (p->tag == WV_F64) fprintf(out, " %u:f=%g", p->key, p->v.f64);
+            else if (p->tag == WV_STR) fprintf(out, " %u:s=%.24s", p->key, p->v.str.data ? p->v.str.data : "");
+            else if (p->tag == WV_RECT) fprintf(out, " %u:r=%g,%g,%g,%g", p->key, p->v.rect[0], p->v.rect[1], p->v.rect[2], p->v.rect[3]);
+            else if (p->tag == WV_ARR) fprintf(out, " %u:a[%d]", p->key, (int)p->v.arr.count);
+            else                  fprintf(out, " %u:t%u", p->key, p->tag);
+        }
+        fprintf(out, " }");
+    }
+
+    if (view_tree_node_has_event(node, "press"))
+        fprintf(out, " [press]");
+    if (view_tree_node_has_event(node, "changeText"))
+        fprintf(out, " [input]");
+    if (view_tree_node_has_event(node, "submit"))
+        fprintf(out, " [submit]");
 
     fputc('\n', out);
 

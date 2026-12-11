@@ -170,9 +170,19 @@ static void emit_dp_imm(X *x, int op, int s, int rd, int rn, uint32_t v, int rot
     int top = 0, enc = thumb_imm(v);
     int test = (op >= 8 && op <= 11);
 
-    if (enc >= 0 && enc < 0x400 && rot != 0 && s && is_logical(op)) {
-        /* ARM would set C from the rotated constant, T32 would not */
-        unsup(x); return;
+    if (rot != 0 && s && is_logical(op) && (enc < 0 || enc < 0x400)) {
+        /* ARM sets C to bit 31 of the rotated constant.  T32 only does that
+           for its own rotated encodings, so go through a register operand
+           with "ror #1", whose carry-out is bit 31 of the operand. */
+        int t;
+        if (!test && rd == 13) { unsup(x); return; }
+        t = pick(((op == 13 || op == 15) ? 0 : 1u << rn) | (test ? 0 : (1u << rd)) | 0xE000, 12);
+        save_scratch(x, t);
+        mov32(x, t, (v << 1) | (v >> 31));
+        if (!map_dp(op, &top, &rd, &rn, &s)) { unsup(x); return; }
+        t_dp_reg(x, top, s, rd, rn, t, 3, 1);
+        restore_scratch(x, t);
+        return;
     }
     if ((op == 4 || op == 2) && !s && rd == 13 && rn != 13) {
         t_mov_reg(x, 13, rn);
@@ -452,7 +462,17 @@ static int x_mem(X *x, uint32_t a, int k, int rt, AM m)
 
     /* --- post-indexed --- */
     if (!m.isreg && m.imm <= 255) { mem_imm8(x, k, rt, m.rn, m.imm, 0, m.U, 1); return 0; }
-    if (rt == m.rn || (m.isreg && isload && rt == m.rm)) return unsup(x);
+    if (rt == m.rn) return unsup(x);
+    if (m.isreg && isload && rt == m.rm) {
+        /* the load would destroy the index: update the base first */
+        t = pick((1u << rt) | (1u << m.rn) | 0xE000, 12);
+        save_scratch(x, t);
+        t_mov_reg(x, t, m.rn);
+        t_dp_reg(x, m.U ? 8 : 13, 0, m.rn, m.rn, m.rm, m.stype, m.simm);
+        mem_imm12(x, k, rt, t, 0);
+        restore_scratch(x, t);
+        return 0;
+    }
     mem_imm12(x, k, rt, m.rn, 0);
     if (!m.isreg) t_addsub12(x, m.rn, m.rn, m.U, m.imm);
     else t_dp_reg(x, m.U ? 8 : 13, 0, m.rn, m.rn, m.rm, m.stype, m.simm);

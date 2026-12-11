@@ -21,11 +21,15 @@
 extern "C" {
 #endif
 int host_fprintf(FILE *f, const char *fmt, ...);
+int host_fputs(const char *str, FILE *f);
+int host_fputc(int ch, FILE *f);
 #ifdef __cplusplus
 }
 #endif
 #ifndef HOST_STDERR_NO_REDIRECT
 #define fprintf host_fprintf
+#define fputs   host_fputs
+#define fputc   host_fputc
 #endif
 #endif
 

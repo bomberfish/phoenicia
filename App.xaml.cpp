@@ -11,6 +11,8 @@ using namespace Windows::Foundation;
 using namespace Windows::UI::Xaml;
 using namespace Windows::UI::Xaml::Controls;
 
+extern "C" void host_log(const char *msg);
+
 static void write_crash_log(const char *msg)
 {
     auto folder = Windows::Storage::ApplicationData::Current->LocalFolder;
@@ -42,6 +44,10 @@ App::App()
             }
         });
     Suspending += ref new SuspendingEventHandler(this, &App::OnSuspending);
+    Resuming += ref new Windows::Foundation::EventHandler<Object^>(
+        [](Object^ sender, Object^ args) {
+            host_log("[app] resuming");
+        });
 }
 
 void App::OnLaunched(LaunchActivatedEventArgs^ e)
@@ -102,8 +108,13 @@ void App::OnLaunched(LaunchActivatedEventArgs^ e)
 
 void App::OnSuspending(Object^ sender, SuspendingEventArgs^ e)
 {
+    /* Do NOT shut the host down here.  The phone suspends the app whenever
+       it leaves the foreground (lock screen, Start); the OS freezes our
+       threads and thaws them on resume.  Shutting down would leave a dead
+       guest behind a stale UI after every resume. */
     auto deferral = e->SuspendingOperation->GetDeferral();
-    phoenix_host_request_shutdown();
+    write_crash_log("OnSuspending");
+    host_log("[app] suspending (host keeps its state)");
     deferral->Complete();
 }
 

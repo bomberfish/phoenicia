@@ -85,10 +85,15 @@ static void apply_ops_sink(const uint8_t *ops, size_t len, void *ctx)
     xaml_renderer_update();
 #endif
 
-    if (g_ops_batch_count <= 5 || (g_ops_batch_count % 100) == 0)
+    if (g_ops_batch_count <= 12 || (g_ops_batch_count % 100) == 0)
         fprintf(stderr, "[host] ops batch #%lu: %d nodes, root=%d\n",
                 g_ops_batch_count, view_tree_node_count(),
                 (int)view_tree_root());
+#ifdef _WIN32
+    /* show what the guest asked for, for the first few batches */
+    if (g_ops_batch_count <= 1)
+        view_tree_dump(stderr);
+#endif
 }
 
 /* ------------------------------------------------------------------ */
@@ -149,38 +154,106 @@ static void fire_initial_events(void)
 
 #if defined(_WIN32) && (WINAPI_FAMILY == WINAPI_FAMILY_PHONE_APP)
 
-/* WP8.1: timer-queue tick, main thread waits on shutdown event */
+/* WP8.1: the host thread ticks the guest until shutdown is requested */
 
 static GuestRuntime *g_tick_runtime;
 
-static HANDLE g_tick_thread;
 
-static DWORD WINAPI tick_thread_proc(LPVOID param)
+/* #define PHOENICIA_AUTOTEST 1 */   /* uncomment for the scripted smoke test */
+#if defined(_WIN32) && defined(PHOENICIA_AUTOTEST)
+/* ------------------------------------------------------------------ */
+/* Scripted smoke test (debug builds only): drive the real guest       */
+/* without anyone touching the phone, and log what it shows.           */
+/* ------------------------------------------------------------------ */
+#include "host_input_events.h"
+
+/* Depth-first search for a node whose text equals `text`; returns the id
+ * of its nearest ancestor-or-self that accepts `event` (0 if none). */
+static int32_t autotest_find(int32_t id, const char *text, const char *event, int32_t target)
 {
-    (void)param;
-    while (WaitForSingleObjectEx(g_shutdown_event, 16, FALSE) == WAIT_TIMEOUT) {
-        if (g_running && g_tick_runtime) {
-            host_events_drain();
-            guest_runtime_tick(g_tick_runtime);
-        }
+    const ViewNode *n = view_tree_get(id);
+    const char *t;
+    int i;
+    if (!n) return 0;
+    if (view_tree_node_has_event(n, event)) target = id;
+    t = view_tree_node_str(n, PROP_TEXT);
+    if (t && strcmp(t, text) == 0) return target;
+    for (i = 0; i < n->nchildren; i++) {
+        int32_t r = autotest_find(n->children[i], text, event, target);
+        if (r) return r;
     }
     return 0;
 }
+
+static int32_t autotest_first_input(int32_t id)
+{
+    const ViewNode *n = view_tree_get(id);
+    int i;
+    if (!n) return 0;
+    if (view_tree_node_has_event(n, "changeText")) return id;
+    for (i = 0; i < n->nchildren; i++) {
+        int32_t r = autotest_first_input(n->children[i]);
+        if (r) return r;
+    }
+    return 0;
+}
+
+static void autotest_step(unsigned tick)
+{
+    static const struct { unsigned at_tick; const char *action; const char *arg; } script[] = {
+        { 190,  "dump",  NULL },          /* ~3 s  */
+        { 250,  "press", "Log In" },      /* ~4 s  */
+        { 440,  "dump",  NULL },          /* ~7 s  */
+        { 500,  "type",  "phoenicia-smoke-test" },   /* first input field; nothing is submitted */
+        { 620,  "dump",  NULL },
+    };
+    size_t i;
+    for (i = 0; i < sizeof(script) / sizeof(script[0]); i++) {
+        if (script[i].at_tick != tick) continue;
+        if (strcmp(script[i].action, "dump") == 0) {
+            fprintf(stderr, "[autotest] tick %u: tree dump\n", tick);
+            view_tree_dump(stderr);
+        } else if (strcmp(script[i].action, "press") == 0) {
+            int32_t id = autotest_find(view_tree_root(), script[i].arg, "press", 0);
+            fprintf(stderr, "[autotest] tick %u: press \"%s\" -> node %d\n",
+                    tick, script[i].arg, (int)id);
+            if (id) host_press(id);
+        } else if (strcmp(script[i].action, "type") == 0) {
+            int32_t id = autotest_first_input(view_tree_root());
+            fprintf(stderr, "[autotest] tick %u: type \"%s\" into node %d\n",
+                    tick, script[i].arg, (int)id);
+            if (id) host_input_text_change(id, script[i].arg, strlen(script[i].arg));
+        }
+    }
+}
+#else
+#define autotest_step(tick) ((void)0)
+#endif
 
 static void run_tick_loop(GuestRuntime *rt)
 {
     g_tick_runtime = rt;
     g_shutdown_event = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
 
-    g_tick_thread = CreateThread(NULL, 0, tick_thread_proc, NULL, 0, NULL);
-
-    WaitForSingleObjectEx(g_shutdown_event, INFINITE, FALSE);
-
-    if (g_tick_thread) {
-        WaitForSingleObjectEx(g_tick_thread, INFINITE, FALSE);
-        CloseHandle(g_tick_thread);
-        g_tick_thread = NULL;
+    /* Tick on THIS thread, the one that called nativeStart.  On Android
+       nativeStart and nativeDispatch come from the same thread, and this
+       one has the committed 8 MB stack that unprobed guest frames need
+       (see phoenix_host_start); a default-stack tick thread does not. */
+    while (WaitForSingleObjectEx(g_shutdown_event, 16, FALSE) == WAIT_TIMEOUT) {
+        if (g_running && g_tick_runtime) {
+            static unsigned s_tick = 0;
+            host_events_drain();
+            guest_runtime_tick(g_tick_runtime);
+            ++s_tick;
+            autotest_step(s_tick);
+            /* how much is ARM-state recovery costing?  (10 s in, then every minute) */
+            if (s_tick == 600 || (s_tick % 3750) == 0) {
+                extern void elf_a2t_log_stats(void);
+                elf_a2t_log_stats();
+            }
+        }
     }
+
     CloseHandle(g_shutdown_event);
     g_shutdown_event = NULL;
     g_tick_runtime = NULL;
@@ -238,7 +311,31 @@ void host_log(const char *msg)
 }
 
 #ifdef _WIN32
-/* fprintf replacement (see host_stderr.h): stderr output goes to the log. */
+/* stdio replacements (see host_stderr.h): what is written to stderr goes
+ * to the log, one log line per text line (pieces are collected per thread
+ * until the newline arrives). */
+#undef fprintf
+#undef fputs
+#undef fputc
+static __declspec(thread) char t_errline[1024];
+static __declspec(thread) int  t_errlen;
+
+static void errline_append(const char *s, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        char ch = s[i];
+        if (ch == '\r') continue;
+        if (ch == '\n' || t_errlen >= (int)sizeof(t_errline) - 1) {
+            t_errline[t_errlen] = 0;
+            host_log(t_errline);
+            t_errlen = 0;
+            if (ch == '\n') continue;
+        }
+        t_errline[t_errlen++] = ch;
+    }
+}
+
 int host_fprintf(FILE *f, const char *fmt, ...)
 {
     va_list ap;
@@ -246,18 +343,34 @@ int host_fprintf(FILE *f, const char *fmt, ...)
     va_start(ap, fmt);
     if (f == stderr) {
         char buf[1024];
-        size_t len;
         n = vsnprintf(buf, sizeof(buf), fmt, ap);
         buf[sizeof(buf) - 1] = 0;
-        len = strlen(buf);
-        while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = 0;
-        host_log(buf);
+        errline_append(buf, strlen(buf));
     } else {
         n = vfprintf(f, fmt, ap);
     }
     va_end(ap);
     return n;
 }
+
+int host_fputs(const char *str, FILE *f)
+{
+    if (f != stderr) return fputs(str, f);
+    errline_append(str, strlen(str));
+    return 0;
+}
+
+int host_fputc(int ch, FILE *f)
+{
+    char c = (char)ch;
+    if (f != stderr) return fputc(ch, f);
+    errline_append(&c, 1);
+    return ch;
+}
+/* back to the redirected versions for the rest of this file */
+#define fprintf host_fprintf
+#define fputs   host_fputs
+#define fputc   host_fputc
 #endif
 
 int phoenix_host_main(const char *so_path);
@@ -287,7 +400,15 @@ static DWORD WINAPI host_main_thread(LPVOID p)
 
 int phoenix_host_start(const char *so_path)
 {
+    static volatile LONG s_started = 0;
     HANDLE th;
+
+    /* OnLaunched runs again when the app is launched while it is already
+       running (tile tapped twice, a second /launch).  Starting a second
+       host in the same process re-runs JNI_OnLoad on live guest state and
+       crashes, so only the first call does anything. */
+    if (InterlockedCompareExchange(&s_started, 1, 0) != 0)
+        return 0;
     strncpy(g_host_so_path, so_path ? so_path : "", sizeof(g_host_so_path) - 1);
     /* no STACK_SIZE_PARAM_IS_A_RESERVATION: the size is the commit size */
     th = CreateThread(NULL, HOST_MAIN_STACK, host_main_thread, NULL, 0, NULL);

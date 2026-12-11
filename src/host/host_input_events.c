@@ -169,8 +169,8 @@ void host_input_text_change(int32_t node_id, const char *text, size_t len)
         free(pbuf);
     }
 
-    fprintf(stderr, "[input] changeText node=%d len=%zu eventCount=%d\n",
-            (int)node_id, len, count);
+    fprintf(stderr, "[input] changeText node=%d len=%u eventCount=%d\n",
+            (int)node_id, (unsigned)len, count);
 }
 
 /*
