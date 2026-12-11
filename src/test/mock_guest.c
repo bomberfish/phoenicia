@@ -10,6 +10,7 @@
 #include "wire.h"
 #include "host_input_events.h"
 #include "host_events.h"
+#include "view_tree.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -267,6 +268,48 @@ static void ops_create_begin(OpsBuf *b, int32_t id, const char *kind,
     ops_i32(b, id);
     ops_u16(b, (uint16_t)klen);
     ops_bytes(b, (const uint8_t *)kind, klen);
+    ops_u16(b, nprops);
+}
+
+/* Write a tagged wire i32 value: tag(3) + i32 */
+static void ops_wire_i32(OpsBuf *b, int32_t v)
+{
+    ops_u8(b, 3); /* WV_I32 */
+    ops_i32(b, v);
+}
+
+/* Write a tagged wire i64 value: tag(4) + i64 (little-endian) */
+static void ops_wire_i64(OpsBuf *b, int64_t v)
+{
+    uint64_t u = (uint64_t)v;
+    ops_u8(b, 4); /* WV_I64 */
+    ops_ensure(b, 8);
+    b->buf[b->len++] = (uint8_t)(u);
+    b->buf[b->len++] = (uint8_t)(u >> 8);
+    b->buf[b->len++] = (uint8_t)(u >> 16);
+    b->buf[b->len++] = (uint8_t)(u >> 24);
+    b->buf[b->len++] = (uint8_t)(u >> 32);
+    b->buf[b->len++] = (uint8_t)(u >> 40);
+    b->buf[b->len++] = (uint8_t)(u >> 48);
+    b->buf[b->len++] = (uint8_t)(u >> 56);
+}
+
+/* Write a tagged wire object header: tag(8) + i32 count
+ * Caller appends key(u16)/value pairs inline. */
+static void ops_wire_obj(OpsBuf *b, int32_t count)
+{
+    ops_u8(b, 8); /* WV_OBJ */
+    ops_i32(b, count);
+}
+
+/*
+ * OP_UPDATE: op(2), id(i32), then inline props: count(u16), [key(u16), tagged_value]...
+ * Writes header; caller appends props.
+ */
+static void ops_update_begin(OpsBuf *b, int32_t id, uint16_t nprops)
+{
+    ops_u8(b, OP_UPDATE);
+    ops_i32(b, id);
     ops_u16(b, nprops);
 }
 
@@ -572,6 +615,74 @@ int mock_guest_run_login(void (*apply_ops)(const uint8_t *, size_t, void *),
     host_events_drain();
 
     fprintf(stderr, "[mock] Input events delivered successfully.\n");
+
+    /* 6. Test forceValue: guest sends UPDATE with PROP_FORCE_VALUE to clear
+     *    the email field programmatically. This exercises the extraction path
+     *    in view_tree.c and would set TextBox.Text on WP8.1. */
+    fprintf(stderr, "\n[mock] Testing forceValue: clearing email field (node 4)...\n");
+    {
+        OpsBuf fv_ops;
+        ops_init(&fv_ops);
+
+        /*
+         * OP_UPDATE node 4 with 1 prop: PROP_FORCE_VALUE(209) = object {
+         *   key_100: i64 seq = (1LL << 40) + 1,
+         *   key_499: string text = "",
+         *   key_200: i32 start = 0,
+         *   key_201: i32 end = 0,
+         *   key_811: i64 eventCount = 2
+         * }
+         *
+         * We use arbitrary key indices for seq(100), start(200), end(201)
+         * since the extraction identifies them by wire type, not key.
+         */
+        ops_update_begin(&fv_ops, 4, 1);       /* UPDATE node 4, 1 prop */
+        ops_u16(&fv_ops, 209);                   /* PROP_FORCE_VALUE key */
+        ops_wire_obj(&fv_ops, 5);                /* object with 5 fields */
+
+        /* seq (i64, not key 811 → identified as seq) */
+        ops_u16(&fv_ops, 100);                   /* arbitrary key for seq */
+        ops_wire_i64(&fv_ops, (1LL << 40) + 1);
+
+        /* text (string at key 499) */
+        ops_u16(&fv_ops, 499);                   /* PROP_TEXT */
+        ops_wire_str(&fv_ops, "");                /* clear the field */
+
+        /* start (i32, first → start) */
+        ops_u16(&fv_ops, 200);
+        ops_wire_i32(&fv_ops, 0);
+
+        /* end (i32, second → end) */
+        ops_u16(&fv_ops, 201);
+        ops_wire_i32(&fv_ops, 0);
+
+        /* eventCount (i64 at key 811) */
+        ops_u16(&fv_ops, 811);
+        ops_wire_i64(&fv_ops, 2);
+
+        /* Apply the ops batch */
+        apply_ops(fv_ops.buf, fv_ops.len, ctx);
+        ops_free(&fv_ops);
+
+        /* Verify extraction */
+        {
+            const ViewNode *email_node = view_tree_get(4);
+            const ForceValue *fv = email_node
+                                   ? view_tree_node_force_value(email_node)
+                                   : NULL;
+            if (fv) {
+                fprintf(stderr, "[mock] forceValue OK: seq=%lld text=\"%s\" "
+                        "start=%d end=%d eventCount=%lld\n",
+                        (long long)fv->seq,
+                        fv->text ? fv->text : "(null)",
+                        (int)fv->start,
+                        (int)fv->end,
+                        (long long)fv->event_count);
+            } else {
+                fprintf(stderr, "[mock] ERROR: forceValue not extracted!\n");
+            }
+        }
+    }
 
     fprintf(stderr, "\n[mock] === Mock guest finished (login flow) ===\n\n");
     return 0;

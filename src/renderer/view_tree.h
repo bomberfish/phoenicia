@@ -36,6 +36,20 @@ extern "C" {
 /* Forward decl of Wv from wire.h */
 struct Wv;
 
+/* Extracted forceValue object from guest UPDATE ops.
+ * The guest sends forceValue to programmatically set input field content
+ * (e.g. clearing the email field during the login flow).
+ * Fields are extracted by type since we only know text(499) and eventCount(811)
+ * key indices; seq/start/end are identified by their wire types. */
+typedef struct {
+    int64_t seq;          /* i64: sequence number — only apply when changed */
+    char   *text;         /* string at key 499: replacement text */
+    int32_t start;        /* i32: selection start */
+    int32_t end;          /* i32: selection end */
+    int64_t event_count;  /* i64 at key 811: must be >= host's lastEdit */
+    int     valid;        /* nonzero if a forceValue has been extracted */
+} ForceValue;
+
 /* A single property: u16 key + deep-copied value */
 typedef struct {
     uint16_t key;
@@ -59,7 +73,8 @@ typedef struct {
     int32_t *children;
     int32_t  nchildren;
     int32_t  cap_children;
-    int      event_count;
+    int         event_count;
+    ForceValue  force_value;
 } ViewNode;
 
 void view_tree_init(void);
@@ -89,6 +104,9 @@ int view_tree_node_has_event(const ViewNode *node, const char *event_name);
 
 /* Extract text content (prop 499) from a node. Returns bytes written. */
 int view_tree_find_text(int32_t id, char *buf, size_t bufsz);
+
+/* Get the ForceValue for a node, or NULL if none has been set. */
+const ForceValue *view_tree_node_force_value(const ViewNode *node);
 
 /* Count of nodes in the tree. */
 int view_tree_node_count(void);

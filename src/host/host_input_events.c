@@ -243,3 +243,20 @@ void host_press(int32_t node_id)
 
     fprintf(stderr, "[input] press node=%d\n", (int)node_id);
 }
+
+/*
+ * host_input_get_event_count — return the current event counter for a node.
+ *
+ * Returns 0 if the node has never sent a text change event.
+ * This is used by forceValue handling to check freshness: a forceValue
+ * is only applied if its eventCount >= this counter.
+ */
+int host_input_get_event_count(int32_t node_id)
+{
+    int i;
+    for (i = 0; i < g_input_counter_count; i++) {
+        if (g_input_counters[i].node_id == node_id)
+            return g_input_counters[i].count;
+    }
+    return 0;
+}

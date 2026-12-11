@@ -51,6 +51,13 @@ void host_input_submit(int32_t node_id);
  */
 void host_press(int32_t node_id);
 
+/*
+ * Get the current event counter for a node. Returns 0 if the node has
+ * no tracked counter yet. Used by forceValue to check freshness:
+ * forceValue.eventCount must be >= host's lastEdit (this counter).
+ */
+int host_input_get_event_count(int32_t node_id);
+
 #ifdef __cplusplus
 }
 #endif

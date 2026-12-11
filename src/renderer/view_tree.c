@@ -90,6 +90,11 @@ static void node_free(ViewNode *n)
     n->children = NULL;
     n->nchildren = 0;
     n->cap_children = 0;
+    if (n->force_value.text) {
+        free(n->force_value.text);
+        n->force_value.text = NULL;
+    }
+    n->force_value.valid = 0;
 }
 
 static HtSlot *ht_insert(int32_t id)
@@ -257,6 +262,98 @@ static void node_merge_props(ViewNode *n, const Wv *props)
     }
 }
 
+/* ---- ForceValue extraction ---- */
+
+/*
+ * Extract forceValue fields from props, if PROP_FORCE_VALUE is present.
+ *
+ * The forceValue is a WV_OBJ. We know key 499 = text, key 811 = eventCount.
+ * For seq/start/end we don't know exact u16 keys, so identify by wire type:
+ *   - i64 that isn't key 811 → seq
+ *   - string at key 499 → text
+ *   - i32 fields → start (first), end (second)
+ *   - i64 at key 811 → event_count
+ */
+static void extract_force_value(ViewNode *n, const Wv *props)
+{
+    const Wv *fv_wv;
+    int32_t i;
+    int i32_idx;
+
+    if (!props || props->tag != WV_OBJ)
+        return;
+
+    fv_wv = wv_obj_get(props, PROP_FORCE_VALUE);
+    if (!fv_wv || fv_wv->tag != WV_OBJ)
+        return;
+
+    /* Free old text if any */
+    if (n->force_value.text) {
+        free(n->force_value.text);
+        n->force_value.text = NULL;
+    }
+
+    /* Remember old seq for change detection */
+    {
+        int64_t old_seq = n->force_value.seq;
+        int     had_valid = n->force_value.valid;
+
+        /* Reset to defaults */
+        n->force_value.seq = 0;
+        n->force_value.text = NULL;
+        n->force_value.start = 0;
+        n->force_value.end = 0;
+        n->force_value.event_count = 0;
+        n->force_value.valid = 0;
+
+        i32_idx = 0;
+
+        for (i = 0; i < fv_wv->v.obj.n; i++) {
+            uint16_t key = fv_wv->v.obj.keys[i];
+            const Wv *val = &fv_wv->v.obj.vals[i];
+
+            if (key == PROP_TEXT && val->tag == WV_STR) {
+                /* text field */
+                int32_t len = val->v.str.len;
+                char *copy = (char *)malloc(len + 1);
+                if (copy) {
+                    memcpy(copy, val->v.str.data, len);
+                    copy[len] = '\0';
+                }
+                n->force_value.text = copy;
+            } else if (key == 811 && val->tag == WV_I64) {
+                /* eventCount (key 811) */
+                n->force_value.event_count = val->v.i64;
+            } else if (val->tag == WV_I64) {
+                /* i64 that isn't eventCount → seq */
+                n->force_value.seq = val->v.i64;
+            } else if (val->tag == WV_I32) {
+                /* i32 fields → start (first), end (second) */
+                if (i32_idx == 0)
+                    n->force_value.start = val->v.i32;
+                else
+                    n->force_value.end = val->v.i32;
+                i32_idx++;
+            }
+        }
+
+        /* Mark valid only if seq changed (or first time) */
+        if (!had_valid || n->force_value.seq != old_seq)
+            n->force_value.valid = 1;
+    }
+
+    if (n->force_value.valid) {
+        fprintf(stderr, "[view_tree] forceValue node=%d seq=%lld text=\"%.40s\" "
+                "start=%d end=%d eventCount=%lld\n",
+                (int)n->id,
+                (long long)n->force_value.seq,
+                n->force_value.text ? n->force_value.text : "(null)",
+                (int)n->force_value.start,
+                (int)n->force_value.end,
+                (long long)n->force_value.event_count);
+    }
+}
+
 /* ---- Children management ---- */
 
 static void node_set_children(ViewNode *n, const int32_t *kids, int32_t nkids)
@@ -388,6 +485,7 @@ static void ops_cb(uint8_t op, int32_t id,
             slot->node.kind[copy_len] = '\0';
         }
         node_set_props(&slot->node, props);
+        extract_force_value(&slot->node, props);
         node_set_children(&slot->node, kids, nkids);
         break;
     }
@@ -396,6 +494,7 @@ static void ops_cb(uint8_t op, int32_t id,
         if (!slot)
             return;
         node_merge_props(&slot->node, props);
+        extract_force_value(&slot->node, props);
         break;
     }
     case OP_CHILDREN: {
@@ -504,6 +603,13 @@ int view_tree_node_bool(const ViewNode *node, uint16_t key)
         }
     }
     return 0;
+}
+
+const ForceValue *view_tree_node_force_value(const ViewNode *node)
+{
+    if (!node || !node->force_value.valid)
+        return NULL;
+    return &node->force_value;
 }
 
 int view_tree_node_has_event(const ViewNode *node, const char *event_name)

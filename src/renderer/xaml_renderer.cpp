@@ -158,6 +158,16 @@ static UIElement^ make_input(const ViewNode *node)
         if (value)
             pb->Password = to_pstr(value);
 
+        /* forceValue overrides PROP_VALUE when present and fresh */
+        {
+            const ForceValue *fv = view_tree_node_force_value(node);
+            if (fv && fv->text) {
+                int last_edit = host_input_get_event_count(nid);
+                if (fv->event_count >= (int64_t)last_edit)
+                    pb->Password = to_pstr(fv->text);
+            }
+        }
+
         pb->PasswordChanged += ref new RoutedEventHandler(
             [nid](Object^ sender, RoutedEventArgs^) {
                 auto box = dynamic_cast<PasswordBox^>(sender);
@@ -175,6 +185,16 @@ static UIElement^ make_input(const ViewNode *node)
         tb->PlaceholderText = to_pstr(placeholder);
     if (value)
         tb->Text = to_pstr(value);
+
+    /* forceValue overrides PROP_VALUE when present and fresh */
+    {
+        const ForceValue *fv = view_tree_node_force_value(node);
+        if (fv && fv->text) {
+            int last_edit = host_input_get_event_count(nid);
+            if (fv->event_count >= (int64_t)last_edit)
+                tb->Text = to_pstr(fv->text);
+        }
+    }
 
     tb->TextChanged += ref new TextChangedEventHandler(
         [nid](Object^ sender, TextChangedEventArgs^) {
