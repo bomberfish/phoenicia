@@ -36,10 +36,11 @@ Phoenicia loads Discord's native ARM shared libraries (extracted from the Androi
         |
  +----- v -----------------------------------------+
  |  Bionic shim (WP8.1 only)                       |
- |  - ELF loader for ARM32                          |
- |  - libc, pthread, IO, net, time                  |
+ |  - ELF loader for ARM32 (APS2 packed relocs)     |
+ |  - ARM-state recovery (interrupt-time A32->T32)  |
+ |  - libc, pthread, IO, net, time, futex           |
+ |  - Soft-float ABI wrappers                       |
  |  - ARM EABI helpers                              |
- |  - ALooper / AndroidBitmap stubs                 |
  +-------------------------------------------------+
 ```
 
@@ -104,11 +105,13 @@ The guest owns the entire login state machine. The host does not inject tokens o
 
 On WP8.1, the ARM `.so` files can't use Android's Bionic libc. The shim layer (`src/shim/`) provides:
 
-- **ELF loader**: Loads ARM32 ELF binaries, handles relocations (R_ARM_RELATIVE, ABS32, GLOB_DAT, JUMP_SLOT)
-- **Symbol tables**: libc, pthread, math, networking, IO, time functions mapped to NT/WinRT equivalents
+- **ELF loader**: Loads ARM32 ELF binaries, handles all relocation types including APS2 packed relocations (SLEB128-encoded, 231,230+ entries in libapp.so alone)
+- **ARM-state recovery**: WP8.1 only supports Thumb-2 execution; the kernel faults on any interrupt or page fault taken while the CPU is in ARM (A32) mode. The vectored exception handler catches these, translates the single interrupted ARM instruction to its Thumb-2 equivalent, executes it, and resumes at the next ARM instruction. ARM code runs natively ~99% of the time; only interrupted instructions are emulated. The translator covers the full A32 instruction set including NEON, verified against all 81,672 distinct ARM instructions in libapp.so
+- **Soft-float ABI wrappers**: Android armeabi-v7a uses softfp calling convention (floats in core registers); MSVC ARM uses VFP registers. Wrappers bridge the mismatch for math, string-to-float, and other float-returning shims
+- **Symbol tables**: ~300 symbols across libc, pthread, math, networking, IO, time, signal, dl, log, eabi, cxx, posix, android, fortify, openssl, math_ext, stdio_ext, wchar, and misc categories
+- **Linux syscall shims**: futex (used by Rust for thread parking), gettid, getpid, getrandom
 - **ARM EABI helpers**: `__aeabi_memcpy`, `__aeabi_memset`, `__aeabi_memmove` families
 - **C++ runtime stubs**: `__cxa_atexit`, `__cxa_finalize`, `__sF`
-- **Android API stubs**: ALooper, AndroidBitmap (no-op implementations)
 
 ## Building
 
@@ -153,18 +156,20 @@ src/
   bridge/       Wire codec, JNI shim, frame dispatch, module registration
   host/         Host modules, guest runtime loader, event queue
   renderer/     View tree, XAML renderer, text TUI
-  shim/         Bionic ELF loader and symbol shims (WP8.1 only)
+  shim/         Bionic ELF loader, symbol shims, ARM-state recovery (WP8.1 only)
   platform/     Dev-build backends (curl WebSocket)
   test/         Mock guest for testing without the real .so
   app/          WP8.1 XAML app shell (App.xaml, Package.appxmanifest)
-tools/          Standalone binary patcher
+tools/          Standalone binary patcher, ARM translator test harness
 Makefile        Dev build
 WPDiscord.vcxproj  VS2013 project for WP8.1
 ```
 
 ## Status
 
-Working end-to-end in mock mode: bootstrap, AccessSignIn negotiation, login screen rendering, user input delivery, HTTP auth, token storage, and chat view transition. The WP8.1 build deploys and runs on the Lumia 1020: the ELF loader successfully loads both .so files and applies all 231,230+ packed relocations. Init functions are partially executing; ARM-mode code compatibility is under active development.
+The real Discord guest binary runs on the Lumia 1020. Both .so files load, all 231,230+ packed relocations apply, all init_array constructors execute, JNI_OnLoad and nativeCreateLinked succeed, and the guest renders Discord's welcome/sign-in screen as a 24-node XAML view tree. Login flow (input, networking, auth) is under active development.
+
+The dev build works end-to-end in mock mode: bootstrap, AccessSignIn negotiation, login screen rendering, user input delivery, HTTP auth, token storage, and chat view transition.
 
 ## Licence
 
