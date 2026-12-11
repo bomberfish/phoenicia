@@ -1,72 +1,41 @@
 /*
  * Host module: UIManager (59)
- * Receives batched UI update events from the Rust core and forwards to renderer.
+ * Receives batched UI update events using binary wire protocol.
+ * For now just acknowledges; the renderer hooks into bridge_set_apply_sink.
  */
-#include "host_common.h"
-#include "host_registry.h"
-#include <stdarg.h>
+#include "bridge.h"
+#include "bridge_modules.h"
+#include "host_events.h"
+#include "wire.h"
 
-#define UIMANAGER_BATCH_EVENTS  238
-#define UIMANAGER_WARM_UP       1428
+#include <stdlib.h>
 
-typedef void (*ui_update_callback_t)(const char *json, int json_len,
-                                     const uint8_t *body, size_t body_len);
-
-static ui_update_callback_t s_ui_callback = NULL;
-static CRITICAL_SECTION s_ui_lock;
-static int s_initialized = 0;
-static int s_batch_count = 0;
-
-void host_uimanager_set_callback(ui_update_callback_t cb)
+static jobject uimanager_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
-    if (!s_initialized) {
-        InitializeCriticalSectionEx(&s_ui_lock, 0, 0);
-        s_initialized = 1;
+    (void)ctx;
+
+    switch (hdr->method) {
+    case 238: { /* batchEvents */
+        WireWriter ew;
+        uint8_t *eargs;
+        size_t eargs_len;
+        ww_init(&ew);
+        ww_object(&ew, 1);
+        ww_u16(&ew, 0);
+        ww_bool(&ew, 1);
+        eargs = ww_take(&ew, &eargs_len);
+        host_send_event(308, eargs, eargs_len, NULL, 0);
+        free(eargs);
+        return NULL;
     }
-    EnterCriticalSection(&s_ui_lock);
-    s_ui_callback = cb;
-    LeaveCriticalSection(&s_ui_lock);
+    case 1428: /* warmUp — no-op */
+        return NULL;
+    default:
+        return NULL;
+    }
 }
 
-int host_uimanager_handler(int method_id, const char *args_json,
-                           const uint8_t *body, size_t body_len,
-                           char **result_json, uint8_t **result_body,
-                           size_t *result_body_len)
+void host_uimanager_register(void)
 {
-    *result_body = NULL;
-    *result_body_len = 0;
-
-    switch (method_id) {
-    case UIMANAGER_BATCH_EVENTS: {
-        int args_len;
-        s_batch_count++;
-        HOST_LOG("UIManager.batchEvents #%d argsLen=%d bodyLen=%zu",
-                 s_batch_count,
-                 args_json ? (int)strlen(args_json) : 0,
-                 body_len);
-
-        args_len = args_json ? (int)strlen(args_json) : 0;
-
-        if (s_initialized) {
-            EnterCriticalSection(&s_ui_lock);
-            if (s_ui_callback) {
-                s_ui_callback(args_json, args_len, body, body_len);
-            }
-            LeaveCriticalSection(&s_ui_lock);
-        }
-
-        host_fire_event(EVENT_BATCH, "{\"ok\":true}", NULL, 0);
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    }
-    case UIMANAGER_WARM_UP:
-        HOST_LOG("UIManager.warmUp (no-op)");
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    default:
-        *result_json = json_result(
-            "{\"error\":\"unknown_method\",\"module\":59,\"method\":%d}",
-            method_id);
-        return -1;
-    }
+    bridge_register_module(59, uimanager_handler, NULL);
 }

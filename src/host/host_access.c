@@ -1,26 +1,15 @@
 /*
- * Host modules: Access (1) and AccessSignIn (1255)
- * Handles Discord login flow and auth state.
+ * Host module: Access (1) + AccessSignIn (1255)
+ * Auth state management using binary wire protocol.
  */
-#include "host_common.h"
-#include "host_registry.h"
-#include <stdarg.h>
+#include "bridge.h"
+#include "bridge_modules.h"
+#include "host_events.h"
+#include "wire.h"
 
-/* Method IDs — Access (module 1) */
-#define ACCESS_SIGN_IN  64
-#define ACCESS_SIGN_OUT 65
-#define ACCESS_STATUS   66
-
-/* Method IDs — AccessSignIn (module 1255) */
-#define SIGNIN_METADATA      1256
-#define SIGNIN_LOGIN         1257
-#define SIGNIN_POLL          1258
-#define SIGNIN_CANCEL        1259
-#define SIGNIN_FRESH         1260
-#define SIGNIN_NEEDS_SIGN_IN 1261
-#define SIGNIN_SAME_ORIGIN   1262
-#define SIGNIN_EXCHANGE_START 1263
-#define SIGNIN_EXCHANGE      1264
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
 
 typedef enum {
     AUTH_SIGNED_OUT = 0,
@@ -30,48 +19,66 @@ typedef enum {
 } auth_state_t;
 
 static auth_state_t s_auth_state = AUTH_SIGNED_OUT;
-static char s_auth_token[512] = {0};
-static char s_user_id[64] = {0};
-
-/* Store token from successful login */
-static void set_auth_token(const char *token)
-{
-    strncpy(s_auth_token, token, sizeof(s_auth_token) - 1);
-    s_auth_token[sizeof(s_auth_token) - 1] = '\0';
-    s_auth_state = AUTH_SIGNED_IN;
-}
+static char s_auth_token[512];
 
 const char *host_access_get_token(void)
 {
     return s_auth_token[0] ? s_auth_token : NULL;
 }
 
-int host_access_handler(int method_id, const char *args_json,
-                        const uint8_t *body, size_t body_len,
-                        char **result_json, uint8_t **result_body,
-                        size_t *result_body_len)
+static void fire_access_event(const char *type_str)
 {
-    *result_body = NULL;
-    *result_body_len = 0;
+    WireWriter w;
+    uint8_t *args;
+    size_t args_len;
 
-    switch (method_id) {
-    case ACCESS_SIGN_IN: {
-        HOST_LOG("Access.signIn");
+    ww_init(&w);
+    ww_object(&w, 1);
+    ww_u16(&w, 539); /* type */
+    ww_string_c(&w, type_str);
+    args = ww_take(&w, &args_len);
+    host_send_event(294, args, args_len, NULL, 0);
+    free(args);
+}
+
+/* --- Access (module 1) --- */
+
+static jobject access_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
+{
+    (void)ctx;
+
+    switch (hdr->method) {
+    case 64: { /* signIn */
         s_auth_state = AUTH_SIGNING_IN;
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+        WireWriter w;
+        uint8_t *args;
+        size_t args_len;
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 0);
+        ww_bool(&w, 1);
+        args = ww_take(&w, &args_len);
+        jobject r = bridge_make_reply(env, hdr, args, args_len, NULL, 0);
+        free(args);
+        return r;
     }
-    case ACCESS_SIGN_OUT: {
-        HOST_LOG("Access.signOut");
+    case 65: { /* signOut */
         s_auth_state = AUTH_SIGNED_OUT;
         s_auth_token[0] = '\0';
-        s_user_id[0] = '\0';
-        host_fire_event(EVENT_ACCESS,
-            "{\"type\":\"signedOut\"}", NULL, 0);
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+        fire_access_event("signedOut");
+        WireWriter w;
+        uint8_t *args;
+        size_t args_len;
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 0);
+        ww_bool(&w, 1);
+        args = ww_take(&w, &args_len);
+        jobject r = bridge_make_reply(env, hdr, args, args_len, NULL, 0);
+        free(args);
+        return r;
     }
-    case ACCESS_STATUS: {
+    case 66: { /* status */
         const char *state_str;
         switch (s_auth_state) {
         case AUTH_SIGNED_IN:  state_str = "signedIn"; break;
@@ -79,74 +86,85 @@ int host_access_handler(int method_id, const char *args_json,
         case AUTH_ERROR:      state_str = "error"; break;
         default:              state_str = "signedOut"; break;
         }
-        *result_json = json_result(
-            "{\"state\":\"%s\",\"hasToken\":%s}",
-            state_str,
-            s_auth_token[0] ? "true" : "false");
-        return 0;
+        WireWriter w;
+        uint8_t *args;
+        size_t args_len;
+        ww_init(&w);
+        ww_object(&w, 2);
+        ww_u16(&w, 627); /* state */
+        ww_string_c(&w, state_str);
+        ww_u16(&w, 525); /* token */
+        if (s_auth_token[0])
+            ww_bool(&w, 1);
+        else
+            ww_bool(&w, 0);
+        args = ww_take(&w, &args_len);
+        jobject r = bridge_make_reply(env, hdr, args, args_len, NULL, 0);
+        free(args);
+        return r;
     }
     default:
-        *result_json = json_result(
-            "{\"error\":\"unknown_method\",\"module\":1,\"method\":%d}",
-            method_id);
-        return -1;
+        return NULL;
     }
 }
 
-int host_access_signin_handler(int method_id, const char *args_json,
-                               const uint8_t *body, size_t body_len,
-                               char **result_json, uint8_t **result_body,
-                               size_t *result_body_len)
+/* --- AccessSignIn (module 1255) --- */
+
+static jobject access_signin_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
-    *result_body = NULL;
-    *result_body_len = 0;
+    (void)ctx;
 
-    switch (method_id) {
-    case SIGNIN_METADATA: {
-        HOST_LOG("AccessSignIn.metadata");
-        *result_json = json_result(
-            "{\"captchaSiteKey\":null,\"captchaService\":null}");
-        return 0;
+    switch (hdr->method) {
+    case 1256: { /* metadata */
+        WireWriter w;
+        uint8_t *args;
+        size_t args_len;
+        ww_init(&w);
+        ww_object(&w, 2);
+        ww_u16(&w, 0);
+        ww_null(&w); /* captchaSiteKey */
+        ww_u16(&w, 1);
+        ww_null(&w); /* captchaService */
+        args = ww_take(&w, &args_len);
+        jobject r = bridge_make_reply(env, hdr, args, args_len, NULL, 0);
+        free(args);
+        return r;
     }
-    case SIGNIN_LOGIN: {
-        /*
-         * The core sends login credentials here.
-         * Extract email/password or token from args, authenticate with Discord.
-         * For PoC: if args contains a "token" field, use it directly.
-         * Otherwise extract login+password for the credential flow.
-         */
-        char *token = json_get_string(args_json, "token");
-        char *login = json_get_string(args_json, "login");
-        char *password = json_get_string(args_json, "password");
+    case 1257: { /* login */
+        WireArena arena;
+        Wv decoded;
+        const Wv *token_val;
 
-        HOST_LOG("AccessSignIn.login login=%s hasToken=%d",
-                 login ? login : "(null)", token != NULL);
-
-        if (token && token[0]) {
-            set_auth_token(token);
-            host_fire_event(EVENT_ACCESS,
-                "{\"type\":\"signedIn\"}", NULL, 0);
-            *result_json = json_result("{\"ok\":true,\"token\":\"%s\"}", token);
-        } else if (login && password) {
-            /*
-             * Real login flow: the Rust core will use Networking module to
-             * POST to discord.com/api/v9/auth/login with these credentials.
-             * We just need to pass them through. The core handles the actual
-             * API call; we just provide the host-side state management.
-             */
-            s_auth_state = AUTH_SIGNING_IN;
-            *result_json = json_result("{\"ok\":true,\"pending\":true}");
-        } else {
-            s_auth_state = AUTH_ERROR;
-            *result_json = json_result(
-                "{\"ok\":false,\"error\":\"missing_credentials\"}");
+        wire_arena_init(&arena, 4096);
+        if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) == 0) {
+            token_val = wv_obj_get(&decoded, 525); /* token key */
+            if (token_val && token_val->tag == WV_STR && token_val->v.str.len > 0) {
+                size_t tlen = (size_t)token_val->v.str.len;
+                if (tlen >= sizeof(s_auth_token))
+                    tlen = sizeof(s_auth_token) - 1;
+                memcpy(s_auth_token, token_val->v.str.data, tlen);
+                s_auth_token[tlen] = '\0';
+                s_auth_state = AUTH_SIGNED_IN;
+                fire_access_event("signedIn");
+            } else {
+                s_auth_state = AUTH_SIGNING_IN;
+            }
         }
-        free(token);
-        free(login);
-        free(password);
-        return 0;
+        wire_arena_free(&arena);
+
+        WireWriter w;
+        uint8_t *args;
+        size_t args_len;
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 0);
+        ww_bool(&w, 1);
+        args = ww_take(&w, &args_len);
+        jobject r = bridge_make_reply(env, hdr, args, args_len, NULL, 0);
+        free(args);
+        return r;
     }
-    case SIGNIN_POLL: {
+    case 1258: { /* poll */
         const char *state_str;
         switch (s_auth_state) {
         case AUTH_SIGNED_IN:  state_str = "complete"; break;
@@ -154,40 +172,72 @@ int host_access_signin_handler(int method_id, const char *args_json,
         case AUTH_ERROR:      state_str = "error"; break;
         default:              state_str = "idle"; break;
         }
-        *result_json = json_result("{\"state\":\"%s\"}", state_str);
-        return 0;
+        WireWriter w;
+        uint8_t *args;
+        size_t args_len;
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 627); /* state */
+        ww_string_c(&w, state_str);
+        args = ww_take(&w, &args_len);
+        jobject r = bridge_make_reply(env, hdr, args, args_len, NULL, 0);
+        free(args);
+        return r;
     }
-    case SIGNIN_CANCEL: {
-        HOST_LOG("AccessSignIn.cancel");
+    case 1259: { /* cancel */
         if (s_auth_state == AUTH_SIGNING_IN)
             s_auth_state = AUTH_SIGNED_OUT;
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+        return NULL;
     }
-    case SIGNIN_FRESH: {
-        *result_json = json_result("{\"fresh\":true}");
-        return 0;
+    case 1260: { /* fresh */
+        WireWriter w;
+        uint8_t *args;
+        size_t args_len;
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 0);
+        ww_bool(&w, 1);
+        args = ww_take(&w, &args_len);
+        jobject r = bridge_make_reply(env, hdr, args, args_len, NULL, 0);
+        free(args);
+        return r;
     }
-    case SIGNIN_NEEDS_SIGN_IN: {
-        *result_json = json_result("{\"needsSignIn\":%s}",
-            s_auth_state == AUTH_SIGNED_IN ? "false" : "true");
-        return 0;
+    case 1261: { /* needsSignIn */
+        WireWriter w;
+        uint8_t *args;
+        size_t args_len;
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 0);
+        ww_bool(&w, s_auth_state != AUTH_SIGNED_IN);
+        args = ww_take(&w, &args_len);
+        jobject r = bridge_make_reply(env, hdr, args, args_len, NULL, 0);
+        free(args);
+        return r;
     }
-    case SIGNIN_SAME_ORIGIN: {
-        *result_json = json_result("{\"sameOrigin\":true}");
-        return 0;
+    case 1262: { /* sameOrigin */
+        WireWriter w;
+        uint8_t *args;
+        size_t args_len;
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 0);
+        ww_bool(&w, 1);
+        args = ww_take(&w, &args_len);
+        jobject r = bridge_make_reply(env, hdr, args, args_len, NULL, 0);
+        free(args);
+        return r;
     }
-    case SIGNIN_EXCHANGE_START:
-    case SIGNIN_EXCHANGE: {
-        /* Token exchange — used for account switching.
-         * Stub for day-1. */
-        *result_json = json_result("{\"error\":\"not_implemented\"}");
-        return 0;
-    }
+    case 1263: /* exchangeStart */
+    case 1264: /* exchange */
+        return NULL;
     default:
-        *result_json = json_result(
-            "{\"error\":\"unknown_method\",\"module\":1255,\"method\":%d}",
-            method_id);
-        return -1;
+        return NULL;
     }
+}
+
+void host_access_register(void)
+{
+    bridge_register_module(1, access_handler, NULL);
+    bridge_register_module(1255, access_signin_handler, NULL);
 }

@@ -1,33 +1,35 @@
 /*
  * Host module: Database (22)
- * Simple file-backed key-value store for Discord caching.
- * Uses flat binary files in app local storage.
+ * File-backed key-value store using binary wire protocol.
+ *
+ * Wire prop keys (from phoenix-qt guest_store.cc):
+ *   kName=394, kHandle=400, kKey=405, kFound=406, kPrefix=407,
+ *   kCount=409, kOk=410, kUsed=411, kError=403, kKeys=2796, kLimit=1632
  */
-#include "host_common.h"
-#include "host_registry.h"
-#include <stdarg.h>
+#include "bridge.h"
+#include "bridge_modules.h"
+#include "wire.h"
 
-#ifdef _WIN32
-#include <shlobj.h>
-#endif
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
 
-/* Method IDs */
-#define DB_OPEN          379
-#define DB_GET           380
-#define DB_SCAN          381
-#define DB_WRITE         382
-#define DB_CLEAR         383
-#define DB_USAGE         384
-#define DB_COMPACT       385
-#define DB_OPTIMIZE      386
-#define DB_CLOSE         387
-#define DB_DESTROY       388
-#define DB_LIST          389
-#define DB_GET_MANY      2838
-#define DB_OPEN_READONLY 2950
+/* Wire prop keys */
+#define K_NAME    394
+#define K_HANDLE  400
+#define K_ERROR   403
+#define K_KEY     405
+#define K_FOUND   406
+#define K_PREFIX  407
+#define K_COUNT   409
+#define K_OK      410
+#define K_USED    411
+#define K_KEYS    2796
+#define K_LIMIT   1632
 
-#define MAX_DATABASES 16
+#define MAX_DATABASES  16
 #define MAX_KV_ENTRIES 4096
+#define PATH_MAX_LEN   512
 
 typedef struct {
     char key[256];
@@ -40,24 +42,50 @@ typedef struct {
     int active;
     int readonly;
     char name[128];
-    char path[MAX_PATH];
+    char path[PATH_MAX_LEN];
     kv_entry_t *entries;
     int entry_count;
     int entry_cap;
+#ifdef _WIN32
     CRITICAL_SECTION lock;
+#else
+    pthread_mutex_t lock;
+#endif
 } database_t;
 
 static database_t s_dbs[MAX_DATABASES];
-static CRITICAL_SECTION s_db_lock;
 static int s_next_db_id = 1;
-static char s_db_base_path[MAX_PATH] = {0};
+static char s_db_base_path[PATH_MAX_LEN] = {0};
+
+#ifdef _WIN32
+#include <windows.h>
+#include <shlobj.h>
+static CRITICAL_SECTION s_db_lock;
+static int s_lock_init = 0;
+#define DB_GLOCK()   do { if (!s_lock_init) { InitializeCriticalSection(&s_db_lock); s_lock_init = 1; } EnterCriticalSection(&s_db_lock); } while(0)
+#define DB_GUNLOCK() LeaveCriticalSection(&s_db_lock)
+#define DB_LOCK(d)   EnterCriticalSection(&(d)->lock)
+#define DB_UNLOCK(d) LeaveCriticalSection(&(d)->lock)
+#define DB_LOCK_INIT(d) InitializeCriticalSection(&(d)->lock)
+#define DB_LOCK_DESTROY(d) DeleteCriticalSection(&(d)->lock)
+#else
+#include <pthread.h>
+#include <sys/stat.h>
+static pthread_mutex_t s_db_lock = PTHREAD_MUTEX_INITIALIZER;
+#define DB_GLOCK()   pthread_mutex_lock(&s_db_lock)
+#define DB_GUNLOCK() pthread_mutex_unlock(&s_db_lock)
+#define DB_LOCK(d)   pthread_mutex_lock(&(d)->lock)
+#define DB_UNLOCK(d) pthread_mutex_unlock(&(d)->lock)
+#define DB_LOCK_INIT(d) pthread_mutex_init(&(d)->lock, NULL)
+#define DB_LOCK_DESTROY(d) pthread_mutex_destroy(&(d)->lock)
+#endif
 
 static void ensure_base_path(void)
 {
     if (s_db_base_path[0]) return;
 #ifdef _WIN32
     {
-        char app_data[MAX_PATH];
+        char app_data[PATH_MAX_LEN];
         if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, app_data))) {
             snprintf(s_db_base_path, sizeof(s_db_base_path),
                      "%s\\WPDiscord\\db", app_data);
@@ -68,29 +96,8 @@ static void ensure_base_path(void)
     }
 #else
     strncpy(s_db_base_path, "./db", sizeof(s_db_base_path));
+    mkdir(s_db_base_path, 0755);
 #endif
-}
-
-void host_database_init(void)
-{
-    InitializeCriticalSection(&s_db_lock);
-    memset(s_dbs, 0, sizeof(s_dbs));
-    ensure_base_path();
-}
-
-void host_database_shutdown(void)
-{
-    int i, j;
-    for (i = 0; i < MAX_DATABASES; i++) {
-        if (s_dbs[i].active) {
-            for (j = 0; j < s_dbs[i].entry_count; j++)
-                free(s_dbs[i].entries[j].value);
-            free(s_dbs[i].entries);
-            DeleteCriticalSection(&s_dbs[i].lock);
-            s_dbs[i].active = 0;
-        }
-    }
-    DeleteCriticalSection(&s_db_lock);
 }
 
 static database_t *find_db(int db_id)
@@ -108,13 +115,11 @@ static database_t *open_database(const char *name, int readonly)
     int i;
     database_t *db;
 
-    /* Check if already open */
     for (i = 0; i < MAX_DATABASES; i++) {
         if (s_dbs[i].active && strcmp(s_dbs[i].name, name) == 0)
             return &s_dbs[i];
     }
 
-    /* Allocate new slot */
     for (i = 0; i < MAX_DATABASES; i++) {
         if (!s_dbs[i].active) {
             db = &s_dbs[i];
@@ -123,13 +128,16 @@ static database_t *open_database(const char *name, int readonly)
             db->db_id = s_next_db_id++;
             db->readonly = readonly;
             strncpy(db->name, name, sizeof(db->name) - 1);
+#ifdef _WIN32
             snprintf(db->path, sizeof(db->path), "%s\\%s.kvdb", s_db_base_path, name);
+#else
+            snprintf(db->path, sizeof(db->path), "%s/%s.kvdb", s_db_base_path, name);
+#endif
             db->entry_cap = 256;
             db->entries = (kv_entry_t *)calloc(db->entry_cap, sizeof(kv_entry_t));
             db->entry_count = 0;
-            InitializeCriticalSection(&db->lock);
+            DB_LOCK_INIT(db);
 
-            /* Try to load existing data from disk */
             {
                 FILE *f = fopen(db->path, "rb");
                 if (f) {
@@ -139,6 +147,7 @@ static database_t *open_database(const char *name, int readonly)
                         for (j = 0; j < count; j++) {
                             uint16_t key_len = 0;
                             uint32_t val_len = 0;
+                            kv_entry_t *e;
                             if (fread(&key_len, 2, 1, f) != 1) break;
                             if (key_len >= 256) break;
                             if (db->entry_count >= db->entry_cap) {
@@ -146,22 +155,20 @@ static database_t *open_database(const char *name, int readonly)
                                 db->entries = (kv_entry_t *)realloc(
                                     db->entries, db->entry_cap * sizeof(kv_entry_t));
                             }
-                            {
-                                kv_entry_t *e = &db->entries[db->entry_count];
-                                memset(e, 0, sizeof(*e));
-                                if (fread(e->key, 1, key_len, f) != key_len) break;
-                                e->key[key_len] = '\0';
-                                if (fread(&val_len, 4, 1, f) != 1) break;
-                                if (val_len > 16 * 1024 * 1024) break;
-                                e->value = (uint8_t *)malloc(val_len);
-                                e->value_len = val_len;
-                                if (fread(e->value, 1, val_len, f) != val_len) {
-                                    free(e->value);
-                                    e->value = NULL;
-                                    break;
-                                }
-                                db->entry_count++;
+                            e = &db->entries[db->entry_count];
+                            memset(e, 0, sizeof(*e));
+                            if (fread(e->key, 1, key_len, f) != key_len) break;
+                            e->key[key_len] = '\0';
+                            if (fread(&val_len, 4, 1, f) != 1) break;
+                            if (val_len > 16 * 1024 * 1024) break;
+                            e->value = (uint8_t *)malloc(val_len);
+                            e->value_len = val_len;
+                            if (fread(e->value, 1, val_len, f) != val_len) {
+                                free(e->value);
+                                e->value = NULL;
+                                break;
                             }
+                            db->entry_count++;
                         }
                     }
                     fclose(f);
@@ -192,7 +199,8 @@ static void flush_database(database_t *db)
         fwrite(&key_len, 2, 1, f);
         fwrite(e->key, 1, key_len, f);
         fwrite(&val_len, 4, 1, f);
-        fwrite(e->value, 1, val_len, f);
+        if (e->value && val_len > 0)
+            fwrite(e->value, 1, val_len, f);
     }
     fclose(f);
 }
@@ -207,270 +215,482 @@ static kv_entry_t *db_find_entry(database_t *db, const char *key)
     return NULL;
 }
 
-int host_database_handler(int method_id, const char *args_json,
-                          const uint8_t *body, size_t body_len,
-                          char **result_json, uint8_t **result_body,
-                          size_t *result_body_len)
+static const char *wv_str_c(const Wv *v, char *buf, size_t bufsz)
 {
-    *result_body = NULL;
-    *result_body_len = 0;
+    size_t len;
+    if (!v || v->tag != WV_STR) return NULL;
+    len = (size_t)v->v.str.len;
+    if (len >= bufsz) len = bufsz - 1;
+    memcpy(buf, v->v.str.data, len);
+    buf[len] = '\0';
+    return buf;
+}
 
-    switch (method_id) {
-    case DB_OPEN:
-    case DB_OPEN_READONLY: {
-        char *name = json_get_string(args_json, "name");
-        database_t *db;
-        int readonly = (method_id == DB_OPEN_READONLY);
+static jobject reply_ok(JNIEnv *env, const FrameHdr *hdr)
+{
+    WireWriter w;
+    uint8_t *a;
+    size_t al;
+    jobject r;
+    ww_init(&w);
+    ww_object(&w, 1);
+    ww_u16(&w, K_OK);
+    ww_bool(&w, 1);
+    a = ww_take(&w, &al);
+    r = bridge_make_reply(env, hdr, a, al, NULL, 0);
+    free(a);
+    return r;
+}
 
-        HOST_LOG("Database.open name=%s readonly=%d", name ? name : "(null)", readonly);
+/* ------------------------------------------------------------------ */
+/* Handlers                                                           */
+/* ------------------------------------------------------------------ */
 
-        if (!name) {
-            *result_json = json_result("{\"error\":\"missing_name\"}");
-            return -1;
-        }
+static jobject handle_open(JNIEnv *env, const FrameHdr *hdr, int readonly)
+{
+    WireArena arena;
+    Wv val;
+    char name_buf[128];
+    const char *name;
+    database_t *db;
+    WireWriter w;
+    uint8_t *a;
+    size_t al;
+    jobject r;
 
-        EnterCriticalSection(&s_db_lock);
-        db = open_database(name, readonly);
-        LeaveCriticalSection(&s_db_lock);
-        free(name);
-
-        if (!db) {
-            *result_json = json_result("{\"error\":\"too_many_databases\"}");
-            return -1;
-        }
-        *result_json = json_result("{\"dbId\":%d}", db->db_id);
-        return 0;
+    wire_arena_init(&arena, 4096);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &val) != 0) {
+        wire_arena_free(&arena);
+        return NULL;
     }
-    case DB_GET:
-    case DB_GET_MANY: {
-        int db_id = json_get_int(args_json, "dbId", -1);
-        char *key = json_get_string(args_json, "key");
-        database_t *db;
 
-        HOST_LOG("Database.get db=%d key=%s", db_id, key ? key : "(null)");
+    name = wv_str_c(wv_obj_get(&val, K_NAME), name_buf, sizeof(name_buf));
+    if (!name) {
+        wire_arena_free(&arena);
+        return NULL;
+    }
 
+    DB_GLOCK();
+    db = open_database(name, readonly);
+    DB_GUNLOCK();
+    wire_arena_free(&arena);
+
+    if (!db) return NULL;
+
+    ww_init(&w);
+    ww_object(&w, 1);
+    ww_u16(&w, K_HANDLE);
+    ww_integer(&w, db->db_id);
+    a = ww_take(&w, &al);
+    r = bridge_make_reply(env, hdr, a, al, NULL, 0);
+    free(a);
+    return r;
+}
+
+static jobject handle_get(JNIEnv *env, const FrameHdr *hdr)
+{
+    WireArena arena;
+    Wv val;
+    const Wv *fh, *fk;
+    int db_id;
+    char key_buf[256];
+    const char *key;
+    database_t *db;
+    WireWriter w;
+    uint8_t *a;
+    size_t al;
+    jobject r;
+
+    wire_arena_init(&arena, 4096);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &val) != 0) {
+        wire_arena_free(&arena);
+        return NULL;
+    }
+
+    fh = wv_obj_get(&val, K_HANDLE);
+    fk = wv_obj_get(&val, K_KEY);
+    db_id = (fh && fh->tag == WV_I32) ? fh->v.i32 : -1;
+    key = wv_str_c(fk, key_buf, sizeof(key_buf));
+
+    db = find_db(db_id);
+    if (!db || !key) {
+        wire_arena_free(&arena);
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, K_FOUND);
+        ww_bool(&w, 0);
+        a = ww_take(&w, &al);
+        r = bridge_make_reply(env, hdr, a, al, NULL, 0);
+        free(a);
+        return r;
+    }
+
+    DB_LOCK(db);
+    {
+        kv_entry_t *entry = db_find_entry(db, key);
+        if (entry && entry->value) {
+            ww_init(&w);
+            ww_object(&w, 1);
+            ww_u16(&w, K_FOUND);
+            ww_bool(&w, 1);
+            a = ww_take(&w, &al);
+            r = bridge_make_reply(env, hdr, a, al, entry->value, entry->value_len);
+            free(a);
+        } else {
+            ww_init(&w);
+            ww_object(&w, 1);
+            ww_u16(&w, K_FOUND);
+            ww_bool(&w, 0);
+            a = ww_take(&w, &al);
+            r = bridge_make_reply(env, hdr, a, al, NULL, 0);
+            free(a);
+        }
+    }
+    DB_UNLOCK(db);
+    wire_arena_free(&arena);
+    return r;
+}
+
+static jobject handle_write(JNIEnv *env, const FrameHdr *hdr)
+{
+    WireArena arena;
+    Wv val;
+    const Wv *fh, *fk;
+    int db_id;
+    char key_buf[256];
+    const char *key;
+    database_t *db;
+
+    wire_arena_init(&arena, 4096);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &val) != 0) {
+        wire_arena_free(&arena);
+        return NULL;
+    }
+
+    fh = wv_obj_get(&val, K_HANDLE);
+    fk = wv_obj_get(&val, K_KEY);
+    db_id = (fh && fh->tag == WV_I32) ? fh->v.i32 : -1;
+    key = wv_str_c(fk, key_buf, sizeof(key_buf));
+
+    db = find_db(db_id);
+    if (!db || !key || db->readonly) {
+        wire_arena_free(&arena);
+        return NULL;
+    }
+
+    DB_LOCK(db);
+    {
+        kv_entry_t *entry = db_find_entry(db, key);
+        if (entry) {
+            free(entry->value);
+        } else {
+            if (db->entry_count >= db->entry_cap) {
+                db->entry_cap *= 2;
+                db->entries = (kv_entry_t *)realloc(
+                    db->entries, db->entry_cap * sizeof(kv_entry_t));
+            }
+            entry = &db->entries[db->entry_count++];
+            memset(entry, 0, sizeof(*entry));
+            strncpy(entry->key, key, sizeof(entry->key) - 1);
+        }
+        if (hdr->body && hdr->body_len > 0) {
+            entry->value = (uint8_t *)malloc(hdr->body_len);
+            memcpy(entry->value, hdr->body, hdr->body_len);
+            entry->value_len = hdr->body_len;
+        } else {
+            entry->value = NULL;
+            entry->value_len = 0;
+        }
+        flush_database(db);
+    }
+    DB_UNLOCK(db);
+    wire_arena_free(&arena);
+
+    return reply_ok(env, hdr);
+}
+
+static jobject handle_scan(JNIEnv *env, const FrameHdr *hdr)
+{
+    WireArena arena;
+    Wv val;
+    const Wv *fh, *fp, *fl;
+    int db_id, limit, count, i;
+    char prefix_buf[256];
+    const char *prefix;
+    size_t plen;
+    database_t *db;
+    WireWriter w;
+    uint8_t *a;
+    size_t al;
+    jobject r;
+
+    wire_arena_init(&arena, 4096);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &val) != 0) {
+        wire_arena_free(&arena);
+        return NULL;
+    }
+
+    fh = wv_obj_get(&val, K_HANDLE);
+    fp = wv_obj_get(&val, K_PREFIX);
+    fl = wv_obj_get(&val, K_LIMIT);
+    db_id = (fh && fh->tag == WV_I32) ? fh->v.i32 : -1;
+    prefix = wv_str_c(fp, prefix_buf, sizeof(prefix_buf));
+    limit = (fl && fl->tag == WV_I32) ? fl->v.i32 : 100;
+
+    db = find_db(db_id);
+    if (!db) {
+        wire_arena_free(&arena);
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, K_KEYS);
+        ww_u8(&w, 7);
+        ww_i32(&w, 0);
+        a = ww_take(&w, &al);
+        r = bridge_make_reply(env, hdr, a, al, NULL, 0);
+        free(a);
+        return r;
+    }
+
+    plen = prefix ? strlen(prefix) : 0;
+
+    DB_LOCK(db);
+    count = 0;
+    for (i = 0; i < db->entry_count && count < limit; i++) {
+        if (!prefix || strncmp(db->entries[i].key, prefix, plen) == 0)
+            count++;
+    }
+
+    ww_init(&w);
+    ww_object(&w, 1);
+    ww_u16(&w, K_KEYS);
+    ww_u8(&w, 7);
+    ww_i32(&w, count);
+    count = 0;
+    for (i = 0; i < db->entry_count && count < limit; i++) {
+        if (!prefix || strncmp(db->entries[i].key, prefix, plen) == 0) {
+            ww_string_c(&w, db->entries[i].key);
+            count++;
+        }
+    }
+    DB_UNLOCK(db);
+    wire_arena_free(&arena);
+
+    a = ww_take(&w, &al);
+    r = bridge_make_reply(env, hdr, a, al, NULL, 0);
+    free(a);
+    return r;
+}
+
+static jobject handle_clear(JNIEnv *env, const FrameHdr *hdr)
+{
+    WireArena arena;
+    Wv val;
+    const Wv *fh;
+    int db_id, i;
+    database_t *db;
+
+    wire_arena_init(&arena, 1024);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &val) == 0) {
+        fh = wv_obj_get(&val, K_HANDLE);
+        db_id = (fh && fh->tag == WV_I32) ? fh->v.i32 : -1;
         db = find_db(db_id);
-        if (!db || !key) {
-            free(key);
-            *result_json = json_result("{\"found\":false}");
-            return 0;
-        }
-
-        EnterCriticalSection(&db->lock);
-        {
-            kv_entry_t *entry = db_find_entry(db, key);
-            if (entry && entry->value) {
-                *result_json = json_result("{\"found\":true,\"length\":%u}",
-                    (unsigned)entry->value_len);
-                *result_body = (uint8_t *)malloc(entry->value_len);
-                memcpy(*result_body, entry->value, entry->value_len);
-                *result_body_len = entry->value_len;
-            } else {
-                *result_json = json_result("{\"found\":false}");
-            }
-        }
-        LeaveCriticalSection(&db->lock);
-        free(key);
-        return 0;
-    }
-    case DB_WRITE: {
-        int db_id = json_get_int(args_json, "dbId", -1);
-        char *key = json_get_string(args_json, "key");
-        database_t *db;
-
-        HOST_LOG("Database.write db=%d key=%s len=%zu", db_id,
-                 key ? key : "(null)", body_len);
-
-        db = find_db(db_id);
-        if (!db || !key || db->readonly) {
-            free(key);
-            *result_json = json_result("{\"ok\":false,\"error\":\"invalid\"}");
-            return -1;
-        }
-
-        EnterCriticalSection(&db->lock);
-        {
-            kv_entry_t *entry = db_find_entry(db, key);
-            if (entry) {
-                free(entry->value);
-            } else {
-                if (db->entry_count >= db->entry_cap) {
-                    db->entry_cap *= 2;
-                    db->entries = (kv_entry_t *)realloc(
-                        db->entries, db->entry_cap * sizeof(kv_entry_t));
-                }
-                entry = &db->entries[db->entry_count++];
-                memset(entry, 0, sizeof(*entry));
-                strncpy(entry->key, key, sizeof(entry->key) - 1);
-            }
-            if (body && body_len > 0) {
-                entry->value = (uint8_t *)malloc(body_len);
-                memcpy(entry->value, body, body_len);
-                entry->value_len = body_len;
-            } else {
-                entry->value = NULL;
-                entry->value_len = 0;
-            }
-            flush_database(db);
-        }
-        LeaveCriticalSection(&db->lock);
-        free(key);
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    }
-    case DB_SCAN: {
-        int db_id = json_get_int(args_json, "dbId", -1);
-        char *prefix = json_get_string(args_json, "prefix");
-        int limit = json_get_int(args_json, "limit", 100);
-        database_t *db;
-        char *buf;
-        int buf_len, buf_cap, count, i;
-        size_t plen;
-
-        HOST_LOG("Database.scan db=%d prefix=%s", db_id,
-                 prefix ? prefix : "(null)");
-
-        db = find_db(db_id);
-        if (!db) {
-            free(prefix);
-            *result_json = json_result("{\"keys\":[]}");
-            return 0;
-        }
-
-        plen = prefix ? strlen(prefix) : 0;
-        buf_cap = 4096;
-        buf = (char *)malloc(buf_cap);
-        buf_len = snprintf(buf, buf_cap, "{\"keys\":[");
-        count = 0;
-
-        EnterCriticalSection(&db->lock);
-        for (i = 0; i < db->entry_count && count < limit; i++) {
-            if (!prefix || strncmp(db->entries[i].key, prefix, plen) == 0) {
-                if (count > 0) {
-                    buf[buf_len++] = ',';
-                }
-                buf_len += snprintf(buf + buf_len, buf_cap - buf_len,
-                    "\"%s\"", db->entries[i].key);
-                if (buf_len > buf_cap - 512) {
-                    buf_cap *= 2;
-                    buf = (char *)realloc(buf, buf_cap);
-                }
-                count++;
-            }
-        }
-        LeaveCriticalSection(&db->lock);
-
-        buf_len += snprintf(buf + buf_len, buf_cap - buf_len, "]}");
-        free(prefix);
-
-        *result_json = buf;
-        return 0;
-    }
-    case DB_CLEAR: {
-        int db_id = json_get_int(args_json, "dbId", -1);
-        database_t *db = find_db(db_id);
-        HOST_LOG("Database.clear db=%d", db_id);
         if (db && !db->readonly) {
-            int i;
-            EnterCriticalSection(&db->lock);
+            DB_LOCK(db);
             for (i = 0; i < db->entry_count; i++)
                 free(db->entries[i].value);
             db->entry_count = 0;
             flush_database(db);
-            LeaveCriticalSection(&db->lock);
+            DB_UNLOCK(db);
         }
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
     }
-    case DB_USAGE: {
-        int db_id = json_get_int(args_json, "dbId", -1);
-        database_t *db = find_db(db_id);
-        size_t total = 0;
-        if (db) {
-            int i;
-            EnterCriticalSection(&db->lock);
-            for (i = 0; i < db->entry_count; i++)
-                total += db->entries[i].value_len + strlen(db->entries[i].key);
-            LeaveCriticalSection(&db->lock);
-        }
-        *result_json = json_result("{\"bytes\":%u,\"entries\":%d}",
-            (unsigned)total, db ? db->entry_count : 0);
-        return 0;
-    }
-    case DB_COMPACT:
-    case DB_OPTIMIZE: {
-        HOST_LOG("Database.compact/optimize (no-op)");
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    }
-    case DB_CLOSE: {
-        int db_id = json_get_int(args_json, "dbId", -1);
-        database_t *db;
-        int i;
-        HOST_LOG("Database.close db=%d", db_id);
-        EnterCriticalSection(&s_db_lock);
+    wire_arena_free(&arena);
+    return reply_ok(env, hdr);
+}
+
+static jobject handle_usage(JNIEnv *env, const FrameHdr *hdr)
+{
+    WireArena arena;
+    Wv val;
+    const Wv *fh;
+    int db_id;
+    database_t *db;
+    size_t total = 0;
+    int entry_count = 0;
+    WireWriter w;
+    uint8_t *a;
+    size_t al;
+    jobject r;
+
+    wire_arena_init(&arena, 1024);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &val) == 0) {
+        fh = wv_obj_get(&val, K_HANDLE);
+        db_id = (fh && fh->tag == WV_I32) ? fh->v.i32 : -1;
         db = find_db(db_id);
         if (db) {
-            EnterCriticalSection(&db->lock);
+            int i;
+            DB_LOCK(db);
+            for (i = 0; i < db->entry_count; i++)
+                total += db->entries[i].value_len + strlen(db->entries[i].key);
+            entry_count = db->entry_count;
+            DB_UNLOCK(db);
+        }
+    }
+    wire_arena_free(&arena);
+
+    ww_init(&w);
+    ww_object(&w, 2);
+    ww_u16(&w, K_USED);
+    ww_long_integer(&w, (int64_t)total);
+    ww_u16(&w, K_COUNT);
+    ww_integer(&w, entry_count);
+    a = ww_take(&w, &al);
+    r = bridge_make_reply(env, hdr, a, al, NULL, 0);
+    free(a);
+    return r;
+}
+
+static jobject handle_close(JNIEnv *env, const FrameHdr *hdr)
+{
+    WireArena arena;
+    Wv val;
+    const Wv *fh;
+    int db_id, i;
+    database_t *db;
+
+    wire_arena_init(&arena, 1024);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &val) == 0) {
+        fh = wv_obj_get(&val, K_HANDLE);
+        db_id = (fh && fh->tag == WV_I32) ? fh->v.i32 : -1;
+        DB_GLOCK();
+        db = find_db(db_id);
+        if (db) {
+            DB_LOCK(db);
             flush_database(db);
             for (i = 0; i < db->entry_count; i++)
                 free(db->entries[i].value);
             free(db->entries);
-            LeaveCriticalSection(&db->lock);
-            DeleteCriticalSection(&db->lock);
+            DB_UNLOCK(db);
+            DB_LOCK_DESTROY(db);
             db->active = 0;
         }
-        LeaveCriticalSection(&s_db_lock);
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+        DB_GUNLOCK();
     }
-    case DB_DESTROY: {
-        int db_id = json_get_int(args_json, "dbId", -1);
-        database_t *db;
-        HOST_LOG("Database.destroy db=%d", db_id);
-        EnterCriticalSection(&s_db_lock);
+    wire_arena_free(&arena);
+    return reply_ok(env, hdr);
+}
+
+static jobject handle_destroy(JNIEnv *env, const FrameHdr *hdr)
+{
+    WireArena arena;
+    Wv val;
+    const Wv *fh;
+    int db_id, i;
+    database_t *db;
+
+    wire_arena_init(&arena, 1024);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &val) == 0) {
+        fh = wv_obj_get(&val, K_HANDLE);
+        db_id = (fh && fh->tag == WV_I32) ? fh->v.i32 : -1;
+        DB_GLOCK();
         db = find_db(db_id);
         if (db) {
-            int i;
-            EnterCriticalSection(&db->lock);
+            DB_LOCK(db);
             for (i = 0; i < db->entry_count; i++)
                 free(db->entries[i].value);
             free(db->entries);
+#ifdef _WIN32
             DeleteFileA(db->path);
-            LeaveCriticalSection(&db->lock);
-            DeleteCriticalSection(&db->lock);
+#else
+            remove(db->path);
+#endif
+            DB_UNLOCK(db);
+            DB_LOCK_DESTROY(db);
             db->active = 0;
         }
-        LeaveCriticalSection(&s_db_lock);
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+        DB_GUNLOCK();
     }
-    case DB_LIST: {
-        char *buf;
-        int buf_len, buf_cap, i, count;
-        HOST_LOG("Database.list");
-        buf_cap = 2048;
-        buf = (char *)malloc(buf_cap);
-        buf_len = snprintf(buf, buf_cap, "{\"databases\":[");
-        count = 0;
-        EnterCriticalSection(&s_db_lock);
-        for (i = 0; i < MAX_DATABASES; i++) {
-            if (s_dbs[i].active) {
-                if (count > 0) buf[buf_len++] = ',';
-                buf_len += snprintf(buf + buf_len, buf_cap - buf_len,
-                    "\"%s\"", s_dbs[i].name);
-                count++;
-            }
+    wire_arena_free(&arena);
+    return reply_ok(env, hdr);
+}
+
+static jobject handle_list(JNIEnv *env, const FrameHdr *hdr)
+{
+    int i, count;
+    WireWriter w;
+    uint8_t *a;
+    size_t al;
+    jobject r;
+
+    DB_GLOCK();
+    count = 0;
+    for (i = 0; i < MAX_DATABASES; i++) {
+        if (s_dbs[i].active) count++;
+    }
+
+    ww_init(&w);
+    ww_object(&w, 1);
+    ww_u16(&w, K_KEYS);
+    ww_u8(&w, 7);
+    ww_i32(&w, count);
+    for (i = 0; i < MAX_DATABASES; i++) {
+        if (s_dbs[i].active)
+            ww_string_c(&w, s_dbs[i].name);
+    }
+    DB_GUNLOCK();
+
+    a = ww_take(&w, &al);
+    r = bridge_make_reply(env, hdr, a, al, NULL, 0);
+    free(a);
+    return r;
+}
+
+/* ------------------------------------------------------------------ */
+/* Module handler                                                     */
+/* ------------------------------------------------------------------ */
+
+static jobject database_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
+{
+    (void)ctx;
+    switch (hdr->method) {
+    case 379:  return handle_open(env, hdr, 0);
+    case 2950: return handle_open(env, hdr, 1);
+    case 380:
+    case 2838: return handle_get(env, hdr);
+    case 381:  return handle_scan(env, hdr);
+    case 382:  return handle_write(env, hdr);
+    case 383:  return handle_clear(env, hdr);
+    case 384:  return handle_usage(env, hdr);
+    case 385:
+    case 386:  return reply_ok(env, hdr);
+    case 387:  return handle_close(env, hdr);
+    case 388:  return handle_destroy(env, hdr);
+    case 389:  return handle_list(env, hdr);
+    default:   return NULL;
+    }
+}
+
+void host_database_init(void)
+{
+    ensure_base_path();
+    memset(s_dbs, 0, sizeof(s_dbs));
+}
+
+void host_database_shutdown(void)
+{
+    int i, j;
+    for (i = 0; i < MAX_DATABASES; i++) {
+        if (s_dbs[i].active) {
+            for (j = 0; j < s_dbs[i].entry_count; j++)
+                free(s_dbs[i].entries[j].value);
+            free(s_dbs[i].entries);
+            DB_LOCK_DESTROY(&s_dbs[i]);
+            s_dbs[i].active = 0;
         }
-        LeaveCriticalSection(&s_db_lock);
-        buf_len += snprintf(buf + buf_len, buf_cap - buf_len, "]}");
-        *result_json = buf;
-        return 0;
     }
-    default:
-        *result_json = json_result(
-            "{\"error\":\"unknown_method\",\"module\":22,\"method\":%d}",
-            method_id);
-        return -1;
-    }
+}
+
+void host_database_register(void)
+{
+    host_database_init();
+    bridge_register_module(22, database_handler, NULL);
 }

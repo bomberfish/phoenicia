@@ -1,71 +1,76 @@
 /*
  * Host module: RnStrings (1403)
- * String resource loading and formatting.
+ * String resource loading and formatting using binary wire protocol.
+ * Mostly no-ops — the guest handles its own string formatting.
  */
-#include "host_common.h"
-#include "host_registry.h"
-#include <stdarg.h>
+#include "bridge.h"
+#include "bridge_modules.h"
+#include "wire.h"
 
-#define STRINGS_LOAD        1404
-#define STRINGS_ASSETS      1405
-#define STRINGS_SET_LOCALE  1406
-#define STRINGS_COMPOSE     1407
-#define STRINGS_PLAN        1864
-#define STRINGS_PACK_LOCALE 2183
+#include <stdlib.h>
 
-static char s_locale[32] = "en_US";
-
-int host_strings_handler(int method_id, const char *args_json,
-                         const uint8_t *body, size_t body_len,
-                         char **result_json, uint8_t **result_body,
-                         size_t *result_body_len)
+static jobject strings_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
-    *result_body = NULL;
-    *result_body_len = 0;
+    (void)ctx;
 
-    switch (method_id) {
-    case STRINGS_LOAD:
-        HOST_LOG("RnStrings.load");
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    case STRINGS_ASSETS:
-        HOST_LOG("RnStrings.assets");
-        *result_json = json_result("{\"assets\":[]}");
-        return 0;
-    case STRINGS_SET_LOCALE: {
-        char *locale = json_get_string(args_json, "locale");
-        HOST_LOG("RnStrings.setLocale locale=%s", locale ? locale : "(null)");
-        if (locale) {
-            strncpy(s_locale, locale, sizeof(s_locale) - 1);
-            s_locale[sizeof(s_locale) - 1] = '\0';
-            free(locale);
-        }
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+    switch (hdr->method) {
+    case 1404: /* load */
+    case 1406: /* setLocale */
+    case 1864: /* plan */
+    case 2183: /* packLocale */
+        return NULL;
+
+    case 1405: { /* assets — return empty array */
+        WireWriter w;
+        uint8_t *args;
+        size_t args_len;
+        jobject result;
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 0);
+        ww_u8(&w, 7); /* array tag */
+        ww_i32(&w, 0);
+        args = ww_take(&w, &args_len);
+        result = bridge_make_reply(env, hdr, args, args_len, NULL, 0);
+        free(args);
+        return result;
     }
-    case STRINGS_COMPOSE: {
-        char *key = json_get_string(args_json, "key");
-        HOST_LOG("RnStrings.compose key=%s", key ? key : "(null)");
-        if (key) {
-            *result_json = json_result("{\"text\":\"%s\"}", key);
-            free(key);
-        } else {
-            *result_json = json_result("{\"text\":\"\"}");
+
+    case 1407: { /* compose — echo key back as text */
+        WireArena arena;
+        Wv decoded;
+        const char *text = "";
+        int32_t text_len = 0;
+        WireWriter w;
+        uint8_t *args;
+        size_t args_len;
+        jobject result;
+
+        wire_arena_init(&arena, 4096);
+        if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) == 0 &&
+            decoded.tag == WV_OBJ && decoded.v.obj.n > 0 &&
+            decoded.v.obj.vals[0].tag == WV_STR) {
+            text = (const char *)decoded.v.obj.vals[0].v.str.data;
+            text_len = decoded.v.obj.vals[0].v.str.len;
         }
-        return 0;
+
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 0);
+        ww_string(&w, text, (size_t)text_len);
+        args = ww_take(&w, &args_len);
+        result = bridge_make_reply(env, hdr, args, args_len, NULL, 0);
+        free(args);
+        wire_arena_free(&arena);
+        return result;
     }
-    case STRINGS_PLAN:
-        HOST_LOG("RnStrings.plan (no-op)");
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    case STRINGS_PACK_LOCALE:
-        HOST_LOG("RnStrings.packLocale (no-op)");
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+
     default:
-        *result_json = json_result(
-            "{\"error\":\"unknown_method\",\"module\":1403,\"method\":%d}",
-            method_id);
-        return -1;
+        return NULL;
     }
+}
+
+void host_strings_register(void)
+{
+    bridge_register_module(1403, strings_handler, NULL);
 }

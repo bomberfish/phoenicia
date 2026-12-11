@@ -35,13 +35,32 @@ extern void host_storage_register(void);
 extern void host_timing_register(void);
 extern void host_networking_register(void);
 extern void host_websocket_register(void);
+extern void host_access_register(void);
+extern void host_appstate_register(void);
+extern void host_crypto_register(void);
+extern void host_database_register(void);
+extern void host_strings_register(void);
+extern void host_uimanager_register(void);
+extern void host_stubs_register(void);
 
 void bridge_modules_init(void)
 {
+    /* Day-1 modules with real implementations */
     host_deviceinfo_register();
     host_orientation_register();
     host_storage_register();
     host_timing_register();
     host_networking_register();
     host_websocket_register();
+
+    /* Modules with partial implementations */
+    host_access_register();
+    host_appstate_register();
+    host_crypto_register();
+    host_database_register();
+    host_strings_register();
+    host_uimanager_register();
+
+    /* Stubs for everything else */
+    host_stubs_register();
 }

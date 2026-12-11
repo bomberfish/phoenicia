@@ -1,75 +1,48 @@
 /*
  * Host module: AppState (9)
- * App lifecycle and preferences.
+ * App lifecycle and preferences using binary wire protocol.
  */
-#include "host_common.h"
-#include "host_registry.h"
-#include <stdarg.h>
+#include "bridge.h"
+#include "bridge_modules.h"
+#include "host_events.h"
+#include "wire.h"
 
-#define APPSTATE_EXIT               78
-#define APPSTATE_HIDE               79
-#define APPSTATE_RESTART            80
-#define APPSTATE_SET_BACK_HANDLER   81
-#define APPSTATE_SET_HOME_INDICATOR 82
-#define APPSTATE_SET_REDUCE_MOTION  83
-#define APPSTATE_SET_THEME          84
+#include <stdlib.h>
+#include <string.h>
 
-static char s_theme[32] = "dark";
-static int s_back_handler_set = 0;
-
-int host_appstate_handler(int method_id, const char *args_json,
-                          const uint8_t *body, size_t body_len,
-                          char **result_json, uint8_t **result_body,
-                          size_t *result_body_len)
+static jobject appstate_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
-    *result_body = NULL;
-    *result_body_len = 0;
+    (void)ctx;
 
-    switch (method_id) {
-    case APPSTATE_SET_THEME: {
-        char *theme = json_get_string(args_json, "theme");
-        HOST_LOG("AppState.setTheme theme=%s", theme ? theme : "(null)");
-        if (theme) {
-            strncpy(s_theme, theme, sizeof(s_theme) - 1);
-            s_theme[sizeof(s_theme) - 1] = '\0';
-            free(theme);
-        }
-        host_fire_event(EVENT_APPEARANCE,
-            "{\"theme\":\"dark\",\"colorScheme\":\"dark\"}", NULL, 0);
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+    switch (hdr->method) {
+    case 84: { /* setTheme */
+        WireWriter ew;
+        uint8_t *eargs;
+        size_t eargs_len;
+        ww_init(&ew);
+        ww_object(&ew, 2);
+        ww_u16(&ew, 509); /* theme */
+        ww_string_c(&ew, "dark");
+        ww_u16(&ew, 0);
+        ww_string_c(&ew, "dark"); /* colorScheme */
+        eargs = ww_take(&ew, &eargs_len);
+        host_send_event(303, eargs, eargs_len, NULL, 0);
+        free(eargs);
+        return NULL;
     }
-    case APPSTATE_SET_BACK_HANDLER: {
-        int enabled = json_get_bool(args_json, "enabled", 1);
-        HOST_LOG("AppState.setBackHandler enabled=%d", enabled);
-        s_back_handler_set = enabled;
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    }
-    case APPSTATE_SET_HOME_INDICATOR:
-        HOST_LOG("AppState.setHomeIndicator (no-op)");
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    case APPSTATE_SET_REDUCE_MOTION:
-        HOST_LOG("AppState.setReduceMotion (no-op)");
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    case APPSTATE_EXIT:
-        HOST_LOG("AppState.exit");
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    case APPSTATE_HIDE:
-        HOST_LOG("AppState.hide");
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    case APPSTATE_RESTART:
-        HOST_LOG("AppState.restart");
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+    case 78: /* exit */
+    case 79: /* hide */
+    case 80: /* restart */
+    case 81: /* setBackHandler */
+    case 82: /* setHomeIndicator */
+    case 83: /* setReduceMotion */
+        return NULL;
     default:
-        *result_json = json_result(
-            "{\"error\":\"unknown_method\",\"module\":9,\"method\":%d}",
-            method_id);
-        return -1;
+        return NULL;
     }
+}
+
+void host_appstate_register(void)
+{
+    bridge_register_module(9, appstate_handler, NULL);
 }

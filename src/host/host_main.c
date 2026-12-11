@@ -1,0 +1,270 @@
+/*
+ * host_main.c — Phoenix host entry point.
+ *
+ * Initializes the bridge, JNI shim, and host modules, loads the guest .so,
+ * fires initial lifecycle events, and runs the tick loop until shutdown.
+ */
+#include "host_main.h"
+#include "../bridge/bridge.h"
+#include "../bridge/bridge_jni.h"
+#include "../bridge/bridge_modules.h"
+#include "../bridge/wire.h"
+#include "guest_runtime.h"
+#include "host_events.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <unistd.h>
+#include <signal.h>
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Shutdown flag                                                       */
+/* ------------------------------------------------------------------ */
+
+static volatile int g_running;
+
+#ifdef _WIN32
+static HANDLE g_shutdown_event;
+#endif
+
+void phoenix_host_request_shutdown(void)
+{
+    g_running = 0;
+#ifdef _WIN32
+    if (g_shutdown_event)
+        SetEvent(g_shutdown_event);
+#endif
+}
+
+/* ------------------------------------------------------------------ */
+/* Apply-ops sink (placeholder until XAML renderer is wired up)        */
+/* ------------------------------------------------------------------ */
+
+static unsigned long g_ops_batch_count;
+
+static void apply_ops_sink(const uint8_t *ops, size_t len, void *ctx)
+{
+    unsigned long counts[11];
+    int version;
+    unsigned long total;
+    int i;
+
+    (void)ctx;
+    g_ops_batch_count++;
+
+    memset(counts, 0, sizeof(counts));
+    if (wire_count_ops(ops, len, counts, &version) == 0) {
+        total = 0;
+        for (i = 1; i <= 10; i++)
+            total += counts[i];
+        fprintf(stderr, "[host] ops batch #%lu: %lu ops (v%d)\n",
+                g_ops_batch_count, total, version);
+    } else {
+        fprintf(stderr, "[host] ops batch #%lu: parse error (%zu bytes)\n",
+                g_ops_batch_count, len);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Initial lifecycle events                                            */
+/* ------------------------------------------------------------------ */
+
+static void fire_initial_events(void)
+{
+    /* EVENT_APP (299): app state → "active" */
+    {
+        WireWriter w;
+        uint8_t *args;
+        size_t args_len;
+
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 299);
+        ww_string_c(&w, "active");
+        args = ww_take(&w, &args_len);
+        host_send_event(EVENT_APP, args, args_len, NULL, 0);
+        free(args);
+    }
+
+    /* EVENT_APPEARANCE (303): theme → "dark" */
+    {
+        WireWriter w;
+        uint8_t *args;
+        size_t args_len;
+
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 303);
+        ww_string_c(&w, "dark");
+        args = ww_take(&w, &args_len);
+        host_send_event(EVENT_APPEARANCE, args, args_len, NULL, 0);
+        free(args);
+    }
+
+    /* EVENT_CONNECTED (312): network connected → true */
+    {
+        WireWriter w;
+        uint8_t *args;
+        size_t args_len;
+
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 312);
+        ww_bool(&w, 1);
+        args = ww_take(&w, &args_len);
+        host_send_event(EVENT_CONNECTED, args, args_len, NULL, 0);
+        free(args);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Tick loop — platform-specific                                       */
+/* ------------------------------------------------------------------ */
+
+#if defined(_WIN32) && (WINAPI_FAMILY == WINAPI_FAMILY_PHONE_APP)
+
+/* WP8.1: timer-queue tick, main thread waits on shutdown event */
+
+static GuestRuntime *g_tick_runtime;
+
+static VOID CALLBACK tick_timer_cb(PVOID param, BOOLEAN timerFired)
+{
+    (void)param;
+    (void)timerFired;
+    if (g_running && g_tick_runtime)
+        guest_runtime_tick(g_tick_runtime);
+}
+
+static void run_tick_loop(GuestRuntime *rt)
+{
+    HANDLE timer = NULL;
+    HANDLE timer_queue;
+
+    g_tick_runtime = rt;
+    g_shutdown_event = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
+    timer_queue = CreateTimerQueue();
+
+    if (timer_queue) {
+        CreateTimerQueueTimer(&timer, timer_queue,
+                              tick_timer_cb, NULL,
+                              0, 16, WT_EXECUTEDEFAULT);
+    }
+
+    WaitForSingleObjectEx(g_shutdown_event, INFINITE, FALSE);
+
+    if (timer_queue) {
+        if (timer)
+            DeleteTimerQueueTimer(timer_queue, timer, INVALID_HANDLE_VALUE);
+        DeleteTimerQueue(timer_queue);
+    }
+    CloseHandle(g_shutdown_event);
+    g_shutdown_event = NULL;
+    g_tick_runtime = NULL;
+}
+
+#else
+
+/* Dev builds (Linux/macOS): simple polling loop */
+
+#ifndef _WIN32
+static void sigint_handler(int sig)
+{
+    (void)sig;
+    phoenix_host_request_shutdown();
+}
+#endif
+
+static void run_tick_loop(GuestRuntime *rt)
+{
+#ifndef _WIN32
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sigint_handler;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+#endif
+
+    while (g_running) {
+        guest_runtime_tick(rt);
+#ifdef _WIN32
+        Sleep(16);
+#else
+        usleep(16000);
+#endif
+    }
+}
+
+#endif /* WP8.1 vs dev */
+
+/* ------------------------------------------------------------------ */
+/* Entry point                                                         */
+/* ------------------------------------------------------------------ */
+
+int phoenix_host_main(const char *so_path)
+{
+    GuestRuntime *rt;
+
+    if (!so_path || !so_path[0]) {
+        fprintf(stderr, "[host] ERROR: no .so path\n");
+        return -1;
+    }
+
+    fprintf(stderr, "[host] --- Phoenix host starting ---\n");
+    fprintf(stderr, "[host] guest library: %s\n", so_path);
+
+    /* 1. Initialize bridge frame dispatcher */
+    bridge_init();
+    fprintf(stderr, "[host] bridge_init OK\n");
+
+    /* 2. Initialize JNI shim (vtable, env, vm, bridge object) */
+    jni_shim_init();
+    fprintf(stderr, "[host] jni_shim_init OK\n");
+
+    /* 3. Register all host module handlers */
+    bridge_modules_init();
+    fprintf(stderr, "[host] bridge_modules_init OK (%d modules)\n", 6);
+
+    /* 4. Create guest runtime */
+    rt = guest_runtime_create();
+    if (!rt) {
+        fprintf(stderr, "[host] ERROR: guest_runtime_create failed\n");
+        return -1;
+    }
+
+    /* 5. Connect event delivery to guest */
+    host_events_set_runtime(rt);
+    fprintf(stderr, "[host] host_events_set_runtime OK\n");
+
+    /* 6. Load .so, run JNI_OnLoad, nativeCreateLinked, nativeStart */
+    if (guest_runtime_start(rt, so_path, apply_ops_sink, NULL) != 0) {
+        fprintf(stderr, "[host] ERROR: guest_runtime_start failed\n");
+        guest_runtime_destroy(rt);
+        return -1;
+    }
+    fprintf(stderr, "[host] guest started, handle=%ld\n",
+            (long)guest_runtime_handle(rt));
+
+    /* 7. Fire initial lifecycle events */
+    fire_initial_events();
+    fprintf(stderr, "[host] initial events fired\n");
+
+    /* 8. Enter tick loop (blocks until shutdown) */
+    g_running = 1;
+    fprintf(stderr, "[host] entering tick loop\n");
+    run_tick_loop(rt);
+
+    /* 9. Shutdown */
+    fprintf(stderr, "[host] shutting down...\n");
+    host_events_set_runtime(NULL);
+    guest_runtime_destroy(rt);
+    fprintf(stderr, "[host] --- Phoenix host stopped ---\n");
+
+    return 0;
+}

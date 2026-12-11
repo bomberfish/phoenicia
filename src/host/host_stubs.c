@@ -1,222 +1,278 @@
 /*
- * Host module: Stubs (catch-all)
- * Handles any module/method not covered by a specific implementation.
- * Returns not_implemented for most, with special responses for known modules.
+ * host_stubs.c — Stub handlers for modules without full implementations.
+ * Binary wire protocol. Each stub registers via bridge_register_module().
  */
-#include "host_common.h"
-#include "host_registry.h"
-#include <stdarg.h>
+#include "bridge.h"
+#include "bridge_modules.h"
+#include "wire.h"
 
-/* HostRules module has many methods that the core queries for configuration.
- * Return sane defaults for the ones that matter. */
-static int handle_host_rules(int method_id, const char *args_json,
-                             char **result_json)
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                            */
+/* ------------------------------------------------------------------ */
+
+static jobject reply_empty(JNIEnv *env, const FrameHdr *hdr)
 {
-    switch (method_id) {
-    case 1184: /* classify */
-        *result_json = json_result("{\"classification\":\"default\"}");
-        return 0;
-    case 1185: /* post */
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    case 1186: /* readClears */
-        *result_json = json_result("{\"clearType\":\"focused\"}");
-        return 0;
-    case 1192: /* sharedFileCap */
-        *result_json = json_result("{\"maxSize\":26214400}");
-        return 0;
-    case 1193: /* retryWait */
-        *result_json = json_result("{\"base\":1000,\"max\":30000}");
-        return 0;
-    case 1194: /* imageBudgets */
-        *result_json = json_result("{\"memory\":134217728,\"disk\":268435456}");
-        return 0;
-    case 1195: /* cachePolicy */
-        *result_json = json_result("{\"maxAge\":86400}");
-        return 0;
-    case 1196: /* imageVariants */
-        *result_json = json_result("{\"variants\":[\"webp\",\"png\",\"jpg\"]}");
-        return 0;
-    case 1453: /* stackLaunch */
-        *result_json = json_result("{\"stack\":\"main\"}");
-        return 0;
-    case 1634: /* signInRequired */
-        *result_json = json_result("{\"required\":true}");
-        return 0;
+    WireWriter w;
+    uint8_t *a;
+    size_t al;
+    jobject r;
+
+    ww_init(&w);
+    ww_object(&w, 0);
+    a = ww_take(&w, &al);
+    r = bridge_make_reply(env, hdr, a, al, NULL, 0);
+    free(a);
+    return r;
+}
+
+static jobject reply_bool(JNIEnv *env, const FrameHdr *hdr,
+                          uint16_t key, int val)
+{
+    WireWriter w;
+    uint8_t *a;
+    size_t al;
+    jobject r;
+
+    ww_init(&w);
+    ww_object(&w, 1);
+    ww_u16(&w, key);
+    ww_bool(&w, val);
+    a = ww_take(&w, &al);
+    r = bridge_make_reply(env, hdr, a, al, NULL, 0);
+    free(a);
+    return r;
+}
+
+/* ------------------------------------------------------------------ */
+/* HostRules (1183)                                                   */
+/* ------------------------------------------------------------------ */
+
+static jobject hostrules_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
+{
+    (void)ctx;
+    switch (hdr->method) {
+    case 1634: /* signInRequired → true */
+        return reply_bool(env, hdr, 0, 1);
     default:
-        return -1;
+        return NULL;
     }
 }
 
-/* Data module — read bundled data, language install */
-static int handle_data(int method_id, const char *args_json,
-                       char **result_json)
+/* ------------------------------------------------------------------ */
+/* Data (21)                                                          */
+/* ------------------------------------------------------------------ */
+
+static jobject data_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
-    switch (method_id) {
-    case 112: /* read */
-        HOST_LOG("Data.read");
-        *result_json = json_result("{\"data\":null}");
-        return 0;
-    case 462: /* installLanguage */
-        HOST_LOG("Data.installLanguage (no-op)");
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+    (void)ctx;
+    switch (hdr->method) {
+    case 112: { /* read → null data */
+        WireWriter w;
+        uint8_t *a;
+        size_t al;
+        jobject r;
+
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 0);
+        ww_null(&w);
+        a = ww_take(&w, &al);
+        r = bridge_make_reply(env, hdr, a, al, NULL, 0);
+        free(a);
+        return r;
+    }
+    case 462: /* installLanguage → ack */
+        return reply_empty(env, hdr);
     default:
-        return -1;
+        return NULL;
     }
 }
 
-/* Clipboard module */
-static int handle_clipboard(int method_id, const char *args_json,
-                            char **result_json)
+/* ------------------------------------------------------------------ */
+/* Clipboard (17)                                                     */
+/* ------------------------------------------------------------------ */
+
+static jobject clipboard_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
-    switch (method_id) {
-    case 104: /* getString */
-        *result_json = json_result("{\"text\":\"\"}");
-        return 0;
+    (void)ctx;
+    switch (hdr->method) {
+    case 104: { /* getString → empty string */
+        WireWriter w;
+        uint8_t *a;
+        size_t al;
+        jobject r;
+
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 0);
+        ww_string_c(&w, "");
+        a = ww_take(&w, &al);
+        r = bridge_make_reply(env, hdr, a, al, NULL, 0);
+        free(a);
+        return r;
+    }
     case 105: /* setItem */
     case 106: /* setString */
-        HOST_LOG("Clipboard.set");
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+        return reply_empty(env, hdr);
     default:
-        return -1;
+        return NULL;
     }
 }
 
-/* Keyboard module */
-static int handle_keyboard(int method_id, const char *args_json,
-                           char **result_json)
+/* ------------------------------------------------------------------ */
+/* Keyboard (36)                                                      */
+/* ------------------------------------------------------------------ */
+
+static jobject keyboard_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
-    if (method_id == 147) { /* dismiss */
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    }
-    return -1;
+    (void)ctx;
+    if (hdr->method == 147) /* dismiss */
+        return reply_empty(env, hdr);
+    return NULL;
 }
 
-/* Linking module */
-static int handle_linking(int method_id, const char *args_json,
-                          char **result_json)
+/* ------------------------------------------------------------------ */
+/* Linking (37)                                                       */
+/* ------------------------------------------------------------------ */
+
+static jobject linking_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
-    switch (method_id) {
+    (void)ctx;
+    switch (hdr->method) {
     case 148: /* openAccessibilitySettings */
     case 149: /* openSettings */
     case 150: /* openURL */
     case 2141: /* openNotificationSettings */
-        HOST_LOG("Linking method=%d (stubbed)", method_id);
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+        return reply_empty(env, hdr);
     default:
-        return -1;
+        return NULL;
     }
 }
 
-int host_stub_handler(int method_id, const char *args_json,
-                      const uint8_t *body, size_t body_len,
-                      char **result_json, uint8_t **result_body,
-                      size_t *result_body_len)
-{
-    /* This is called from registry_dispatch with the original module_id
-     * unavailable. We only get method_id. The method IDs are globally unique
-     * in the Phoenix schema so we can still route. But for the catch-all
-     * we just log and return not_implemented. */
-    *result_body = NULL;
-    *result_body_len = 0;
+/* ------------------------------------------------------------------ */
+/* TextMetrics (56)                                                   */
+/* ------------------------------------------------------------------ */
 
-    HOST_LOG("STUB method=%d (not implemented)", method_id);
-    *result_json = json_result("{\"error\":\"not_implemented\",\"method\":%d}",
-                               method_id);
-    return 0;
+static jobject textmetrics_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
+{
+    (void)ctx;
+    if (hdr->method == 466) { /* textWidth */
+        WireWriter w;
+        uint8_t *a;
+        size_t al;
+        jobject r;
+
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 0);
+        ww_f64(&w, 100.0);
+        a = ww_take(&w, &al);
+        r = bridge_make_reply(env, hdr, a, al, NULL, 0);
+        free(a);
+        return r;
+    }
+    return reply_empty(env, hdr);
 }
 
-/* Extended stub handler that receives module_id — called from registry for
- * modules that have no registered handler. */
-int host_stub_handler_ex(int module_id, int method_id, const char *args_json,
-                         const uint8_t *body, size_t body_len,
-                         char **result_json, uint8_t **result_body,
-                         size_t *result_body_len)
+/* ------------------------------------------------------------------ */
+/* Null handler — returns NULL (no reply) for unsupported modules     */
+/* ------------------------------------------------------------------ */
+
+static jobject null_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
-    *result_body = NULL;
-    *result_body_len = 0;
+    (void)env; (void)hdr; (void)ctx;
+    return NULL;
+}
 
-    /* Try specific stub handlers first */
-    switch (module_id) {
-    case MODULE_HOST_RULES:
-        if (handle_host_rules(method_id, args_json, result_json) == 0)
-            return 0;
-        break;
-    case MODULE_DATA:
-        if (handle_data(method_id, args_json, result_json) == 0)
-            return 0;
-        break;
-    case MODULE_CLIPBOARD:
-        if (handle_clipboard(method_id, args_json, result_json) == 0)
-            return 0;
-        break;
-    case MODULE_KEYBOARD:
-        if (handle_keyboard(method_id, args_json, result_json) == 0)
-            return 0;
-        break;
-    case MODULE_LINKING:
-        if (handle_linking(method_id, args_json, result_json) == 0)
-            return 0;
-        break;
+/* ------------------------------------------------------------------ */
+/* Empty-reply handler — returns empty object for ack-only modules    */
+/* ------------------------------------------------------------------ */
 
-    /* Modules that report unsupported */
-    case MODULE_VOICE:
-        HOST_LOG("Voice module=%d method=%d (unsupported)", module_id, method_id);
-        *result_json = json_result("{\"supported\":false}");
-        return 0;
-    case MODULE_PUSH:
-        HOST_LOG("Push module=%d method=%d (stubbed)", module_id, method_id);
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    case MODULE_PLAY_INTEGRITY:
-        HOST_LOG("PlayIntegrity method=%d (unsupported)", method_id);
-        *result_json = json_result("{\"supported\":false}");
-        return 0;
-    case MODULE_APP_ATTEST:
-        HOST_LOG("AppAttest method=%d (unsupported)", method_id);
-        *result_json = json_result("{\"supported\":false}");
-        return 0;
-    case MODULE_GOOGLE_BILLING:
-    case MODULE_STOREKIT:
-        *result_json = json_result("{\"supported\":false}");
-        return 0;
-    case MODULE_MEDIA_TRANSCODER:
-    case MODULE_MEDIA_PICKER:
-        *result_json = json_result("{\"error\":\"not_available\"}");
-        return 0;
-    case MODULE_CRASH_REPORTS:
-    case MODULE_CRASH_REPORTER:
-    case MODULE_BUG_REPORTER:
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    case MODULE_PERF:
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    case MODULE_DIAGNOSTICS:
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    case MODULE_UPDATES:
-    case MODULE_OTA:
-        *result_json = json_result("{\"status\":\"upToDate\"}");
-        return 0;
-    case MODULE_IMAGE_LOADS:
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    case MODULE_TEXT_METRICS:
-        if (method_id == 466) /* textWidth */
-            *result_json = json_result("{\"width\":100.0}");
-        else
-            *result_json = json_result("{\"ok\":true}");
-        return 0;
-    }
+static jobject ack_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
+{
+    (void)ctx;
+    return reply_empty(env, hdr);
+}
 
-    HOST_LOG("STUB module=%d method=%d", module_id, method_id);
-    *result_json = json_result(
-        "{\"error\":\"not_implemented\",\"module\":%d,\"method\":%d}",
-        module_id, method_id);
-    return 0;
+/* ------------------------------------------------------------------ */
+/* Registration                                                       */
+/* ------------------------------------------------------------------ */
+
+void host_stubs_register(void)
+{
+    /* Modules with specific behavior */
+    bridge_register_module(MODULE_HOST_RULES,       hostrules_handler,   NULL);
+    bridge_register_module(MODULE_DATA,             data_handler,        NULL);
+    bridge_register_module(MODULE_CLIPBOARD,        clipboard_handler,   NULL);
+    bridge_register_module(MODULE_KEYBOARD,         keyboard_handler,    NULL);
+    bridge_register_module(MODULE_LINKING,          linking_handler,     NULL);
+    bridge_register_module(MODULE_TEXT_METRICS,      textmetrics_handler, NULL);
+
+    /* Unsupported modules — NULL reply, guest uses defaults */
+    bridge_register_module(MODULE_VOICE,            null_handler, NULL);
+    bridge_register_module(MODULE_PLAY_INTEGRITY,   null_handler, NULL);
+    bridge_register_module(MODULE_APP_ATTEST,       null_handler, NULL);
+    bridge_register_module(MODULE_GOOGLE_PLAY_BILLING, null_handler, NULL);
+    bridge_register_module(MODULE_STORE_KIT,        null_handler, NULL);
+    bridge_register_module(MODULE_MEDIA_PICKER,     null_handler, NULL);
+    bridge_register_module(MODULE_MEDIA_TRANSCODER, null_handler, NULL);
+    bridge_register_module(MODULE_DIGITAL_CREDENTIALS, null_handler, NULL);
+    bridge_register_module(MODULE_ON_DEMAND_RESOURCE,  null_handler, NULL);
+    bridge_register_module(MODULE_COMPANION_AUTH,   null_handler, NULL);
+    bridge_register_module(MODULE_PASSKEYS,         null_handler, NULL);
+    bridge_register_module(MODULE_SCANNER,          null_handler, NULL);
+    bridge_register_module(MODULE_SHARE,            null_handler, NULL);
+    bridge_register_module(MODULE_SMS_CONSENT,      null_handler, NULL);
+    bridge_register_module(MODULE_CONTACTS,         null_handler, NULL);
+    bridge_register_module(MODULE_HAPTICS,          null_handler, NULL);
+    bridge_register_module(MODULE_LIVE_ACTIVITY,    null_handler, NULL);
+    bridge_register_module(MODULE_LOTTIE,           null_handler, NULL);
+    bridge_register_module(MODULE_MEDIA,            null_handler, NULL);
+    bridge_register_module(MODULE_WEB_FRAME,        null_handler, NULL);
+    bridge_register_module(MODULE_SCREEN_WAKE_LOCK, null_handler, NULL);
+    bridge_register_module(MODULE_SYSTEM_OVERLAY,   null_handler, NULL);
+    bridge_register_module(MODULE_TRACKING,         null_handler, NULL);
+    bridge_register_module(MODULE_ADVERTISING_ID,   null_handler, NULL);
+    bridge_register_module(MODULE_AGE_SIGNALS,      null_handler, NULL);
+    bridge_register_module(MODULE_IOS_ATTRIBUTION,  null_handler, NULL);
+    bridge_register_module(MODULE_KEY_COMMANDS,     null_handler, NULL);
+    bridge_register_module(MODULE_FOLDABLE_LAYOUT,  null_handler, NULL);
+    bridge_register_module(MODULE_DEVICE_SILENT_MODE, null_handler, NULL);
+    bridge_register_module(MODULE_BUNDLED_MUSIC,    null_handler, NULL);
+    bridge_register_module(MODULE_APP_ICON,         null_handler, NULL);
+    bridge_register_module(MODULE_APP_REVIEW,       null_handler, NULL);
+    bridge_register_module(MODULE_APP_SHORTCUTS,    null_handler, NULL);
+    bridge_register_module(MODULE_CLIENT_SWITCH,    null_handler, NULL);
+    bridge_register_module(MODULE_BROWSER,          null_handler, NULL);
+    bridge_register_module(MODULE_ANNOUNCER,        null_handler, NULL);
+    bridge_register_module(MODULE_USER_ACTIVITY,    null_handler, NULL);
+    bridge_register_module(MODULE_DATE_PICKER_DIALOG, null_handler, NULL);
+    bridge_register_module(MODULE_PLAYBACK_SESSION, null_handler, NULL);
+    bridge_register_module(MODULE_APP_TRANSACTION,  null_handler, NULL);
+    bridge_register_module(MODULE_PRODUCTION_WRITE, null_handler, NULL);
+    bridge_register_module(MODULE_BACKGROUND_SPANS, null_handler, NULL);
+    bridge_register_module(MODULE_BACKGROUND_SYNC,  null_handler, NULL);
+    bridge_register_module(MODULE_BACKGROUND_TASK,  null_handler, NULL);
+    bridge_register_module(MODULE_BACKGROUND_UPLOADS, null_handler, NULL);
+
+    /* Ack-only modules — empty reply so the guest knows we received it */
+    bridge_register_module(MODULE_PUSH,             ack_handler, NULL);
+    bridge_register_module(MODULE_PUSH_CONTENT,     ack_handler, NULL);
+    bridge_register_module(MODULE_CRASH_REPORTS,    ack_handler, NULL);
+    bridge_register_module(MODULE_CRASH_REPORTER,   ack_handler, NULL);
+    bridge_register_module(MODULE_BUG_REPORTER,     ack_handler, NULL);
+    bridge_register_module(MODULE_PERF,             ack_handler, NULL);
+    bridge_register_module(MODULE_DIAGNOSTICS,      ack_handler, NULL);
+    bridge_register_module(MODULE_FRAME_TRACE,      ack_handler, NULL);
+    bridge_register_module(MODULE_TELEMETRY_RING,   ack_handler, NULL);
+    bridge_register_module(MODULE_DEBUG_LOGS,       ack_handler, NULL);
+    bridge_register_module(MODULE_UPDATES,          ack_handler, NULL);
+    bridge_register_module(MODULE_OTA,              ack_handler, NULL);
+    bridge_register_module(MODULE_IMAGE_LOADS,      ack_handler, NULL);
+    bridge_register_module(MODULE_IMAGES,           ack_handler, NULL);
+    bridge_register_module(MODULE_DISCORD_VARIANTS, ack_handler, NULL);
 }
