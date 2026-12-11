@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * Host module: Timing (57) — Binary wire protocol
  *
@@ -24,7 +25,7 @@ typedef struct {
     int64_t delay_ms;
     int active;
 #ifdef _WIN32
-    HANDLE hTimer;
+    PTP_TIMER tp_timer;
 #else
     int cancelled;
 #endif
@@ -34,10 +35,9 @@ static TimerSlot g_timers[MAX_TIMERS];
 
 #ifdef _WIN32
 #include <windows.h>
-static HANDLE g_timer_queue = NULL;
 static CRITICAL_SECTION g_timing_lock;
 static int g_lock_init = 0;
-#define TIMING_LOCK()   do { if (!g_lock_init) { InitializeCriticalSection(&g_timing_lock); g_lock_init = 1; } EnterCriticalSection(&g_timing_lock); } while(0)
+#define TIMING_LOCK()   do { if (!g_lock_init) { InitializeCriticalSectionEx(&g_timing_lock, 0, 0); g_lock_init = 1; } EnterCriticalSection(&g_timing_lock); } while(0)
 #define TIMING_UNLOCK() LeaveCriticalSection(&g_timing_lock)
 #else
 #include <pthread.h>
@@ -74,9 +74,12 @@ static void clear_timer(int32_t id)
     t = find_timer(id);
     if (t) {
 #ifdef _WIN32
-        if (g_timer_queue && t->hTimer)
-            DeleteTimerQueueTimer(g_timer_queue, t->hTimer, NULL);
-        t->hTimer = NULL;
+        if (t->tp_timer) {
+            SetThreadpoolTimer(t->tp_timer, NULL, 0, 0);
+            WaitForThreadpoolTimerCallbacks(t->tp_timer, TRUE);
+            CloseThreadpoolTimer(t->tp_timer);
+        }
+        t->tp_timer = NULL;
 #else
         t->cancelled = 1;
 #endif
@@ -86,17 +89,17 @@ static void clear_timer(int32_t id)
 }
 
 #ifdef _WIN32
-static void CALLBACK timer_callback(PVOID param, BOOLEAN fired)
+static VOID CALLBACK timer_callback(PTP_CALLBACK_INSTANCE inst, PVOID param, PTP_TIMER tp)
 {
     int32_t id = (int32_t)(intptr_t)param;
     TimerSlot *t;
-    (void)fired;
+    (void)inst; (void)tp;
 
     TIMING_LOCK();
     t = find_timer(id);
     if (t) {
         t->active = 0;
-        t->hTimer = NULL;
+        if (t->tp_timer) { CloseThreadpoolTimer(t->tp_timer); t->tp_timer = NULL; }
     }
     TIMING_UNLOCK();
 
@@ -157,13 +160,18 @@ static void set_timer(int32_t id, int64_t delay_ms)
     slot->active = 1;
 
 #ifdef _WIN32
-    slot->hTimer = NULL;
-    if (!g_timer_queue)
-        g_timer_queue = CreateTimerQueue();
-    CreateTimerQueueTimer(&slot->hTimer, g_timer_queue,
-                          timer_callback, (PVOID)(intptr_t)id,
-                          (DWORD)(delay_ms > 0 ? delay_ms : 1), 0,
-                          WT_EXECUTEDEFAULT);
+    {
+        FILETIME due;
+        LARGE_INTEGER li;
+        DWORD ms = (DWORD)(delay_ms > 0 ? delay_ms : 1);
+        li.QuadPart = -(int64_t)ms * 10000;
+        due.dwLowDateTime = li.LowPart;
+        due.dwHighDateTime = li.HighPart;
+        slot->tp_timer = CreateThreadpoolTimer(timer_callback,
+                                               (PVOID)(intptr_t)id, NULL);
+        if (slot->tp_timer)
+            SetThreadpoolTimer(slot->tp_timer, &due, 0, 0);
+    }
     TIMING_UNLOCK();
 #else
     slot->cancelled = 0;

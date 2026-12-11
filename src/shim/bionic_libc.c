@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * bionic_libc.c — Core libc shim: errno, properties, string, math, misc.
  * Maps Bionic libc functions to Windows CRT / Win32 equivalents.
@@ -424,20 +425,41 @@ void *bionic_uselocale(void *newloc)
 }
 
 /* ======================================================================
- * Environment — forward to CRT
+ * Environment — simple in-process storage (getenv/_putenv unavailable on WP8.1)
  * ====================================================================== */
+
+#define ENV_MAX 128
+static struct { char *key; char *val; } s_env[ENV_MAX];
+static int s_env_count = 0;
 
 char *bionic_getenv(const char *name)
 {
-    return getenv(name);
+    int i;
+    if (!name) return NULL;
+    for (i = 0; i < s_env_count; i++) {
+        if (s_env[i].key && strcmp(s_env[i].key, name) == 0)
+            return s_env[i].val;
+    }
+    return NULL;
 }
 
 int bionic_setenv(const char *name, const char *value, int overwrite)
 {
-    char buf[1024];
-    if (!overwrite && getenv(name)) return 0;
-    _snprintf(buf, sizeof(buf), "%s=%s", name, value);
-    return _putenv(buf) == 0 ? 0 : -1;
+    int i;
+    if (!name) return -1;
+    for (i = 0; i < s_env_count; i++) {
+        if (s_env[i].key && strcmp(s_env[i].key, name) == 0) {
+            if (!overwrite) return 0;
+            free(s_env[i].val);
+            s_env[i].val = strdup(value ? value : "");
+            return 0;
+        }
+    }
+    if (s_env_count >= ENV_MAX) return -1;
+    s_env[s_env_count].key = strdup(name);
+    s_env[s_env_count].val = strdup(value ? value : "");
+    s_env_count++;
+    return 0;
 }
 
 /* ======================================================================

@@ -410,32 +410,9 @@ int bionic_ioctl(int fd, unsigned long request, ...)
 
 int bionic_pipe(int pipefd[2])
 {
-    HANDLE rd, wr;
-    int rfd, wfd;
-
-    if (!CreatePipe(&rd, &wr, NULL, 0)) {
-        *bionic___errno() = win32_to_bionic_errno(GetLastError());
-        return -1;
-    }
-
-    rfd = fd_alloc();
-    wfd = fd_alloc();
-    if (rfd < 0 || wfd < 0) {
-        CloseHandle(rd);
-        CloseHandle(wr);
-        if (rfd >= 0) fd_free(rfd);
-        if (wfd >= 0) fd_free(wfd);
-        *bionic___errno() = BIONIC_EMFILE;
-        return -1;
-    }
-
-    g_fds[rfd].handle = rd;
-    g_fds[rfd].type = FD_TYPE_PIPE;
-    g_fds[wfd].handle = wr;
-    g_fds[wfd].type = FD_TYPE_PIPE;
-    pipefd[0] = rfd;
-    pipefd[1] = wfd;
-    return 0;
+    (void)pipefd;
+    *bionic___errno() = BIONIC_ENOSYS;
+    return -1;
 }
 
 /* ======================================================================
@@ -539,26 +516,23 @@ int bionic_rmdir(const char *pathname)
     return 0;
 }
 
+static char s_cwd[512] = "C:\\";
+
 char *bionic_getcwd(char *buf, size_t size)
 {
-    wchar_t wbuf[MAX_PATH];
-    DWORD len = GetCurrentDirectoryW(MAX_PATH, wbuf);
-    if (len == 0) {
-        *bionic___errno() = win32_to_bionic_errno(GetLastError());
+    if (strlen(s_cwd) >= size) {
+        *bionic___errno() = 34; /* ERANGE */
         return NULL;
     }
-    WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, buf, (int)size, NULL, NULL);
+    strncpy(buf, s_cwd, size);
     return buf;
 }
 
 int bionic_chdir(const char *path)
 {
-    wchar_t wpath[MAX_PATH];
-    bionic_translate_path(path, wpath, MAX_PATH);
-    if (!SetCurrentDirectoryW(wpath)) {
-        *bionic___errno() = win32_to_bionic_errno(GetLastError());
-        return -1;
-    }
+    if (!path) { *bionic___errno() = 22; return -1; }
+    strncpy(s_cwd, path, sizeof(s_cwd) - 1);
+    s_cwd[sizeof(s_cwd) - 1] = '\0';
     return 0;
 }
 
@@ -822,18 +796,6 @@ int bionic_msync(void *addr, size_t length, int flags)
 {
     (void)flags;
     return FlushViewOfFile(addr, length) ? 0 : -1;
-}
-
-/* ======================================================================
- * poll (stub — real impl would use WSAPoll for sockets)
- * ====================================================================== */
-
-int bionic_poll(struct bionic_pollfd *fds, unsigned int nfds, int timeout)
-{
-    /* TODO: implement via WSAPoll for sockets, WaitForMultipleObjects for files */
-    (void)fds; (void)nfds;
-    Sleep((DWORD)(timeout > 0 ? timeout : 0));
-    return 0;
 }
 
 /* ======================================================================

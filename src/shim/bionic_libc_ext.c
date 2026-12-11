@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * bionic_libc_ext.c — Extended libc shim implementations.
  * Fortify wrappers, OpenSSL allocators, stdio, math, wchar, misc stubs.
@@ -14,8 +15,25 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <bcrypt.h>
-#pragma comment(lib, "bcrypt.lib")
+/* bcrypt.h missing from WP8.1 SDK — declare what we need manually.
+   bcrypt.lib is not in the WP8.1 SDK, so load bcrypt.dll at runtime. */
+#ifndef BCRYPT_USE_SYSTEM_PREFERRED_RNG
+#define BCRYPT_USE_SYSTEM_PREFERRED_RNG 0x00000002
+#endif
+typedef long NTSTATUS;
+typedef NTSTATUS (__stdcall *PFN_BCryptGenRandom)(void *, unsigned char *,
+                                                   unsigned long, unsigned long);
+static PFN_BCryptGenRandom s_BCryptGenRandom;
+static int bcrypt_init_done;
+static void ensure_bcrypt(void)
+{
+    HMODULE h;
+    if (bcrypt_init_done) return;
+    bcrypt_init_done = 1;
+    h = LoadPackagedLibrary(L"bcrypt.dll", 0);
+    if (!h) h = GetModuleHandleW(L"bcrypt.dll");
+    if (h) s_BCryptGenRandom = (PFN_BCryptGenRandom)GetProcAddress(h, "BCryptGenRandom");
+}
 #else
 #include <sys/types.h>
 #include <unistd.h>
@@ -121,10 +139,14 @@ ssize_t bionic_getrandom(void *buf, size_t buflen, unsigned int flags)
 {
     (void)flags;
 #ifdef _WIN32
-    /* BCryptGenRandom is available on WP8.1 (bcrypt.dll) */
-    NTSTATUS status = BCryptGenRandom(NULL, (PUCHAR)buf, (ULONG)buflen,
-                                       BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    return (status >= 0) ? (ssize_t)buflen : -1;
+    ensure_bcrypt();
+    if (s_BCryptGenRandom) {
+        NTSTATUS status = s_BCryptGenRandom(NULL, (unsigned char *)buf,
+                                            (unsigned long)buflen,
+                                            BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        return (status >= 0) ? (ssize_t)buflen : -1;
+    }
+    return -1;
 #else
     /* Dev build: use /dev/urandom */
     int fd = open("/dev/urandom", O_RDONLY);

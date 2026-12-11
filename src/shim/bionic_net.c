@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * bionic_net.c — Bionic socket API -> Winsock2 shim.
  * Maps Linux socket fds to Winsock SOCKET handles via a translation table.
@@ -365,6 +366,78 @@ int bionic_poll(struct bionic_pollfd *fds, int nfds, int timeout)
 #else
     return poll((struct pollfd *)fds, nfds, timeout);
 #endif
+}
+
+/* ======================================================================
+ * Byte-order functions
+ * ====================================================================== */
+
+uint32_t bionic_htonl(uint32_t hostlong)
+{
+#ifdef _WIN32
+    return htonl(hostlong);
+#else
+    return htonl(hostlong);
+#endif
+}
+
+uint16_t bionic_htons(uint16_t hostshort)
+{
+#ifdef _WIN32
+    return htons(hostshort);
+#else
+    return htons(hostshort);
+#endif
+}
+
+uint32_t bionic_ntohl(uint32_t netlong)
+{
+#ifdef _WIN32
+    return ntohl(netlong);
+#else
+    return ntohl(netlong);
+#endif
+}
+
+uint16_t bionic_ntohs(uint16_t netshort)
+{
+#ifdef _WIN32
+    return ntohs(netshort);
+#else
+    return ntohs(netshort);
+#endif
+}
+
+/* ======================================================================
+ * Address conversion
+ * ====================================================================== */
+
+int bionic_inet_pton(int af, const char *src, void *dst)
+{
+#ifdef _WIN32
+    return InetPtonA(af, src, dst);
+#else
+    return inet_pton(af, src, dst);
+#endif
+}
+
+const char *bionic_inet_ntop(int af, const void *src, char *dst, bionic_socklen_t size)
+{
+#ifdef _WIN32
+    return InetNtopA(af, (PVOID)src, dst, (size_t)size);
+#else
+    return inet_ntop(af, src, dst, size);
+#endif
+}
+
+/* ======================================================================
+ * gethostbyname (stub — real resolution done by host networking module)
+ * ====================================================================== */
+
+struct bionic_hostent *bionic_gethostbyname(const char *name)
+{
+    (void)name;
+    return NULL;
 }
 
 void bionic_net_init(void)

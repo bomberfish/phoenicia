@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * bionic_symbols.c — Master symbol registration for the Bionic shim.
  * Maps symbol names (as they appear in the .so's import table) to

@@ -54,6 +54,8 @@ struct bionic_tm *bionic_localtime_r(const bionic_time_t *timep,
 bionic_time_t bionic_mktime(struct bionic_tm *tm);
 size_t bionic_strftime(char *s, size_t max, const char *format,
                        const struct bionic_tm *tm);
+size_t bionic_strftime_l(char *s, size_t max, const char *format,
+                         const struct bionic_tm *tm, void *locale);
 
 /* Initialize QPC frequency etc */
 void bionic_time_init(void);

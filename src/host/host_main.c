@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * host_main.c — Phoenix host entry point.
  *
@@ -147,27 +148,40 @@ static VOID CALLBACK tick_timer_cb(PVOID param, BOOLEAN timerFired)
     }
 }
 
+static PTP_TIMER g_tp_timer;
+
+static VOID CALLBACK tp_tick_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_TIMER t)
+{
+    (void)inst; (void)ctx; (void)t;
+    if (g_running && g_tick_runtime) {
+        host_events_drain();
+        guest_runtime_tick(g_tick_runtime);
+    }
+}
+
 static void run_tick_loop(GuestRuntime *rt)
 {
-    HANDLE timer = NULL;
-    HANDLE timer_queue;
+    FILETIME due;
+    LARGE_INTEGER li;
 
     g_tick_runtime = rt;
     g_shutdown_event = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
-    timer_queue = CreateTimerQueue();
 
-    if (timer_queue) {
-        CreateTimerQueueTimer(&timer, timer_queue,
-                              tick_timer_cb, NULL,
-                              0, 16, WT_EXECUTEDEFAULT);
+    g_tp_timer = CreateThreadpoolTimer(tp_tick_cb, NULL, NULL);
+    if (g_tp_timer) {
+        li.QuadPart = 0;
+        due.dwLowDateTime = li.LowPart;
+        due.dwHighDateTime = li.HighPart;
+        SetThreadpoolTimer(g_tp_timer, &due, 16, 0);
     }
 
     WaitForSingleObjectEx(g_shutdown_event, INFINITE, FALSE);
 
-    if (timer_queue) {
-        if (timer)
-            DeleteTimerQueueTimer(timer_queue, timer, INVALID_HANDLE_VALUE);
-        DeleteTimerQueue(timer_queue);
+    if (g_tp_timer) {
+        SetThreadpoolTimer(g_tp_timer, NULL, 0, 0);
+        WaitForThreadpoolTimerCallbacks(g_tp_timer, TRUE);
+        CloseThreadpoolTimer(g_tp_timer);
+        g_tp_timer = NULL;
     }
     CloseHandle(g_shutdown_event);
     g_shutdown_event = NULL;

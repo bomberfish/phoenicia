@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * bionic_time.c — Bionic clock/time -> Windows shim.
  * Maps clock_gettime, nanosleep, etc. to Win32 APIs.
@@ -9,6 +10,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <time.h>
 #else
 #include <time.h>
 #include <sys/time.h>
@@ -223,5 +225,36 @@ bionic_time_t bionic_mktime(struct bionic_tm *tm)
     return (bionic_time_t)mktime(&tmp);
 #else
     return (bionic_time_t)mktime((struct tm *)tm);
+#endif
+}
+
+size_t bionic_strftime(char *s, size_t max, const char *format,
+                       const struct bionic_tm *tm)
+{
+    struct tm tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.tm_sec = tm->tm_sec;
+    tmp.tm_min = tm->tm_min;
+    tmp.tm_hour = tm->tm_hour;
+    tmp.tm_mday = tm->tm_mday;
+    tmp.tm_mon = tm->tm_mon;
+    tmp.tm_year = tm->tm_year;
+    tmp.tm_wday = tm->tm_wday;
+    tmp.tm_yday = tm->tm_yday;
+    tmp.tm_isdst = tm->tm_isdst;
+    return strftime(s, max, format, &tmp);
+}
+
+size_t bionic_strftime_l(char *s, size_t max, const char *format,
+                         const struct bionic_tm *tm, void *locale)
+{
+    (void)locale;
+    return bionic_strftime(s, max, format, tm);
+}
+
+void bionic_time_init(void)
+{
+#ifdef _WIN32
+    ensure_perf_freq();
 #endif
 }

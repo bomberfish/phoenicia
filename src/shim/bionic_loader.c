@@ -854,3 +854,13 @@ int elf_call_jni_onload(elf_soinfo_t *handle, void *fake_jvm)
 
     return fn(fake_jvm, NULL);
 }
+
+void *wp_load_elf(const char *path)
+{
+    return (void *)elf_dlopen(path, 0);
+}
+
+void *wp_dlsym(void *handle, const char *name)
+{
+    return elf_dlsym((elf_soinfo_t *)handle, name);
+}

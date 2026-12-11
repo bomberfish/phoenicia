@@ -47,7 +47,7 @@
       <CompileAsWinRT>true</CompileAsWinRT>
     </ClCompile>
     <Link>
-      <AdditionalDependencies>ws2_32.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM'">
@@ -60,7 +60,7 @@
       <CompileAsWinRT>true</CompileAsWinRT>
     </ClCompile>
     <Link>
-      <AdditionalDependencies>ws2_32.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
 
@@ -78,7 +78,8 @@
     <AppxManifest Include="Package.appxmanifest" />
   </ItemGroup>
 
-  <!-- Entry point (C) -->
+  <!-- Entry point (C) — dev build only, excluded from WP8.1 (App.xaml.cpp is the entry) -->
+  <!--
   <ItemGroup>
     <ClCompile Include="src\main.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
@@ -86,6 +87,7 @@
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
   </ItemGroup>
+  -->
 
   <!-- Bridge layer (C) -->
   <ItemGroup>
@@ -355,6 +357,14 @@
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
     <ClInclude Include="src\test\mock_guest.h" />
+  </ItemGroup>
+
+  <!-- Auto-generated XAML type info (produced by XAML compiler, must link) -->
+  <ItemGroup>
+    <ClCompile Include="$(IntDir)XamlTypeInfo.g.cpp">
+      <DependentUpon>$(IntDir)XamlTypeInfo.g.h</DependentUpon>
+    </ClCompile>
+    <ClCompile Include="$(IntDir)XamlLibMetadataProvider.g.cpp" />
   </ItemGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
