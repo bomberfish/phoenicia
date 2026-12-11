@@ -1,7 +1,7 @@
 /*
  * bridge_jni.h -- Fake JNI environment for the Phoenix .so
  *
- * Provides JNIEnv*/JavaVM* that the guest's JNI_OnLoad and bridge
+ * Provides JNIEnv and JavaVM that the guest's JNI_OnLoad and bridge
  * methods use. All calls are routed to our native bridge dispatch.
  */
 #ifndef PHOENIX_BRIDGE_JNI_H

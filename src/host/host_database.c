@@ -14,6 +14,14 @@
 #include <string.h>
 #include <stdio.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <shlobj.h>
+#else
+#include <pthread.h>
+#include <sys/stat.h>
+#endif
+
 /* Wire prop keys */
 #define K_NAME    394
 #define K_HANDLE  400
@@ -58,8 +66,6 @@ static int s_next_db_id = 1;
 static char s_db_base_path[PATH_MAX_LEN] = {0};
 
 #ifdef _WIN32
-#include <windows.h>
-#include <shlobj.h>
 static CRITICAL_SECTION s_db_lock;
 static int s_lock_init = 0;
 #define DB_GLOCK()   do { if (!s_lock_init) { InitializeCriticalSection(&s_db_lock); s_lock_init = 1; } EnterCriticalSection(&s_db_lock); } while(0)
@@ -69,8 +75,6 @@ static int s_lock_init = 0;
 #define DB_LOCK_INIT(d) InitializeCriticalSection(&(d)->lock)
 #define DB_LOCK_DESTROY(d) DeleteCriticalSection(&(d)->lock)
 #else
-#include <pthread.h>
-#include <sys/stat.h>
 static pthread_mutex_t s_db_lock = PTHREAD_MUTEX_INITIALIZER;
 #define DB_GLOCK()   pthread_mutex_lock(&s_db_lock)
 #define DB_GUNLOCK() pthread_mutex_unlock(&s_db_lock)

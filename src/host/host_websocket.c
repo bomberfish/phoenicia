@@ -94,6 +94,10 @@ void host_websocket_event_text(int32_t id, const uint8_t *data, size_t len)
     free(args);
 }
 
+void host_websocket_event_binary_ex(int32_t id, const uint8_t *data, size_t len,
+                                     int64_t wire_bytes, int64_t received_at,
+                                     int64_t decode_ms);
+
 void host_websocket_event_binary(int32_t id, const uint8_t *data, size_t len)
 {
     host_websocket_event_binary_ex(id, data, len, -1, 0, 0);

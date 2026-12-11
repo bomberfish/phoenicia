@@ -5,3 +5,5 @@ phoenix-qt-ref/
 phoenix-patcher-ref/
 sunbird-ref/
 apk-armeabi/
+wp-discord
+*.o
