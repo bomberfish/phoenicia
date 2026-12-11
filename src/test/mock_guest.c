@@ -197,6 +197,34 @@ static void ops_free(OpsBuf *b)
     b->len = b->cap = 0;
 }
 
+/* Write a tagged wire bool value: tag(2) + u8 */
+static void ops_wire_bool(OpsBuf *b, int val)
+{
+    ops_u8(b, 2); /* WV_BOOL */
+    ops_u8(b, val ? 1 : 0);
+}
+
+/*
+ * OP_CREATE with N props — writes the header; caller appends props inline.
+ */
+static void ops_create_begin(OpsBuf *b, int32_t id, const char *kind,
+                             uint16_t nprops)
+{
+    size_t klen = strlen(kind);
+    ops_u8(b, OP_CREATE);
+    ops_i32(b, id);
+    ops_u16(b, (uint16_t)klen);
+    ops_bytes(b, (const uint8_t *)kind, klen);
+    ops_u16(b, nprops);
+}
+
+/* OP_DELETE: op(4), id(i32) */
+static void ops_delete(OpsBuf *b, int32_t id)
+{
+    ops_u8(b, OP_DELETE);
+    ops_i32(b, id);
+}
+
 /* ---- Build wire args for invoke ---- */
 
 static void make_empty_args(uint8_t **out, size_t *out_len)
@@ -217,107 +245,272 @@ static void make_storage_get_args(const char *key, uint8_t **out, size_t *out_le
     *out = ww_take(&w, out_len);
 }
 
+static void make_storage_set_args(const char *key, const char *val,
+                                  uint8_t **out, size_t *out_len)
+{
+    WireWriter w;
+    ww_init(&w);
+    ww_object(&w, 2);
+    ww_u16(&w, 405); /* StorageKey */
+    ww_string_c(&w, key);
+    ww_u16(&w, 630); /* value */
+    ww_string_c(&w, val);
+    *out = ww_take(&w, out_len);
+}
+
+static void make_networking_request_args(int32_t id, const char *method,
+                                         const char *url,
+                                         uint8_t **out, size_t *out_len)
+{
+    WireWriter w;
+    ww_init(&w);
+    ww_object(&w, 4);
+    ww_u16(&w, 417); /* Id */
+    ww_integer(&w, id);
+    ww_u16(&w, 421); /* Method */
+    ww_string_c(&w, method);
+    ww_u16(&w, 422); /* Url */
+    ww_string_c(&w, url);
+    ww_u16(&w, 425); /* FollowRedirects */
+    ww_bool(&w, 1);
+    *out = ww_take(&w, out_len);
+}
+
 /* ================================================================== */
+
+/*
+ * Build login screen view tree.
+ *
+ * Navigator (200)
+ *   +-- Stack (201)
+ *       +-- Text "Discord" (202)       — title
+ *       +-- Text "Log in to continue" (203) — subtitle
+ *       +-- TextInput (204)            — email, placeholder "Email"
+ *       +-- TextInput (205)            — password, placeholder "Password"
+ *       +-- View (206)                 — login button
+ *       |   +-- Text "Log In" (207)
+ *       +-- Text "" (208)              — error message area
+ */
+static void build_login_tree(OpsBuf *ops)
+{
+    /* Navigator root */
+    ops_create_empty(ops, 200, "Navigator");
+
+    /* Stack container */
+    ops_create_empty(ops, 201, "Stack");
+
+    /* Title */
+    ops_create_text(ops, 202, "Text", "Discord");
+
+    /* Subtitle */
+    ops_create_text(ops, 203, "Text", "Log in to continue");
+
+    /* Email input with placeholder */
+    ops_create_begin(ops, 204, "TextInput", 2);
+    ops_u16(ops, 489);  /* placeholder */
+    ops_wire_str(ops, "Email");
+    ops_u16(ops, 612);  /* enabled */
+    ops_wire_bool(ops, 1);
+
+    /* Password input with placeholder */
+    ops_create_begin(ops, 205, "TextInput", 2);
+    ops_u16(ops, 489);  /* placeholder */
+    ops_wire_str(ops, "Password");
+    ops_u16(ops, 612);  /* enabled */
+    ops_wire_bool(ops, 1);
+
+    /* Login button (View with press handler + text child) */
+    ops_create_begin(ops, 206, "View", 2);
+    ops_u16(ops, 614);  /* press */
+    ops_wire_bool(ops, 1);
+    ops_u16(ops, 612);  /* enabled */
+    ops_wire_bool(ops, 1);
+
+    ops_create_text(ops, 207, "Text", "Log In");
+
+    /* Error text (empty initially) */
+    ops_create_text(ops, 208, "Text", "");
+
+    /* Wire up children */
+    {
+        int32_t nav_kids[]   = {201};
+        int32_t stack_kids[] = {202, 203, 204, 205, 206, 208};
+        int32_t btn_kids[]   = {207};
+
+        ops_children(ops, 200, nav_kids, 1);
+        ops_children(ops, 201, stack_kids, 6);
+        ops_children(ops, 206, btn_kids, 1);
+    }
+
+    ops_root(ops, 200);
+}
+
+/*
+ * Build chat view tree — replaces login screen after auth.
+ *
+ *   1 View (root)
+ *   +-- 10 View (sidebar)
+ *   |   +-- 11 Text "# general"
+ *   |   +-- 12 Text "# random"
+ *   |   +-- 13 Text "# announcements"
+ *   +-- 20 View (main panel)
+ *       +-- 21 Text "general"
+ *       +-- 30 ScrollView (message list)
+ *       |   +-- 100..122 (messages)
+ *       +-- 40 TextInput (compose box)
+ */
+static void build_chat_tree(OpsBuf *ops)
+{
+    ops_create_empty(ops, 1, "View");
+    ops_create_empty(ops, 10, "View");
+    ops_create_text(ops, 11, "Text", "# general");
+    ops_create_text(ops, 12, "Text", "# random");
+    ops_create_text(ops, 13, "Text", "# announcements");
+    ops_create_empty(ops, 20, "View");
+    ops_create_text(ops, 21, "Text", "general");
+    ops_create_empty(ops, 30, "ScrollView");
+    ops_create_empty(ops, 100, "View");
+    ops_create_text(ops, 101, "Text", "Alice");
+    ops_create_text(ops, 102, "Text", "Hey everyone!");
+    ops_create_empty(ops, 110, "View");
+    ops_create_text(ops, 111, "Text", "Bob");
+    ops_create_text(ops, 112, "Text", "What's up?");
+    ops_create_empty(ops, 120, "View");
+    ops_create_text(ops, 121, "Text", "Alice");
+    ops_create_text(ops, 122, "Text", "Working on the WP Discord client :)");
+
+    /* Compose box with placeholder */
+    ops_create_begin(ops, 40, "TextInput", 1);
+    ops_u16(ops, 489);  /* placeholder */
+    ops_wire_str(ops, "Message #general");
+
+    {
+        int32_t root_kids[]    = {10, 20};
+        int32_t sidebar_kids[] = {11, 12, 13};
+        int32_t main_kids[]    = {21, 30, 40};
+        int32_t scroll_kids[]  = {100, 110, 120};
+        int32_t msg1_kids[]    = {101, 102};
+        int32_t msg2_kids[]    = {111, 112};
+        int32_t msg3_kids[]    = {121, 122};
+
+        ops_children(ops, 1, root_kids, 2);
+        ops_children(ops, 10, sidebar_kids, 3);
+        ops_children(ops, 20, main_kids, 3);
+        ops_children(ops, 30, scroll_kids, 3);
+        ops_children(ops, 100, msg1_kids, 2);
+        ops_children(ops, 110, msg2_kids, 2);
+        ops_children(ops, 120, msg3_kids, 2);
+    }
+
+    ops_root(ops, 1);
+}
 
 int mock_guest_run(void (*apply_ops)(const uint8_t *, size_t, void *), void *ctx)
 {
     uint8_t *args;
     size_t args_len;
     OpsBuf ops;
+    int32_t req_id = 1;
 
     fprintf(stderr, "\n[mock] === Mock guest starting ===\n\n");
 
-    /* 1. Query DeviceInfo (module 24, method 114) */
+    /* ---- Phase 1: Bootstrap queries ---- */
+
     make_empty_args(&args, &args_len);
-    mock_invoke("DeviceInfo.getDeviceInfo", 24, 114, 1, args, args_len);
+    mock_invoke("DeviceInfo.getDeviceInfo", 24, 114, req_id++, args, args_len);
     free(args);
 
-    /* 2. Query Storage (module 52, method 214=get) for saved token */
     make_storage_get_args("token", &args, &args_len);
-    mock_invoke("Storage.get(token)", 52, 214, 2, args, args_len);
+    mock_invoke("Storage.get(token)", 52, 214, req_id++, args, args_len);
     free(args);
 
-    /* 3. Query Orientation (module 44, method 170) */
     make_empty_args(&args, &args_len);
-    mock_invoke("Orientation.getOrientation", 44, 170, 3, args, args_len);
+    mock_invoke("Orientation.getOrientation", 44, 170, req_id++, args, args_len);
     free(args);
 
-    /* 4. Query HostRules signInRequired (module 1183, method 1634) */
     make_empty_args(&args, &args_len);
-    mock_invoke("HostRules.signInRequired", 1183, 1634, 4, args, args_len);
+    mock_invoke("HostRules.signInRequired", 1183, 1634, req_id++, args, args_len);
     free(args);
 
-    /* 5. Build ops batch simulating a Discord chat view */
-    fprintf(stderr, "\n[mock] Building ops batch (chat view)...\n");
+    /* ---- Phase 2: Login flow ---- */
 
+    fprintf(stderr, "\n[mock] --- Login flow ---\n");
+
+    /* AccessSignIn.needsSignIn (module 1255, method 1261) */
+    make_empty_args(&args, &args_len);
+    mock_invoke("AccessSignIn.needsSignIn", 1255, 1261, req_id++, args, args_len);
+    free(args);
+
+    /* AccessSignIn.metadata (module 1255, method 1256) */
+    make_empty_args(&args, &args_len);
+    mock_invoke("AccessSignIn.metadata", 1255, 1256, req_id++, args, args_len);
+    free(args);
+
+    /* Build and display login screen */
+    fprintf(stderr, "\n[mock] Building login screen view tree...\n");
     ops_init(&ops);
-
-    /*
-     * Tree structure (mirrors real Phoenix output):
-     *   1 View (root)
-     *   +-- 10 View (sidebar)
-     *   |   +-- 11 Text "# general"
-     *   |   +-- 12 Text "# random"
-     *   |   +-- 13 Text "# announcements"
-     *   +-- 20 View (main panel)
-     *       +-- 21 Text "general"              (channel header)
-     *       +-- 30 ScrollView (message list)
-     *       |   +-- 100 View (msg row)
-     *       |   |   +-- 101 Text "Alice"
-     *       |   |   +-- 102 Text "Hey everyone!"
-     *       |   +-- 110 View (msg row)
-     *       |   |   +-- 111 Text "Bob"
-     *       |   |   +-- 112 Text "What's up?"
-     *       |   +-- 120 View (msg row)
-     *       |       +-- 121 Text "Alice"
-     *       |       +-- 122 Text "Working on the WP Discord client :)"
-     *       +-- 40 TextInput (compose box)
-     */
-    ops_create_empty(&ops, 1, "View");
-    ops_create_empty(&ops, 10, "View");
-    ops_create_text(&ops, 11, "Text", "# general");
-    ops_create_text(&ops, 12, "Text", "# random");
-    ops_create_text(&ops, 13, "Text", "# announcements");
-    ops_create_empty(&ops, 20, "View");
-    ops_create_text(&ops, 21, "Text", "general");
-    ops_create_empty(&ops, 30, "ScrollView");
-    ops_create_empty(&ops, 100, "View");
-    ops_create_text(&ops, 101, "Text", "Alice");
-    ops_create_text(&ops, 102, "Text", "Hey everyone!");
-    ops_create_empty(&ops, 110, "View");
-    ops_create_text(&ops, 111, "Text", "Bob");
-    ops_create_text(&ops, 112, "Text", "What's up?");
-    ops_create_empty(&ops, 120, "View");
-    ops_create_text(&ops, 121, "Text", "Alice");
-    ops_create_text(&ops, 122, "Text", "Working on the WP Discord client :)");
-    ops_create_empty(&ops, 40, "TextInput");
-
-    {
-        int32_t root_kids[] = {10, 20};
-        int32_t sidebar_kids[] = {11, 12, 13};
-        int32_t main_kids[] = {21, 30, 40};
-        int32_t scroll_kids[] = {100, 110, 120};
-        int32_t msg1_kids[] = {101, 102};
-        int32_t msg2_kids[] = {111, 112};
-        int32_t msg3_kids[] = {121, 122};
-
-        ops_children(&ops, 1, root_kids, 2);
-        ops_children(&ops, 10, sidebar_kids, 3);
-        ops_children(&ops, 20, main_kids, 3);
-        ops_children(&ops, 30, scroll_kids, 3);
-        ops_children(&ops, 100, msg1_kids, 2);
-        ops_children(&ops, 110, msg2_kids, 2);
-        ops_children(&ops, 120, msg3_kids, 2);
-    }
-
-    ops_root(&ops, 1);
-
-    /* Deliver the ops batch */
-    fprintf(stderr, "[mock] Sending ops batch (%zu bytes, version=%d)\n",
-            ops.len, ops.buf[0]);
+    build_login_tree(&ops);
+    fprintf(stderr, "[mock] Sending login ops (%zu bytes)\n", ops.len);
     apply_ops(ops.buf, ops.len, ctx);
     ops_free(&ops);
 
-    fprintf(stderr, "\n[mock] === Mock guest finished ===\n\n");
+    /* Simulate user typing credentials and pressing Log In.
+     * The real guest sends a Networking.request to Discord's auth endpoint;
+     * host_networking handles it via libcurl (or mock returns a canned reply). */
+    fprintf(stderr, "\n[mock] Simulating login POST...\n");
+    make_networking_request_args(1, "POST",
+        "https://discord.com/api/v9/auth/login", &args, &args_len);
+    mock_invoke("Networking.request(auth/login)", 43, 168, req_id++, args, args_len);
+    free(args);
+
+    /* Store the token (as the guest would after a successful auth response) */
+    make_storage_set_args("token", "mock_token_abc123", &args, &args_len);
+    mock_invoke("Storage.set(token)", 52, 217, req_id++, args, args_len);
+    free(args);
+
+    /* AccessSignIn.login — tell host we have a token */
+    {
+        WireWriter w;
+        ww_init(&w);
+        ww_object(&w, 1);
+        ww_u16(&w, 525); /* token */
+        ww_string_c(&w, "mock_token_abc123");
+        args = ww_take(&w, &args_len);
+    }
+    mock_invoke("AccessSignIn.login(token)", 1255, 1257, req_id++, args, args_len);
+    free(args);
+
+    /* Poll for completion */
+    make_empty_args(&args, &args_len);
+    mock_invoke("AccessSignIn.poll", 1255, 1258, req_id++, args, args_len);
+    free(args);
+
+    /* Confirm sign-in no longer needed */
+    make_empty_args(&args, &args_len);
+    mock_invoke("AccessSignIn.needsSignIn", 1255, 1261, req_id++, args, args_len);
+    free(args);
+
+    /* ---- Phase 3: Transition to chat view ---- */
+
+    fprintf(stderr, "\n[mock] Login complete, building chat view...\n");
+
+    /* Delete login nodes, build chat tree */
+    ops_init(&ops);
+    ops_delete(&ops, 200);
+    build_chat_tree(&ops);
+    fprintf(stderr, "[mock] Sending chat ops (%zu bytes)\n", ops.len);
+    apply_ops(ops.buf, ops.len, ctx);
+    ops_free(&ops);
+
+    /* ---- Phase 4: Simulate ongoing activity ---- */
+
+    /* Networking.request to fetch guild list */
+    make_networking_request_args(2, "GET",
+        "https://discord.com/api/v9/users/@me/guilds", &args, &args_len);
+    mock_invoke("Networking.request(guilds)", 43, 168, req_id++, args, args_len);
+    free(args);
+
+    fprintf(stderr, "\n[mock] === Mock guest finished (req_id=%d) ===\n\n",
+            req_id);
     return 0;
 }
