@@ -565,6 +565,12 @@ static DWORD WINAPI thread_entry(LPVOID param)
 {
     thread_slot_t *slot = (thread_slot_t *)param;
     slot->retval = slot->start_routine(slot->arg);
+    {
+        extern void host_log(const char *msg);
+        char lb[96];
+        snprintf(lb, sizeof(lb), "[pthread] thread tid=%u returned", (unsigned)GetCurrentThreadId());
+        host_log(lb);
+    }
     return 0;
 }
 
@@ -595,6 +601,13 @@ int bionic_pthread_create(bionic_pthread_t *thread,
     g_threads[idx].detached = 0;
     g_threads[idx].retval = NULL;
 
+    /* The stack size is passed as the COMMIT size (no
+       STACK_SIZE_PARAM_IS_A_RESERVATION): guest code is built for Linux and
+       does not probe the stack, so a big frame would step over the guard
+       page and kill the process without any exception being delivered
+       (see phoenix_host_start).  Also never go below 1 MB: host shim code
+       runs on these threads too. */
+    if (stack_size < 1024 * 1024) stack_size = 1024 * 1024;
     g_threads[idx].handle = CreateThread(
         NULL, stack_size, thread_entry, &g_threads[idx], 0, &g_threads[idx].tid);
 
@@ -603,6 +616,14 @@ int bionic_pthread_create(bionic_pthread_t *thread,
         return BIONIC_EAGAIN;
     }
 
+    {
+        extern void host_log(const char *msg);
+        char lb[120];
+        snprintf(lb, sizeof(lb), "[pthread] created thread #%d tid=%u start=%p stack=%uK (asked %uK)",
+                 idx, (unsigned)g_threads[idx].tid, (void*)start_routine,
+                 (unsigned)(stack_size >> 10), (unsigned)(attr ? attr->stack_size >> 10 : 0));
+        host_log(lb);
+    }
     *thread = (bionic_pthread_t)idx;
     return 0;
 }

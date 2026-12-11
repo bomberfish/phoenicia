@@ -42,6 +42,7 @@ static void ensure_bcrypt(void)
 
 #include <stdlib.h>
 #include <string.h>
+#include <intrin.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <math.h>
@@ -112,6 +113,16 @@ uintptr_t __stack_chk_guard = 0x00000AFF;
 
 void bionic___stack_chk_fail(void)
 {
+    /* Almost always means a shim function wrote more into a guest buffer
+       than bionic would have (struct layout mismatch).  Say who noticed. */
+    extern void host_log(const char *msg);
+    extern int elf_describe_addr(uintptr_t addr, char *buf, size_t bufsz);
+    char lb[200], d[96];
+    uintptr_t ra = (uintptr_t)_ReturnAddress();
+    elf_describe_addr(ra, d, sizeof(d));
+    snprintf(lb, sizeof(lb), "[shim] __stack_chk_fail: stack canary smashed, detected in %s (tid %u)",
+             d, (unsigned)GetCurrentThreadId());
+    host_log(lb);
     bionic_abort();
 }
 
@@ -505,7 +516,10 @@ int bionic_setpriority(int which, int who, int prio)
 int bionic_getrusage(int who, void *usage)
 {
     (void)who;
-    if (usage) memset(usage, 0, 128);
+    /* struct rusage on 32-bit ARM is 2 timevals + 14 longs = 72 bytes.
+       Clearing more overruns the caller's stack buffer (this used to wipe
+       the guest's saved registers and make it return to address 0). */
+    if (usage) memset(usage, 0, 72);
     return 0;
 }
 

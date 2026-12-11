@@ -249,32 +249,146 @@ char *bionic_strndup(const char *s, size_t n)
 
 void bionic_abort(void)
 {
+    {
+        extern void host_log(const char *msg);
+        char lb[96];
+        snprintf(lb, sizeof(lb), "[shim] abort path reached on tid %u - terminating process",
+                 (unsigned)GetCurrentThreadId());
+        host_log(lb);
+    }
     /* TerminateProcess is available on WP8.1 */
     TerminateProcess(GetCurrentProcess(), 3);
 }
 
 void bionic__exit(int status)
 {
+    {
+        extern void host_log(const char *msg);
+        char lb[96];
+        snprintf(lb, sizeof(lb), "[shim] exit(%d) called by guest - terminating process", status);
+        host_log(lb);
+    }
     TerminateProcess(GetCurrentProcess(), (UINT)status);
 }
 
 /* ======================================================================
- * Memory — just forward to CRT
+ * Memory.
+ *
+ * malloc/calloc/realloc/free forward to the CRT heap.  Over-aligned blocks
+ * (memalign / posix_memalign with alignment > 8) need care: bionic lets
+ * the caller release them with plain free(), and Rust's allocator does
+ * exactly that, but a CRT _aligned_malloc() pointer passed to free()
+ * corrupts the heap and the process is fail-fasted without any exception
+ * being reported.  So over-aligned blocks are carved out of a larger
+ * malloc() block and remembered in a side table that free()/realloc()
+ * consult.
  * ====================================================================== */
+
+#define ALIGNED_BUCKETS 1024
+typedef struct aligned_node {
+    struct aligned_node *next;
+    void   *user;
+    void   *base;
+    size_t  size;
+} aligned_node_t;
+
+static aligned_node_t *g_aligned[ALIGNED_BUCKETS];
+static volatile LONG   g_aligned_live;
+static SRWLOCK         g_aligned_lock = SRWLOCK_INIT;
+
+static unsigned aligned_hash(const void *p)
+{
+    return (unsigned)(((uintptr_t)p >> 4) * 2654435761u) >> 22;     /* 10 bits */
+}
+
+/* Remove and return the node for an over-aligned block (NULL if p is an
+   ordinary malloc block). */
+static aligned_node_t *aligned_take(void *p)
+{
+    aligned_node_t **pp, *n = NULL;
+    if (!g_aligned_live) return NULL;
+    AcquireSRWLockExclusive(&g_aligned_lock);
+    for (pp = &g_aligned[aligned_hash(p)]; *pp; pp = &(*pp)->next) {
+        if ((*pp)->user == p) {
+            n = *pp;
+            *pp = n->next;
+            InterlockedDecrement(&g_aligned_live);
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_aligned_lock);
+    return n;
+}
 
 void *bionic_malloc(size_t size)             { return malloc(size); }
 void *bionic_calloc(size_t n, size_t size)   { return calloc(n, size); }
-void *bionic_realloc(void *ptr, size_t size) { return realloc(ptr, size); }
-void  bionic_free(void *ptr)                 { free(ptr); }
+
+void bionic_free(void *ptr)
+{
+    aligned_node_t *n;
+    if (!ptr) return;
+    n = aligned_take(ptr);
+    if (n) {
+        free(n->base);
+        free(n);
+        return;
+    }
+    free(ptr);
+}
+
+void *bionic_realloc(void *ptr, size_t size)
+{
+    aligned_node_t *n = ptr ? aligned_take(ptr) : NULL;
+    if (n) {
+        /* bionic gives no alignment guarantee for the result either */
+        void *q = malloc(size ? size : 1);
+        if (q) memcpy(q, ptr, n->size < size ? n->size : size);
+        free(n->base);
+        free(n);
+        return q;
+    }
+    return realloc(ptr, size);
+}
 
 void *bionic_memalign(size_t alignment, size_t size)
 {
-    return _aligned_malloc(size, alignment);
+    aligned_node_t *n;
+    uint8_t *base;
+    void *user;
+    unsigned h;
+
+    if (alignment <= 8)                  /* the CRT heap aligns to 8 already */
+        return malloc(size);
+    if (alignment & (alignment - 1))     /* not a power of two */
+        return NULL;
+    if (size + alignment < size)
+        return NULL;
+    base = (uint8_t*)malloc(size + alignment);
+    n = (aligned_node_t*)malloc(sizeof(*n));
+    if (!base || !n) {
+        free(base);
+        free(n);
+        return NULL;
+    }
+    user = (void*)(((uintptr_t)base + alignment - 1) & ~(uintptr_t)(alignment - 1));
+    n->user = user;
+    n->base = base;
+    n->size = size;
+    h = aligned_hash(user);
+    AcquireSRWLockExclusive(&g_aligned_lock);
+    n->next = g_aligned[h];
+    g_aligned[h] = n;
+    InterlockedIncrement(&g_aligned_live);
+    ReleaseSRWLockExclusive(&g_aligned_lock);
+    return user;
 }
 
 int bionic_posix_memalign(void **memptr, size_t alignment, size_t size)
 {
-    void *p = _aligned_malloc(size, alignment);
+    void *p;
+    if (alignment < sizeof(void*) || (alignment & (alignment - 1)))
+        return BIONIC_EINVAL;
+    p = bionic_memalign(alignment, size);
     if (!p) return BIONIC_ENOMEM;
     *memptr = p;
     return 0;

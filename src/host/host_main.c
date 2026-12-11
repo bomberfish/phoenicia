@@ -26,6 +26,7 @@
 #include "bionic_symbols.h"
 
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -230,9 +231,71 @@ void host_log(const char *msg)
     FILE *f;
     snprintf(path, sizeof(path), "%s\\host_log.txt", g_data_path);
     f = fopen(path, "a");
-    if (f) { fprintf(f, "%s\n", msg); fclose(f); }
-    fprintf(stderr, "%s\n", msg);
+    if (f) { fputs(msg, f); fputc('\n', f); fclose(f); }
+#ifndef _WIN32
+    fputs(msg, stderr); fputc('\n', stderr);
+#endif
 }
+
+#ifdef _WIN32
+/* fprintf replacement (see host_stderr.h): stderr output goes to the log. */
+int host_fprintf(FILE *f, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+    va_start(ap, fmt);
+    if (f == stderr) {
+        char buf[1024];
+        size_t len;
+        n = vsnprintf(buf, sizeof(buf), fmt, ap);
+        buf[sizeof(buf) - 1] = 0;
+        len = strlen(buf);
+        while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = 0;
+        host_log(buf);
+    } else {
+        n = vfprintf(f, fmt, ap);
+    }
+    va_end(ap);
+    return n;
+}
+#endif
+
+int phoenix_host_main(const char *so_path);
+
+#ifdef _WIN32
+/*
+ * Run the host (and with it the guest's "main thread") on a dedicated
+ * thread whose 8 MB stack is committed up front.
+ *
+ * Windows grows a stack one guard page at a time, and code built for
+ * Linux does not probe: libapp.so has functions that drop SP by 100 KB
+ * and store at the far end straight away (seen at libapp.so+0x1e36310).
+ * That touches reserved-but-uncommitted stack beyond the guard page; the
+ * kernel cannot even deliver the fault (no stack to put it on) and the
+ * process just disappears.  A fully committed stack has no such gap.
+ */
+#include <windows.h>
+#define HOST_MAIN_STACK (8u * 1024u * 1024u)
+static char g_host_so_path[600];
+
+static DWORD WINAPI host_main_thread(LPVOID p)
+{
+    (void)p;
+    phoenix_host_main(g_host_so_path);
+    return 0;
+}
+
+int phoenix_host_start(const char *so_path)
+{
+    HANDLE th;
+    strncpy(g_host_so_path, so_path ? so_path : "", sizeof(g_host_so_path) - 1);
+    /* no STACK_SIZE_PARAM_IS_A_RESERVATION: the size is the commit size */
+    th = CreateThread(NULL, HOST_MAIN_STACK, host_main_thread, NULL, 0, NULL);
+    if (!th) return -1;
+    CloseHandle(th);
+    return 0;
+}
+#endif
 
 int phoenix_host_main(const char *so_path)
 {

@@ -174,6 +174,37 @@ int guest_runtime_start(GuestRuntime *rt, const char *so_path,
     }
     if (version < 0) return -1;
 
+    /*
+     * On Android, Kotlin's AppLibrary loads lib/<abi>/libapp.so and then
+     * tells the host library about it through AppLibrary.nativeLoaded(path).
+     * The host dlopen()s that path itself (our loader hands back the already
+     * loaded image) and binds the ld_* entry points.  Without this call
+     * nativeStart fails with "no app library: Kotlin didn't load ...".
+     */
+    if (rt->app_lib) {
+        typedef jobject (*fn_app_loaded)(JNIEnv *, jclass, jstring);
+        fn_app_loaded app_loaded = (fn_app_loaded)DL_SYM(rt->host_lib,
+            "Java_com_discord_nativeapp_leyline_bridge_AppLibrary_nativeLoaded");
+        if (app_loaded) {
+            JNIEnv *env = host_env();
+            jstring jpath = (*env)->NewStringUTF(env, app_path);
+            jobject err;
+            host_log("[guest] calling AppLibrary.nativeLoaded");
+            err = app_loaded(env, host_runtime_class(), jpath);
+            if (err) {
+                char logbuf[700];
+                const char *msg = (*env)->GetStringUTFChars(env, (jstring)err, NULL);
+                snprintf(logbuf, sizeof(logbuf), "[guest] APPLIB: nativeLoaded reported: %s",
+                         msg ? msg : "(non-string result)");
+                host_log(logbuf);
+            } else {
+                host_log("[guest] APPLIB: nativeLoaded ok");
+            }
+        } else {
+            host_log("[guest] APPLIB: host has no AppLibrary.nativeLoaded export");
+        }
+    }
+
     /* Hook up the apply-ops sink (renderer) before creating */
     bridge_set_apply_sink(apply_sink, apply_sink_ctx);
 
@@ -194,9 +225,16 @@ int guest_runtime_start(GuestRuntime *rt, const char *so_path,
 
     host_log("[guest] calling nativeStart");
     {
-        jboolean started = start(host_env(),
-                                 host_runtime_class(),
-                                 rt->handle);
+        jboolean started;
+#ifdef _WIN32
+        { extern void elf_watch_begin(const char *); elf_watch_begin("nativeStart"); }
+#endif
+        started = start(host_env(),
+                        host_runtime_class(),
+                        rt->handle);
+#ifdef _WIN32
+        { extern void elf_watch_end(void); elf_watch_end(); }
+#endif
         host_log(started ? "[guest] START: ok" : "[guest] START: FAILED");
         if (!started) return -1;
     }

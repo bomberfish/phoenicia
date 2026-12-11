@@ -13,6 +13,9 @@ extern "C" {
  * Blocks until phoenix_host_request_shutdown() is called. */
 int phoenix_host_main(const char *so_path);
 
+/* Start phoenix_host_main() on a dedicated thread with a large stack. */
+int phoenix_host_start(const char *so_path);
+
 /* Signal the tick loop to stop. Safe to call from any thread. */
 void phoenix_host_request_shutdown(void);
 

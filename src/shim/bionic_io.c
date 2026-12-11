@@ -253,8 +253,19 @@ int bionic_write(int fd, const void *buf, unsigned int count)
     }
 
     if (fd == 1 || fd == 2) {
-        /* stdout/stderr → OutputDebugString for now */
-        OutputDebugStringA((const char*)buf);
+        /* Guest stdout/stderr (Rust panic messages, eprintln!) go to the
+           host log. */
+        {
+            extern void host_log(const char *msg);
+            char line[1024];
+            size_t n = count < sizeof(line) - 16 ? count : sizeof(line) - 16;
+            memcpy(line, "[guest-out] ", 12);
+            memcpy(line + 12, buf, n);
+            n += 12;
+            while (n > 12 && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
+            line[n] = 0;
+            if (n > 12) host_log(line);
+        }
         return (int)count;
     }
 
@@ -695,10 +706,38 @@ void *bionic_mmap64(void *addr, size_t length, int prot, int flags,
         protect = PAGE_NOACCESS;
 
     if (flags & BIONIC_MAP_ANONYMOUS) {
-        /* Anonymous mapping → VirtualAlloc */
-        void *p = VirtualAllocEx(GetCurrentProcess(),
-                                 (flags & BIONIC_MAP_FIXED) ? addr : NULL,
-                                 length, alloc_type, protect);
+        /* Anonymous mapping -> VirtualAlloc.  A PROT_NONE mapping is an
+           address-space reservation (allocators and runtimes reserve far
+           more than they use); committing it would count against the
+           app's memory cap and get the process killed, so only reserve
+           and let mprotect() commit the parts that become accessible. */
+        void *p;
+        if (prot == BIONIC_PROT_NONE)
+            alloc_type = MEM_RESERVE;
+        p = VirtualAllocEx(GetCurrentProcess(),
+                           (flags & BIONIC_MAP_FIXED) ? addr : NULL,
+                           length, alloc_type, protect);
+        if (!p && (flags & BIONIC_MAP_FIXED) && addr) {
+            /* MAP_FIXED over an existing reservation: commit in place */
+            p = VirtualAllocEx(GetCurrentProcess(), addr, length, MEM_COMMIT,
+                               prot == BIONIC_PROT_NONE ? PAGE_READWRITE : protect);
+            if (p && prot == BIONIC_PROT_NONE) {
+                DWORD oldp;
+                VirtualProtect(addr, length, PAGE_NOACCESS, &oldp);
+            }
+        }
+        if (length >= 0x100000) {
+            static volatile LONG s_logged = 0;
+            if (s_logged < 40) {
+                extern void host_log(const char *msg);
+                char lb[160];
+                InterlockedIncrement(&s_logged);
+                snprintf(lb, sizeof(lb), "[shim] mmap(%p, %u KB, prot=%x, flags=%x) -> %p%s",
+                         addr, (unsigned)(length >> 10), prot, flags, p,
+                         alloc_type == MEM_RESERVE ? " (reserved only)" : "");
+                host_log(lb);
+            }
+        }
         if (!p) {
             *bionic___errno() = BIONIC_ENOMEM;
             return BIONIC_MAP_FAILED;
@@ -756,14 +795,24 @@ void *bionic_mmap64(void *addr, size_t length, int prot, int flags,
 
 int bionic_munmap(void *addr, size_t length)
 {
-    (void)length;
+    MEMORY_BASIC_INFORMATION mbi;
     /*
-     * This is imprecise: we don't know if it was VirtualAlloc or MapViewOfFile.
+     * We don't know if it was VirtualAlloc or MapViewOfFile.
      * Try UnmapViewOfFile first; if it fails, try VirtualFree.
      */
     if (UnmapViewOfFile(addr))
         return 0;
-    if (VirtualFree(addr, 0, MEM_RELEASE))
+    /* Whole allocation: release.  Part of one (trimming a reservation):
+       Windows cannot split an allocation, so just give the pages back. */
+    if (VirtualQuery(addr, &mbi, sizeof(mbi)) && mbi.AllocationBase == addr) {
+        MEMORY_BASIC_INFORMATION last;
+        uint8_t *end = (uint8_t*)addr + length;
+        if (!VirtualQuery(end, &last, sizeof(last)) || last.AllocationBase != addr) {
+            if (VirtualFree(addr, 0, MEM_RELEASE))
+                return 0;
+        }
+    }
+    if (VirtualFree(addr, length, MEM_DECOMMIT))
         return 0;
 
     *bionic___errno() = BIONIC_EINVAL;
@@ -785,7 +834,16 @@ int bionic_mprotect(void *addr, size_t len, int prot)
     else
         protect = PAGE_NOACCESS;
 
+    if (protect != PAGE_NOACCESS) {
+        /* the range may only be reserved so far (see bionic_mmap64) */
+        VirtualAllocEx(GetCurrentProcess(), addr, len, MEM_COMMIT, protect);
+    }
     if (!VirtualProtect(addr, len, protect, &old)) {
+        MEMORY_BASIC_INFORMATION mbi;
+        /* PROT_NONE on a range that is still only reserved is already true */
+        if (protect == PAGE_NOACCESS && VirtualQuery(addr, &mbi, sizeof(mbi)) &&
+            mbi.State == MEM_RESERVE)
+            return 0;
         *bionic___errno() = win32_to_bionic_errno(GetLastError());
         return -1;
     }

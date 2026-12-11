@@ -30,6 +30,11 @@ int elf_dlclose(elf_soinfo_t *handle);
 /* Log how often guest ARM-state code had to be recovered (see arm2thumb.h). */
 void elf_a2t_log_stats(void);
 
+/* Diagnostic: while a long guest call runs on this thread, log where it is
+ * every few seconds (see elf_watch_begin in bionic_loader.c). */
+void elf_watch_begin(const char *label);
+void elf_watch_end(void);
+
 /* Return the last error string. */
 const char *elf_dlerror(void);
 

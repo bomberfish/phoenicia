@@ -10,6 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdlib.h>
+#include <signal.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -153,8 +154,31 @@ static void register_guest_libdl(void);
 void elf_a2t_log_stats(void);
 static const char *path_basename(const char *path);
 
+/* The CRT terminates the process without a trace on an invalid parameter
+ * or abort(); make both leave a line in the log first. */
+static void __cdecl crt_invalid_parameter(const wchar_t *expr, const wchar_t *func,
+                                          const wchar_t *file, unsigned int line,
+                                          uintptr_t reserved)
+{
+    char lb[200];
+    (void)expr; (void)file; (void)line; (void)reserved;
+    snprintf(lb, sizeof(lb), "[crt] INVALID PARAMETER in %ls (tid %u) - continuing",
+             func ? func : L"?", (unsigned)GetCurrentThreadId());
+    host_log(lb);
+}
+
+static void __cdecl crt_abort_handler(int sig)
+{
+    char lb[120];
+    snprintf(lb, sizeof(lb), "[crt] abort() raised signal %d on tid %u", sig,
+             (unsigned)GetCurrentThreadId());
+    host_log(lb);
+}
+
 void elf_loader_init(void)
 {
+    _set_invalid_parameter_handler(crt_invalid_parameter);
+    signal(SIGABRT, crt_abort_handler);
     InitializeCriticalSectionEx(&g_loader_lock, 0, 0);
     g_sym_table_count = 0;
     g_single_sym_count = 0;
@@ -465,6 +489,97 @@ static void *get_trap_stub(const char *name)
     return g_trap_index[g_trap_count - 1].addr;
 }
 
+
+static int addr_in_any_image(uintptr_t a)
+{
+    int i;
+    for (i = 0; i < MAX_LOADED; i++) {
+        if (g_loaded[i].base && a >= (uintptr_t)g_loaded[i].base &&
+            a < (uintptr_t)g_loaded[i].base + g_loaded[i].size)
+            return 1;
+    }
+    return a >= (uintptr_t)g_trap_pool && g_trap_pool &&
+           a < (uintptr_t)g_trap_pool + MAX_TRAP_STUBS * TRAP_STUB_SIZE;
+}
+
+/* ========================================================================
+ * Import tracing (diagnostic).  Every PLT import that resolves to a host
+ * shim function is bound through a tiny thunk that can log the call.
+ * Off by default; elf_trace_imports(1) turns it on (used around guest
+ * calls that die without leaving any other trace).  Hot libc primitives
+ * are bound directly and never traced.
+ * ======================================================================== */
+#if defined(_M_ARM)
+#define TRACE_THUNK_SIZE 32
+#define MAX_TRACE_THUNKS 1024
+static uint8_t *g_trace_pool;
+static int      g_trace_count;
+static volatile LONG g_trace_on;
+
+void elf_trace_imports(int on) { InterlockedExchange(&g_trace_on, on); }
+
+static void __cdecl elf_import_trace(const char *name)
+{
+    char lb[160];
+    if (!g_trace_on) return;
+    snprintf(lb, sizeof(lb), "[imp] %u t%u %s", (unsigned)GetTickCount(),
+             (unsigned)GetCurrentThreadId(), name);
+    host_log(lb);
+}
+
+static int trace_is_hot(const char *n)
+{
+    static const char *const hot[] = {
+        "malloc", "free", "calloc", "realloc", "memcpy", "memmove", "memset", "memcmp",
+        "memchr", "strlen", "strcmp", "strncmp", "bcmp", "__errno", "pthread_self",
+        "pthread_getspecific", "pthread_setspecific", "pthread_mutex_lock",
+        "pthread_mutex_unlock", "pthread_mutex_trylock", "clock_gettime", "gettid",
+        "posix_memalign", "memalign", "__memcpy_chk", "__memmove_chk", "__memset_chk",
+        "__strlen_chk", "pthread_once", "pthread_key_create", "__aeabi_memcpy",
+        "__aeabi_memset", "__aeabi_memclr", "__aeabi_memmove", "syscall", NULL
+    };
+    int i;
+    for (i = 0; hot[i]; i++)
+        if (strcmp(hot[i], n) == 0) return 1;
+    return strncmp(n, "__aeabi_", 8) == 0 || strncmp(n, "__gnu_", 6) == 0;
+}
+
+static void *get_trace_thunk(const char *name, void *real)
+{
+    uint8_t *st;
+    uint16_t *hw;
+    uint32_t *w;
+
+    if (!real || trace_is_hot(name)) return real;
+    if (!((uintptr_t)real & 1)) return real;            /* not Thumb code: leave alone */
+    if (!g_trace_pool) {
+        g_trace_pool = (uint8_t*)VirtualAlloc(NULL, MAX_TRACE_THUNKS * TRACE_THUNK_SIZE,
+                                              MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!g_trace_pool) return real;
+    }
+    if (g_trace_count >= MAX_TRACE_THUNKS) return real;
+    st = g_trace_pool + g_trace_count * TRACE_THUNK_SIZE;
+    g_trace_count++;
+    hw = (uint16_t*)st;
+    w  = (uint32_t*)st;
+    hw[0] = 0xB51F;                     /* push  {r0-r4, lr}        */
+    hw[1] = 0x4804;                     /* ldr   r0, [pc, #16] name */
+    hw[2] = 0xF8DF; hw[3] = 0xC010;     /* ldr.w ip, [pc, #16] fn   */
+    hw[4] = 0x47E0;                     /* blx   ip                 */
+    hw[5] = 0xE8BD; hw[6] = 0x401F;     /* pop.w {r0-r4, lr}        */
+    hw[7] = 0xF8DF; hw[8] = 0xF00C;     /* ldr.w pc, [pc, #12] real */
+    hw[9] = 0xBF00;
+    w[5] = (uint32_t)(uintptr_t)name;
+    w[6] = (uint32_t)(uintptr_t)&elf_import_trace;
+    w[7] = (uint32_t)(uintptr_t)real;
+    FlushInstructionCache(GetCurrentProcess(), st, TRACE_THUNK_SIZE);
+    return (void*)((uintptr_t)st | 1);
+}
+#else
+void elf_trace_imports(int on) { (void)on; }
+static void *get_trace_thunk(const char *name, void *real) { (void)name; return real; }
+#endif
+
 /* Resolve the symbol a relocation refers to.
  * Order mirrors Android's linker for a plain dlopen():
  *   1. the library's own definition (st_shndx != UNDEF) — libapp.so has 42
@@ -536,6 +651,10 @@ static void apply_one_reloc(elf_soinfo_t *si, uint32_t r_offset,
                      resolved ? "trap stub" : "NULL");
             host_log(lb);
         }
+        if (type == R_ARM_JUMP_SLOT && resolved && sym_name &&
+            si->symtab32[sym].st_shndx == SHN_UNDEF &&
+            !addr_in_any_image((uintptr_t)resolved))
+            resolved = get_trace_thunk(sym_name, resolved);
         if (type == R_ARM_ABS32)
             *target += (uint32_t)(uintptr_t)resolved;   /* REL: S + A */
         else
@@ -1361,6 +1480,23 @@ static LONG CALLBACK elf_vectored_handler(EXCEPTION_POINTERS *ep)
         a2t_try_recover(er, c))
         return EXCEPTION_CONTINUE_EXECUTION;
 
+    /* Leave a one-line trace of every other exception (C++ throws, WinRT
+       failures, fail-fast codes) so that a silent process death still
+       shows its last exception in the log. */
+    {
+        static volatile LONG s_any = 0;
+        if (code != 0x406D1388 && s_any < 40) {
+            InterlockedIncrement(&s_any);
+            elf_describe_addr((uintptr_t)c->Pc, d1, sizeof(d1));
+            snprintf(lb, sizeof(lb), "[exc] code=%08x tid=%u pc=%08x (%s) lr=%08x flags=%x np=%u i0=%08x i1=%08x",
+                     (unsigned)code, (unsigned)GetCurrentThreadId(), (unsigned)c->Pc, d1,
+                     (unsigned)c->Lr, (unsigned)er->ExceptionFlags, (unsigned)er->NumberParameters,
+                     er->NumberParameters > 0 ? (unsigned)er->ExceptionInformation[0] : 0,
+                     er->NumberParameters > 1 ? (unsigned)er->ExceptionInformation[1] : 0);
+            host_log(lb);
+        }
+    }
+
     /* Ignore C++ / WinRT exceptions and debugger chatter; we only care
        about hardware-style faults. */
     if (code == 0xE06D7363 || code == 0x406D1388 || code == 0x40010006 ||
@@ -1426,6 +1562,148 @@ static LONG CALLBACK elf_vectored_handler(EXCEPTION_POINTERS *ep)
     host_log("[crash] ===== end of report =====");
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#endif
+
+
+/* ========================================================================
+ * Stall watchdog (diagnostic).  While a long guest call is in progress,
+ * a helper thread periodically samples the calling thread and logs where
+ * it is, so a hang shows up in the log as a location instead of silence.
+ * ======================================================================== */
+#if defined(_M_ARM)
+WINBASEAPI DWORD WINAPI SuspendThread(HANDLE hThread);
+WINBASEAPI DWORD WINAPI ResumeThread(HANDLE hThread);
+WINBASEAPI BOOL  WINAPI GetThreadContext(HANDLE hThread, LPCONTEXT lpContext);
+
+static HANDLE g_watch_target;
+static volatile LONG g_watch_stop;
+static const char *g_watch_label = "";
+static HANDLE g_watch_thread;
+
+void elf_log_thread_sample(HANDLE th, const char *label)
+{
+    CONTEXT c;
+    char lb[400], d1[96], d2[96];
+    uint32_t *sp;
+    MEMORY_BASIC_INFORMATION mbi;
+    int i, found = 0;
+
+    if (SuspendThread(th) == (DWORD)-1) {
+        snprintf(lb, sizeof(lb), "[watch] %s: SuspendThread failed err=%u", label, (unsigned)GetLastError());
+        host_log(lb);
+        return;
+    }
+    memset(&c, 0, sizeof(c));
+    c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    if (!GetThreadContext(th, &c)) {
+        snprintf(lb, sizeof(lb), "[watch] %s: GetThreadContext failed err=%u", label, (unsigned)GetLastError());
+        host_log(lb);
+        ResumeThread(th);
+        return;
+    }
+    /* Copy what we need while the thread is frozen, log after resuming:
+       host_log takes CRT locks the frozen thread might hold. */
+    {
+        uint32_t words[1024];
+        int nwords = 0;
+        sp = (uint32_t*)(uintptr_t)(c.Sp & ~3u);
+        if (VirtualQuery(sp, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT) {
+            uint32_t *end = (uint32_t*)((uint8_t*)mbi.BaseAddress + mbi.RegionSize);
+            for (i = 0; i < 1024 && sp + i < end; i++) words[nwords++] = sp[i];
+        }
+        ResumeThread(th);
+
+        elf_describe_addr((uintptr_t)c.Pc, d1, sizeof(d1));
+        elf_describe_addr((uintptr_t)c.Lr, d2, sizeof(d2));
+        snprintf(lb, sizeof(lb), "[watch] %s: pc=%08x (%s) lr=%08x (%s) sp=%08x cpsr=%08x",
+                 label, (unsigned)c.Pc, d1, (unsigned)c.Lr, d2, (unsigned)c.Sp, (unsigned)c.Cpsr);
+        host_log(lb);
+        for (i = 0; i < nwords && found < 14; i++) {
+            if (addr_in_guest_image(words[i]) && elf_describe_addr((uintptr_t)words[i], d1, sizeof(d1))) {
+                snprintf(lb, sizeof(lb), "[watch]   stack[sp+0x%03x] = %08x  %s", i * 4, (unsigned)words[i], d1);
+                host_log(lb);
+                found++;
+            }
+        }
+    }
+}
+
+/* Cheap sample: just pc/lr of the watched thread. */
+static void watch_quick_sample(HANDLE th, DWORD t0)
+{
+    CONTEXT c;
+    char lb[300], d1[96], d2[96];
+    if (SuspendThread(th) == (DWORD)-1) return;
+    memset(&c, 0, sizeof(c));
+    c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    if (!GetThreadContext(th, &c)) { ResumeThread(th); return; }
+    ResumeThread(th);
+    elf_describe_addr((uintptr_t)c.Pc, d1, sizeof(d1));
+    elf_describe_addr((uintptr_t)c.Lr, d2, sizeof(d2));
+    snprintf(lb, sizeof(lb), "[watch] +%ums pc=%08x (%s) lr=%08x (%s) sp=%08x %s",
+             (unsigned)(GetTickCount() - t0), (unsigned)c.Pc, d1, (unsigned)c.Lr, d2,
+             (unsigned)c.Sp, (c.Cpsr & 0x20) ? "T" : "A");
+    host_log(lb);
+}
+
+static DWORD WINAPI watch_thread_main(LPVOID p)
+{
+    int n;
+    DWORD t0 = GetTickCount();
+    (void)p;
+#ifdef PHOENICIA_WATCH_DENSE
+    /* dense phase: a sample every 10 ms for the first 1.5 s.  This is what
+       located the unprobed 100 KB stack frame that killed the process
+       without an exception; enable it again for the next silent death. */
+    for (n = 0; n < 150 && !g_watch_stop; n++) {
+        Sleep(10);
+        if (g_watch_stop) break;
+        watch_quick_sample(g_watch_target, t0);
+    }
+#else
+    (void)t0; (void)watch_quick_sample;
+#endif
+    for (n = 0; n < 12 && !g_watch_stop; n++) {
+        int k;
+        for (k = 0; k < 40 && !g_watch_stop; k++) Sleep(100);     /* 4 s */
+        if (g_watch_stop) break;
+        elf_log_thread_sample(g_watch_target, g_watch_label);
+        elf_a2t_log_stats();
+    }
+    return 0;
+}
+
+void elf_watch_begin(const char *label)
+{
+    g_watch_label = label;
+    g_watch_stop = 0;
+#ifdef PHOENICIA_TRACE_IMPORTS
+    elf_trace_imports(1);
+#endif
+    g_watch_target = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                         &g_watch_target, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        host_log("[watch] DuplicateHandle failed");
+        return;
+    }
+    g_watch_thread = CreateThread(NULL, 0, watch_thread_main, NULL, 0, NULL);
+    if (!g_watch_thread) host_log("[watch] CreateThread failed");
+}
+
+void elf_watch_end(void)
+{
+    InterlockedExchange(&g_watch_stop, 1);
+    elf_trace_imports(0);
+    if (g_watch_thread) {
+        WaitForSingleObjectEx(g_watch_thread, 2000, FALSE);
+        CloseHandle(g_watch_thread);
+        g_watch_thread = NULL;
+    }
+    if (g_watch_target) { CloseHandle(g_watch_target); g_watch_target = NULL; }
+}
+#else
+void elf_watch_begin(const char *label) { (void)label; }
+void elf_watch_end(void) {}
 #endif
 
 static void install_crash_handler(void)

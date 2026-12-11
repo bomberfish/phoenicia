@@ -13,7 +13,10 @@
 #include "bionic_net.h"
 #include "bionic_time.h"
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <string.h>
+#include <stdarg.h>
 #include <stdio.h>
 
 /* Helper macro for the symbol table */
@@ -521,10 +524,100 @@ static int stub_prctl(int option, ...)
     return 0;
 }
 
+/* ----------------------------------------------------------------------
+ * syscall(2).  Rust's std does not go through libc wrappers for futexes
+ * (thread parking, Mutex, Condvar, Once, RwLock all use SYS_futex), so
+ * returning -1 for everything makes the guest spin forever.
+ * Numbers are the ARM EABI ones.
+ * ---------------------------------------------------------------------- */
+#define SYS_ARM_getpid     20
+#define SYS_ARM_gettid     224
+#define SYS_ARM_futex      240
+#define SYS_ARM_getrandom  384
+
+extern void host_log(const char *msg);
+
+static long sys_futex(volatile int *uaddr, int op, int val,
+                      const struct bionic_timespec *ts)
+{
+    int cmd = op & 0x7F;                 /* strip FUTEX_PRIVATE_FLAG */
+    int realtime = (op & 0x100) != 0;    /* FUTEX_CLOCK_REALTIME */
+
+    if (cmd == 0 || cmd == 9) {          /* FUTEX_WAIT / FUTEX_WAIT_BITSET */
+        DWORD ms = INFINITE;
+        int expected = val;
+        if (*uaddr != val) {
+            *bionic___errno() = BIONIC_EAGAIN;
+            return -1;
+        }
+        if (ts) {
+            double rel_ms;
+            if (cmd == 9) {              /* absolute deadline */
+                struct bionic_timespec now;
+                bionic_clock_gettime(realtime ? 0 : 1, &now);
+                rel_ms = ((double)ts->tv_sec - (double)now.tv_sec) * 1000.0 +
+                         ((double)ts->tv_nsec - (double)now.tv_nsec) / 1000000.0;
+            } else {
+                rel_ms = (double)ts->tv_sec * 1000.0 + (double)ts->tv_nsec / 1000000.0;
+            }
+            if (rel_ms <= 0.0) {
+                *bionic___errno() = BIONIC_ETIMEDOUT;
+                return -1;
+            }
+            ms = rel_ms > 4000000000.0 ? 0xFFFFFFFEu : (DWORD)(rel_ms + 0.999);
+        }
+        if (!WaitOnAddress((volatile VOID*)uaddr, &expected, sizeof(int), ms)) {
+            if (GetLastError() == ERROR_TIMEOUT) {
+                *bionic___errno() = BIONIC_ETIMEDOUT;
+                return -1;
+            }
+        }
+        return 0;                        /* woken (possibly spuriously) */
+    }
+    if (cmd == 1 || cmd == 10) {         /* FUTEX_WAKE / FUTEX_WAKE_BITSET */
+        if (val == 1) WakeByAddressSingle((PVOID)uaddr);
+        else          WakeByAddressAll((PVOID)uaddr);
+        /* The number of woken threads is unknowable here.  0 is the safe
+           answer: callers that look at it only use it to decide whether to
+           wake more waiters. */
+        return 0;
+    }
+    *bionic___errno() = BIONIC_ENOSYS;
+    return -1;
+}
+
 static long stub_syscall(long number, ...)
 {
-    (void)number;
-    return -1;
+    static volatile LONG s_logged = 0;
+    va_list ap;
+    long a[6];
+    int i;
+
+    va_start(ap, number);
+    for (i = 0; i < 6; i++) a[i] = va_arg(ap, long);
+    va_end(ap);
+
+    switch (number) {
+    case SYS_ARM_futex:
+        return sys_futex((volatile int*)a[0], (int)a[1], (int)a[2],
+                         (const struct bionic_timespec*)a[3]);
+    case SYS_ARM_gettid:
+        return (long)bionic_gettid();
+    case SYS_ARM_getpid:
+        return (long)GetCurrentProcessId();
+    case SYS_ARM_getrandom:
+        return (long)bionic_getrandom((void*)a[0], (size_t)a[1], (unsigned int)a[2]);
+    default:
+        if (s_logged < 40) {
+            char lb[160];
+            InterlockedIncrement(&s_logged);
+            snprintf(lb, sizeof(lb), "[shim] syscall(%ld, %lx, %lx, %lx) -> ENOSYS",
+                     number, a[0], a[1], a[2]);
+            host_log(lb);
+        }
+        *bionic___errno() = BIONIC_ENOSYS;
+        return -1;
+    }
 }
 
 static int stub_sendfile(int out_fd, int in_fd, void *off, unsigned count)

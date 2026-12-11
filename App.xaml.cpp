@@ -93,11 +93,10 @@ void App::OnLaunched(LaunchActivatedEventArgs^ e)
         static char s_so_path[512];
         strncpy(s_so_path, soPathBuf, sizeof(s_so_path) - 1);
 
-        Windows::System::Threading::ThreadPool::RunAsync(
-            ref new Windows::System::Threading::WorkItemHandler(
-                [](IAsyncAction^ action) {
-                    phoenix_host_main(s_so_path);
-                }));
+        /* Dedicated thread with a fully committed 8 MB stack (the guest's
+           "main thread"); see phoenix_host_start for why. */
+        if (phoenix_host_start(s_so_path) != 0)
+            write_crash_log("OnLaunched: phoenix_host_start FAILED");
     }
 }
 
