@@ -1,0 +1,484 @@
+/*
+ * bionic_libc.c — Core libc shim: errno, properties, string, math, misc.
+ * Maps Bionic libc functions to Windows CRT / Win32 equivalents.
+ *
+ * Target: ARM (armv7), MSVC (VS2013), Windows Phone 8.1
+ */
+
+#include "bionic_libc.h"
+#include "bionic_types.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <math.h>
+#include <errno.h>
+
+/* ======================================================================
+ * Per-thread errno (Linux-style: Bionic's __errno() returns int*)
+ * ====================================================================== */
+
+static __declspec(thread) int tls_bionic_errno = 0;
+
+int *bionic___errno(void)
+{
+    return &tls_bionic_errno;
+}
+
+int win32_to_bionic_errno(unsigned long win_err)
+{
+    switch (win_err) {
+    case ERROR_SUCCESS:            return 0;
+    case ERROR_FILE_NOT_FOUND:     return BIONIC_ENOENT;
+    case ERROR_PATH_NOT_FOUND:     return BIONIC_ENOENT;
+    case ERROR_ACCESS_DENIED:      return BIONIC_EACCES;
+    case ERROR_INVALID_HANDLE:     return BIONIC_EBADF;
+    case ERROR_NOT_ENOUGH_MEMORY:  return BIONIC_ENOMEM;
+    case ERROR_OUTOFMEMORY:        return BIONIC_ENOMEM;
+    case ERROR_INVALID_PARAMETER:  return BIONIC_EINVAL;
+    case ERROR_BROKEN_PIPE:        return BIONIC_EPIPE;
+    case ERROR_ALREADY_EXISTS:     return BIONIC_EEXIST;
+    case ERROR_FILE_EXISTS:        return BIONIC_EEXIST;
+    case ERROR_SHARING_VIOLATION:  return BIONIC_EBUSY;
+    case ERROR_LOCK_VIOLATION:     return BIONIC_EBUSY;
+    case ERROR_DISK_FULL:          return BIONIC_ENOSPC;
+    case ERROR_DIR_NOT_EMPTY:      return BIONIC_ENOTEMPTY;
+    case ERROR_NOT_SUPPORTED:      return BIONIC_ENOSYS;
+    case ERROR_TIMEOUT:            return BIONIC_ETIMEDOUT;
+    case WAIT_TIMEOUT:             return BIONIC_ETIMEDOUT;
+    case ERROR_IO_PENDING:         return BIONIC_EINPROGRESS;
+    default:                       return BIONIC_EIO;
+    }
+}
+
+static void set_errno_from_win32(void)
+{
+    tls_bionic_errno = win32_to_bionic_errno(GetLastError());
+}
+
+/* ======================================================================
+ * Android system properties
+ * ====================================================================== */
+
+int __system_property_get(const char *name, char *value)
+{
+    if (!name || !value) return 0;
+
+    if (strcmp(name, "ro.build.version.sdk") == 0)
+        return sprintf(value, "%d", 21);
+    if (strcmp(name, "ro.build.version.release") == 0)
+        return sprintf(value, "5.0");
+    if (strcmp(name, "ro.product.model") == 0)
+        return sprintf(value, "Lumia 1020");
+    if (strcmp(name, "ro.product.manufacturer") == 0)
+        return sprintf(value, "Nokia");
+    if (strcmp(name, "ro.product.brand") == 0)
+        return sprintf(value, "Nokia");
+    if (strcmp(name, "ro.product.device") == 0)
+        return sprintf(value, "elvis");
+    if (strcmp(name, "ro.product.board") == 0)
+        return sprintf(value, "MSM8960");
+    if (strcmp(name, "ro.build.display.id") == 0)
+        return sprintf(value, "LRX21T");
+    if (strcmp(name, "ro.build.fingerprint") == 0)
+        return sprintf(value, "Nokia/elvis/elvis:5.0/LRX21T/1:user/release-keys");
+    if (strcmp(name, "ro.hardware") == 0)
+        return sprintf(value, "qcom");
+    if (strcmp(name, "persist.sys.language") == 0)
+        return sprintf(value, "en");
+    if (strcmp(name, "persist.sys.country") == 0)
+        return sprintf(value, "US");
+    if (strcmp(name, "ro.build.type") == 0)
+        return sprintf(value, "user");
+    if (strcmp(name, "ro.debuggable") == 0)
+        return sprintf(value, "0");
+    if (strcmp(name, "ro.secure") == 0)
+        return sprintf(value, "1");
+    if (strcmp(name, "ro.build.version.codename") == 0)
+        return sprintf(value, "REL");
+    if (strcmp(name, "ro.product.cpu.abi") == 0)
+        return sprintf(value, "armeabi-v7a");
+    if (strcmp(name, "ro.product.cpu.abilist") == 0)
+        return sprintf(value, "armeabi-v7a,armeabi");
+
+    value[0] = '\0';
+    return 0;
+}
+
+/* ======================================================================
+ * Process / thread identity
+ * ====================================================================== */
+
+bionic_pid_t bionic_getpid(void)
+{
+    return (bionic_pid_t)GetCurrentProcessId();
+}
+
+bionic_pid_t bionic_gettid(void)
+{
+    return (bionic_pid_t)GetCurrentThreadId();
+}
+
+int bionic_tgkill(int tgid, int tid, int sig)
+{
+    /* No real signal delivery on Windows — stub */
+    (void)tgid; (void)tid; (void)sig;
+    tls_bionic_errno = BIONIC_ENOSYS;
+    return -1;
+}
+
+/* ======================================================================
+ * stat family
+ * ====================================================================== */
+
+static void filetime_to_bionic_timespec(const FILETIME *ft,
+                                        struct bionic_timespec *ts)
+{
+    /* FILETIME: 100ns intervals since 1601-01-01
+     * Unix epoch: 1970-01-01 = 11644473600 seconds later */
+    uint64_t ticks = ((uint64_t)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
+    uint64_t unix_usec = ticks / 10 - 11644473600ULL * 1000000ULL;
+    ts->tv_sec  = (bionic_time_t)(unix_usec / 1000000ULL);
+    ts->tv_nsec = (long)((unix_usec % 1000000ULL) * 1000);
+}
+
+static void fill_bionic_stat(struct bionic_stat *out,
+                             const WIN32_FILE_ATTRIBUTE_DATA *attr,
+                             const wchar_t *path)
+{
+    memset(out, 0, sizeof(*out));
+    out->st_dev = 0;
+    out->st_ino = 0;
+    out->__st_ino = 0;
+
+    if (attr->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        out->st_mode = 0040755;  /* S_IFDIR | 0755 */
+        out->st_nlink = 2;
+    } else {
+        out->st_mode = 0100644;  /* S_IFREG | 0644 */
+        out->st_nlink = 1;
+    }
+
+    out->st_size = ((int64_t)attr->nFileSizeHigh << 32) | attr->nFileSizeLow;
+    out->st_blksize = 4096;
+    out->st_blocks  = (out->st_size + 511) / 512;
+
+    filetime_to_bionic_timespec(&attr->ftLastAccessTime, &out->st_atim);
+    filetime_to_bionic_timespec(&attr->ftLastWriteTime,  &out->st_mtim);
+    filetime_to_bionic_timespec(&attr->ftCreationTime,   &out->st_ctim);
+
+    (void)path;
+}
+
+int bionic_stat(const char *path, struct bionic_stat *buf)
+{
+    wchar_t wpath[MAX_PATH];
+    WIN32_FILE_ATTRIBUTE_DATA attr;
+
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH);
+    if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &attr)) {
+        set_errno_from_win32();
+        return -1;
+    }
+    fill_bionic_stat(buf, &attr, wpath);
+    return 0;
+}
+
+int bionic_lstat(const char *path, struct bionic_stat *buf)
+{
+    /* WP8.1 doesn't have real symlinks — treat as stat */
+    return bionic_stat(path, buf);
+}
+
+int bionic_fstat(int fd, struct bionic_stat *buf)
+{
+    /* TODO: implement via fd table → HANDLE → GetFileInformationByHandle */
+    (void)fd; (void)buf;
+    tls_bionic_errno = BIONIC_ENOSYS;
+    return -1;
+}
+
+/* ======================================================================
+ * String utilities
+ * ====================================================================== */
+
+size_t bionic_strlcpy(char *dst, const char *src, size_t size)
+{
+    size_t srclen = strlen(src);
+    if (size > 0) {
+        size_t copylen = (srclen >= size) ? size - 1 : srclen;
+        memcpy(dst, src, copylen);
+        dst[copylen] = '\0';
+    }
+    return srclen;
+}
+
+size_t bionic_strlcat(char *dst, const char *src, size_t size)
+{
+    size_t dstlen = strlen(dst);
+    size_t srclen = strlen(src);
+    if (dstlen < size) {
+        size_t room = size - dstlen - 1;
+        size_t copylen = (srclen < room) ? srclen : room;
+        memcpy(dst + dstlen, src, copylen);
+        dst[dstlen + copylen] = '\0';
+    }
+    return dstlen + srclen;
+}
+
+char *bionic_strndup(const char *s, size_t n)
+{
+    size_t len = strlen(s);
+    char *dup;
+    if (len > n) len = n;
+    dup = (char *)malloc(len + 1);
+    if (dup) {
+        memcpy(dup, s, len);
+        dup[len] = '\0';
+    }
+    return dup;
+}
+
+/* ======================================================================
+ * abort / exit
+ * ====================================================================== */
+
+void bionic_abort(void)
+{
+    /* TerminateProcess is available on WP8.1 */
+    TerminateProcess(GetCurrentProcess(), 3);
+}
+
+void bionic__exit(int status)
+{
+    TerminateProcess(GetCurrentProcess(), (UINT)status);
+}
+
+/* ======================================================================
+ * Memory — just forward to CRT
+ * ====================================================================== */
+
+void *bionic_malloc(size_t size)             { return malloc(size); }
+void *bionic_calloc(size_t n, size_t size)   { return calloc(n, size); }
+void *bionic_realloc(void *ptr, size_t size) { return realloc(ptr, size); }
+void  bionic_free(void *ptr)                 { free(ptr); }
+
+void *bionic_memalign(size_t alignment, size_t size)
+{
+    return _aligned_malloc(size, alignment);
+}
+
+int bionic_posix_memalign(void **memptr, size_t alignment, size_t size)
+{
+    void *p = _aligned_malloc(size, alignment);
+    if (!p) return BIONIC_ENOMEM;
+    *memptr = p;
+    return 0;
+}
+
+/* ======================================================================
+ * String/mem ops — forward to CRT (exported for symbol resolution)
+ * ====================================================================== */
+
+void  *bionic_memcpy(void *d, const void *s, size_t n)  { return memcpy(d, s, n); }
+void  *bionic_memmove(void *d, const void *s, size_t n) { return memmove(d, s, n); }
+void  *bionic_memset(void *s, int c, size_t n)           { return memset(s, c, n); }
+int    bionic_memcmp(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
+size_t bionic_strlen(const char *s)                      { return strlen(s); }
+char  *bionic_strcpy(char *d, const char *s)             { return strcpy(d, s); }
+char  *bionic_strncpy(char *d, const char *s, size_t n)  { return strncpy(d, s, n); }
+char  *bionic_strcat(char *d, const char *s)             { return strcat(d, s); }
+int    bionic_strcmp(const char *a, const char *b)        { return strcmp(a, b); }
+int    bionic_strncmp(const char *a, const char *b, size_t n) { return strncmp(a, b, n); }
+char  *bionic_strchr(const char *s, int c)               { return (char*)strchr(s, c); }
+char  *bionic_strrchr(const char *s, int c)              { return (char*)strrchr(s, c); }
+char  *bionic_strstr(const char *h, const char *n)       { return (char*)strstr(h, n); }
+char  *bionic_strdup(const char *s)                      { return _strdup(s); }
+char  *bionic_strerror(int errnum)                       { return strerror(errnum); }
+int    bionic_strcasecmp(const char *a, const char *b)   { return _stricmp(a, b); }
+int    bionic_strncasecmp(const char *a, const char *b, size_t n) { return _strnicmp(a, b, n); }
+
+/* ======================================================================
+ * stdio (minimal)
+ * ====================================================================== */
+
+int bionic_printf(const char *fmt, ...)
+{
+    int ret;
+    va_list ap;
+    va_start(ap, fmt);
+    ret = vprintf(fmt, ap);
+    va_end(ap);
+    return ret;
+}
+
+int bionic_fprintf(void *stream, const char *fmt, ...)
+{
+    int ret;
+    va_list ap;
+    va_start(ap, fmt);
+    ret = vfprintf((FILE*)stream, fmt, ap);
+    va_end(ap);
+    return ret;
+}
+
+int bionic_snprintf(char *str, size_t size, const char *fmt, ...)
+{
+    int ret;
+    va_list ap;
+    va_start(ap, fmt);
+    ret = _vsnprintf(str, size, fmt, ap);
+    va_end(ap);
+    if (ret < 0 && size > 0) str[size - 1] = '\0';
+    return ret;
+}
+
+int bionic_vsnprintf(char *str, size_t size, const char *fmt, va_list ap)
+{
+    int ret = _vsnprintf(str, size, fmt, ap);
+    if (ret < 0 && size > 0) str[size - 1] = '\0';
+    return ret;
+}
+
+int bionic_sscanf(const char *str, const char *fmt, ...)
+{
+    int ret;
+    va_list ap;
+    va_start(ap, fmt);
+    ret = vsscanf(str, fmt, ap);
+    va_end(ap);
+    return ret;
+}
+
+/* ======================================================================
+ * Math — forward to CRT
+ * ====================================================================== */
+
+double bionic_log(double x)       { return log(x); }
+double bionic_log2(double x)      { return log(x) / log(2.0); }
+double bionic_exp(double x)       { return exp(x); }
+double bionic_pow(double b, double e) { return pow(b, e); }
+double bionic_sqrt(double x)      { return sqrt(x); }
+double bionic_ceil(double x)      { return ceil(x); }
+double bionic_floor(double x)     { return floor(x); }
+double bionic_round(double x)     { return floor(x + 0.5); }
+double bionic_fabs(double x)      { return fabs(x); }
+float  bionic_logf(float x)       { return logf(x); }
+float  bionic_expf(float x)       { return expf(x); }
+float  bionic_sqrtf(float x)      { return sqrtf(x); }
+float  bionic_ceilf(float x)      { return ceilf(x); }
+float  bionic_floorf(float x)     { return floorf(x); }
+float  bionic_roundf(float x)     { return floorf(x + 0.5f); }
+float  bionic_fabsf(float x)      { return fabsf(x); }
+
+/* ======================================================================
+ * setjmp / longjmp
+ * ====================================================================== */
+
+/*
+ * TODO: Bionic arm32 jmp_buf stores VFP regs and differs from MSVC's.
+ * For now, map to MSVC setjmp. This requires the .so to only use
+ * setjmp/longjmp for error recovery (not for context switching),
+ * which is true for Discord's Phoenix core.
+ */
+int bionic_setjmp(bionic_jmp_buf env)
+{
+    /* MSVC's setjmp stores to a jmp_buf that is typically smaller.
+     * We just use the first portion of the 64-int buffer. */
+    return setjmp((jmp_buf*)env);
+}
+
+int bionic__setjmp(bionic_jmp_buf env)
+{
+    return setjmp((jmp_buf*)env);
+}
+
+int bionic_sigsetjmp(bionic_jmp_buf env, int savesigs)
+{
+    (void)savesigs;
+    return setjmp((jmp_buf*)env);
+}
+
+void bionic_longjmp(bionic_jmp_buf env, int val)
+{
+    longjmp((jmp_buf*)env, val);
+}
+
+/* ======================================================================
+ * Locale stubs
+ * ====================================================================== */
+
+void *bionic_setlocale(int category, const char *locale)
+{
+    (void)category; (void)locale;
+    return NULL;
+}
+
+void *bionic_uselocale(void *newloc)
+{
+    (void)newloc;
+    return NULL;
+}
+
+/* ======================================================================
+ * Environment — forward to CRT
+ * ====================================================================== */
+
+char *bionic_getenv(const char *name)
+{
+    return getenv(name);
+}
+
+int bionic_setenv(const char *name, const char *value, int overwrite)
+{
+    char buf[1024];
+    if (!overwrite && getenv(name)) return 0;
+    _snprintf(buf, sizeof(buf), "%s=%s", name, value);
+    return _putenv(buf) == 0 ? 0 : -1;
+}
+
+/* ======================================================================
+ * Random
+ * ====================================================================== */
+
+static unsigned int rand_state = 1;
+
+long bionic_random(void) { return (long)rand(); }
+int  bionic_rand(void)   { return rand(); }
+void bionic_srand(unsigned int seed) { srand(seed); }
+
+/* ======================================================================
+ * Sort / search / conversion — forward to CRT
+ * ====================================================================== */
+
+void bionic_qsort(void *base, size_t nmemb, size_t size,
+                  int (*compar)(const void*, const void*))
+{
+    qsort(base, nmemb, size, compar);
+}
+
+void *bionic_bsearch(const void *key, const void *base, size_t nmemb,
+                     size_t size, int (*compar)(const void*, const void*))
+{
+    return bsearch(key, base, nmemb, size, compar);
+}
+
+int      bionic_atoi(const char *s)                           { return atoi(s); }
+long     bionic_atol(const char *s)                           { return atol(s); }
+long     bionic_strtol(const char *s, char **e, int b)        { return strtol(s, e, b); }
+unsigned long bionic_strtoul(const char *s, char **e, int b)  { return strtoul(s, e, b); }
+int64_t  bionic_strtoll(const char *s, char **e, int b)       { return _strtoi64(s, e, b); }
+uint64_t bionic_strtoull(const char *s, char **e, int b)      { return _strtoui64(s, e, b); }
+double   bionic_strtod(const char *s, char **e)               { return strtod(s, e); }
+
+/* ======================================================================
+ * Initialization
+ * ====================================================================== */
+
+void bionic_libc_init(void)
+{
+    /* Nothing needed yet — TLS errno is automatic */
+}
