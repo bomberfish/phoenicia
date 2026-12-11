@@ -1,164 +1,263 @@
 /*
- * bridge.c — Phoenix bridge dispatch
+ * bridge.c — Phoenix bridge: binary frame dispatch.
  *
- * Routes phoenix.bridge.invoke() calls to registered host module handlers
- * and dispatches events from host back to the Rust core.
+ * invoke([B)[B: parse kind-1 frame, route to module handler or invoke sink.
+ * applyOps([BI)V: validate ops batch, forward to apply sink.
+ * log(I,String)V: guest log output.
+ *
+ * WP8.1 compatible: uses CRITICAL_SECTION instead of pthread_mutex.
  */
-
 #include "bridge.h"
-#include "bridge_modules.h"
+#include "wire.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
 
-/* ------------------------------------------------------------------ */
-/* Module registry                                                    */
-/* ------------------------------------------------------------------ */
+#ifdef _WIN32
+#include <windows.h>
+static CRITICAL_SECTION g_cs;
+static int g_cs_init = 0;
+#define LOCK()   EnterCriticalSection(&g_cs)
+#define UNLOCK() LeaveCriticalSection(&g_cs)
+#else
+#include <pthread.h>
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+#define LOCK()   pthread_mutex_lock(&g_mu)
+#define UNLOCK() pthread_mutex_unlock(&g_mu)
+#endif
 
+/* ---- stats ---- */
+static unsigned long g_invokes, g_batches, g_ops_total;
+static int g_version = -1;
+
+/* ---- sinks ---- */
+static jobject (*g_invoke_sink)(JNIEnv *, const FrameHdr *, void *) = NULL;
+static void *g_invoke_ctx = NULL;
+static void (*g_apply_sink)(const uint8_t *, size_t, void *) = NULL;
+static void *g_apply_ctx = NULL;
+
+/* ---- module registry ---- */
 #define MAX_MODULES 128
 
 typedef struct {
-    int module_id;
-    const char *name;
-    phoenix_module_handler_fn handler;
-} module_entry_t;
+    uint16_t id;
+    bridge_module_handler_fn fn;
+    void *ctx;
+} ModuleSlot;
 
-static module_entry_t s_modules[MAX_MODULES];
-static int s_module_count = 0;
+static ModuleSlot g_modules[MAX_MODULES];
+static int g_nmodules = 0;
 
-int phoenix_register_module(int module_id, const char *name,
-                            phoenix_module_handler_fn handler)
+int bridge_register_module(uint16_t module_id, bridge_module_handler_fn fn, void *ctx)
 {
     int i;
-    if (s_module_count >= MAX_MODULES)
-        return -1;
-
-    for (i = 0; i < s_module_count; i++) {
-        if (s_modules[i].module_id == module_id) {
-            s_modules[i].handler = handler;
-            s_modules[i].name = name;
+    /* check for existing registration */
+    for (i = 0; i < g_nmodules; i++) {
+        if (g_modules[i].id == module_id) {
+            g_modules[i].fn = fn;
+            g_modules[i].ctx = ctx;
             return 0;
         }
     }
-
-    s_modules[s_module_count].module_id = module_id;
-    s_modules[s_module_count].name = name;
-    s_modules[s_module_count].handler = handler;
-    s_module_count++;
+    if (g_nmodules >= MAX_MODULES) return -1;
+    g_modules[g_nmodules].id = module_id;
+    g_modules[g_nmodules].fn = fn;
+    g_modules[g_nmodules].ctx = ctx;
+    g_nmodules++;
     return 0;
 }
 
-phoenix_module_handler_fn phoenix_find_module(int module_id)
+static bridge_module_handler_fn find_module(uint16_t id, void **ctx)
 {
     int i;
-    for (i = 0; i < s_module_count; i++) {
-        if (s_modules[i].module_id == module_id)
-            return s_modules[i].handler;
+    for (i = 0; i < g_nmodules; i++) {
+        if (g_modules[i].id == id) {
+            *ctx = g_modules[i].ctx;
+            return g_modules[i].fn;
+        }
     }
     return NULL;
 }
 
-static const char *find_module_name(int module_id)
+/* ---- module name for logging ---- */
+static const char *mod_name(uint16_t m)
 {
-    int i;
-    for (i = 0; i < s_module_count; i++) {
-        if (s_modules[i].module_id == module_id)
-            return s_modules[i].name;
-    }
-    return "unknown";
-}
-
-/* ------------------------------------------------------------------ */
-/* Event dispatch (host -> core)                                      */
-/* ------------------------------------------------------------------ */
-
-static phoenix_event_callback_fn s_event_callback = NULL;
-
-void phoenix_set_event_callback(phoenix_event_callback_fn callback)
-{
-    s_event_callback = callback;
-}
-
-void phoenix_dispatch_event(int event_id, const char *data_json,
-                            const uint8_t *body, size_t body_len)
-{
-    if (s_event_callback) {
-        s_event_callback(event_id, data_json, body, body_len);
+    switch (m) {
+    case 1:  return "Access";
+    case 9:  return "AppState";
+    case 20: return "Crypto";
+    case 21: return "Data";
+    case 22: return "Database";
+    case 24: return "DeviceInfo";
+    case 26: return "Diagnostics";
+    case 43: return "Networking";
+    case 44: return "Orientation";
+    case 46: return "Perf";
+    case 52: return "Storage";
+    case 57: return "Timing";
+    case 59: return "UIManager";
+    case 61: return "Voice";
+    case 62: return "WebFrame";
+    case 63: return "WebSocket";
+    case 1183: return "HostRules";
+    case 1255: return "AccessSignIn";
+    case 1403: return "RnStrings";
+    default: return NULL;
     }
 }
 
-/* ------------------------------------------------------------------ */
-/* Stub handler for unimplemented modules                             */
-/* ------------------------------------------------------------------ */
+/* ---- bridge_invoke ---- */
 
-static int stub_handler(int method_id, const char *args_json,
-                        const uint8_t *body, size_t body_len,
-                        char **result_json, uint8_t **result_body,
-                        size_t *result_body_len)
+jobject bridge_invoke(JNIEnv *env, const uint8_t *frame, size_t len)
 {
-    (void)args_json; (void)body; (void)body_len;
-    (void)result_body; (void)result_body_len;
+    FrameHdr h;
+    jobject (*sink)(JNIEnv *, const FrameHdr *, void *);
+    void *sctx;
+    bridge_module_handler_fn handler;
+    void *mctx;
+    const char *name;
 
-    *result_json = _strdup("{\"error\":\"not_implemented\"}");
-    *result_body = NULL;
-    *result_body_len = 0;
-    return PHOENIX_ERR_NOT_IMPL;
+    LOCK();
+    g_invokes++;
+    sink = g_invoke_sink;
+    sctx = g_invoke_ctx;
+    UNLOCK();
+
+    if (len < 4) {
+        fprintf(stderr, "[bridge] invoke: short frame (%zu)\n", len);
+        return NULL;
+    }
+
+    /* 4 zero bytes = smuggled ops batch */
+    if (!frame[0] && !frame[1] && !frame[2] && !frame[3]) {
+        bridge_apply_ops(env, frame + 4, len - 4);
+        return NULL;
+    }
+
+    if (wire_parse_frame(frame, len, &h) || h.kind != 1) {
+        fprintf(stderr, "[bridge] invoke: malformed frame (%zu bytes)\n", len);
+        return NULL;
+    }
+
+    name = mod_name(h.module);
+#ifdef PHOENIX_DEBUG
+    if (name)
+        fprintf(stderr, "[bridge] invoke: %s.%u req=%d args=%d body=%zu\n",
+                name, h.method, h.req, h.args_len, h.body_len);
+    else
+        fprintf(stderr, "[bridge] invoke: mod%u.%u req=%d args=%d body=%zu\n",
+                h.module, h.method, h.req, h.args_len, h.body_len);
+#else
+    (void)name;
+#endif
+
+    /* Invoke sink gets first crack */
+    if (sink)
+        return sink(env, &h, sctx);
+
+    /* Module dispatch */
+    handler = find_module(h.module, &mctx);
+    if (handler)
+        return handler(env, &h, mctx);
+
+    return NULL;
 }
 
-/* ------------------------------------------------------------------ */
-/* Bridge invoke                                                      */
-/* ------------------------------------------------------------------ */
+/* ---- bridge_apply_ops ---- */
 
-int phoenix_bridge_invoke(int module_id, int method_id,
-                          const char *args_json,
-                          const uint8_t *body, size_t body_len,
-                          char **result_json,
-                          uint8_t **result_body,
-                          size_t *result_body_len)
+void bridge_apply_ops(JNIEnv *env, const uint8_t *ops, size_t len)
 {
-    phoenix_module_handler_fn handler;
+    unsigned long counts[11];
+    int version = -1;
     int rc;
+    void (*sink)(const uint8_t *, size_t, void *);
+    void *sctx;
 
-    *result_json = NULL;
-    *result_body = NULL;
-    *result_body_len = 0;
+    (void)env;
+    memset(counts, 0, sizeof(counts));
+    rc = wire_count_ops(ops, len, counts, &version);
 
-    handler = phoenix_find_module(module_id);
-    if (!handler) {
-#ifdef PHOENIX_DEBUG
-        fprintf(stderr, "[bridge] unregistered module %d, method %d\n",
-                module_id, method_id);
-#endif
-        return stub_handler(method_id, args_json, body, body_len,
-                            result_json, result_body, result_body_len);
+    LOCK();
+    g_batches++;
+    if (!rc) {
+        int i;
+        for (i = 1; i <= 10; i++)
+            g_ops_total += counts[i];
+        g_version = version;
+    }
+    sink = g_apply_sink;
+    sctx = g_apply_ctx;
+    UNLOCK();
+
+    if (rc) {
+        fprintf(stderr, "[bridge] applyOps: decode fail version=%d len=%zu\n",
+                version, len);
+        return;
     }
 
 #ifdef PHOENIX_DEBUG
-    fprintf(stderr, "[bridge] invoke %s(%d).%d args=%s\n",
-            find_module_name(module_id), module_id, method_id,
-            args_json ? args_json : "(null)");
+    fprintf(stderr,
+            "[bridge] applyOps: v=%d len=%zu create=%lu update=%lu "
+            "children=%lu delete=%lu root=%lu\n",
+            version, len, counts[1], counts[2], counts[3],
+            counts[4], counts[5]);
 #endif
 
-    rc = handler(method_id, args_json, body, body_len,
-                 result_json, result_body, result_body_len);
-
-#ifdef PHOENIX_DEBUG
-    fprintf(stderr, "[bridge] -> rc=%d json=%s\n",
-            rc, *result_json ? *result_json : "(null)");
-#endif
-
-    return rc;
+    if (sink)
+        sink(ops, len, sctx);
 }
 
-/* ------------------------------------------------------------------ */
-/* Initialization                                                     */
-/* ------------------------------------------------------------------ */
+/* ---- bridge_log ---- */
 
-void phoenix_bridge_init(void)
+void bridge_log(JNIEnv *env, int level, const char *msg)
 {
-    s_module_count = 0;
-    s_event_callback = NULL;
-    memset(s_modules, 0, sizeof(s_modules));
-    phoenix_modules_init();
+    (void)env;
+    fprintf(stderr, "[guest %d] %s\n", level, msg ? msg : "");
+}
+
+/* ---- sink setters ---- */
+
+void bridge_set_invoke_sink(jobject (*fn)(JNIEnv *, const FrameHdr *, void *),
+                            void *ctx)
+{
+    LOCK();
+    g_invoke_sink = fn;
+    g_invoke_ctx = ctx;
+    UNLOCK();
+}
+
+void bridge_set_apply_sink(void (*fn)(const uint8_t *ops, size_t len, void *ctx),
+                           void *ctx)
+{
+    LOCK();
+    g_apply_sink = fn;
+    g_apply_ctx = ctx;
+    UNLOCK();
+}
+
+void bridge_stats(unsigned long *invokes, unsigned long *batches,
+                  unsigned long *ops, int *version_seen)
+{
+    LOCK();
+    *invokes = g_invokes;
+    *batches = g_batches;
+    *ops = g_ops_total;
+    *version_seen = g_version;
+    UNLOCK();
+}
+
+void bridge_init(void)
+{
+#ifdef _WIN32
+    if (!g_cs_init) {
+        InitializeCriticalSection(&g_cs);
+        g_cs_init = 1;
+    }
+#endif
+    g_invokes = g_batches = g_ops_total = 0;
+    g_version = -1;
+    g_nmodules = 0;
+    g_invoke_sink = NULL;
+    g_apply_sink = NULL;
 }

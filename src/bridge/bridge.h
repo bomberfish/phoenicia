@@ -1,9 +1,12 @@
 /*
- * bridge.h — Phoenix bridge API
+ * bridge.h — Phoenix bridge API (binary wire protocol)
  *
- * The Rust core calls phoenix.bridge.invoke(moduleId, methodId, args, body)
- * through JNI. We intercept that and dispatch to registered host modules.
- * The host sends events back to the core via phoenix_dispatch_event().
+ * The guest calls 3 bridge methods through JNI:
+ *   invoke([B)[B  — kind-1 binary frame → kind-2 reply (or NULL)
+ *   applyOps([BI)V — render ops batch (version byte + op stream)
+ *   log(I,String)V — guest log message
+ *
+ * Frames start with 4 zero bytes → smuggled ops, forwarded to applyOps.
  */
 
 #ifndef PHOENIX_BRIDGE_H
@@ -11,6 +14,8 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "bridge_jni.h"
+#include "wire.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -289,64 +294,53 @@ extern "C" {
 #define EVENT_WS                    378
 
 /* ------------------------------------------------------------------ */
-/* Bridge invoke API                                                  */
+/* Bridge — 3-method API (called from JNI shim)                       */
 /* ------------------------------------------------------------------ */
 
-/*
- * Called by the JNI intercept when the Rust core invokes
- * phoenix.bridge.invoke(). Dispatches to the registered module handler.
- *
- * Returns PHOENIX_OK or a negative error code.
- * On success, *result_json and *result_body are set (caller frees).
- */
-int phoenix_bridge_invoke(
-    int module_id,
-    int method_id,
-    const char *args_json,
-    const uint8_t *body,
-    size_t body_len,
-    char **result_json,
-    uint8_t **result_body,
-    size_t *result_body_len
-);
+/* invoke([B)[B: parse binary frame, route to module handler.
+ * Returns a GenArray* byte array (kind-2 reply) or NULL. */
+jobject bridge_invoke(JNIEnv *env, const uint8_t *frame, size_t len);
+
+/* applyOps([BI)V: walk ops batch, forward to sink. */
+void bridge_apply_ops(JNIEnv *env, const uint8_t *ops, size_t len);
+
+/* log(I,String)V */
+void bridge_log(JNIEnv *env, int level, const char *msg);
 
 /* ------------------------------------------------------------------ */
-/* Event dispatch (host -> core)                                      */
+/* Module handler (binary wire protocol)                              */
 /* ------------------------------------------------------------------ */
 
-/*
- * Callback the core registers to receive events.
- * event_id  — numeric event ID (EVENT_* constants)
- * data_json — JSON payload
- * body      — optional binary payload
- */
-typedef void (*phoenix_event_callback_fn)(
-    int event_id,
-    const char *data_json,
-    const uint8_t *body,
-    size_t body_len
+/* Handler receives parsed frame header; returns byte array reply or NULL.
+ * The reply is a GenArray* allocated via jni_new_byte_array + copy. */
+typedef jobject (*bridge_module_handler_fn)(
+    JNIEnv *env,
+    const FrameHdr *hdr,
+    void *ctx
 );
 
-/*
- * Set the callback the core uses to receive host dispatch events.
- * Called during initialization from the Rust side.
- */
-void phoenix_set_event_callback(phoenix_event_callback_fn callback);
+/* Register a module handler. Returns 0 ok, -1 full. */
+int bridge_register_module(uint16_t module_id, bridge_module_handler_fn fn, void *ctx);
 
-/*
- * Dispatch an event from the host to the Rust core.
- */
-void phoenix_dispatch_event(
-    int event_id,
-    const char *data_json,
-    const uint8_t *body,
-    size_t body_len
-);
+/* ------------------------------------------------------------------ */
+/* Sinks — host hooks into bridge traffic                             */
+/* ------------------------------------------------------------------ */
 
-/*
- * Initialize the bridge. Call once before loading the .so.
- */
-void phoenix_bridge_init(void);
+/* Invoke sink: intercepts all kind-1 frames before module dispatch.
+ * If set, its return replaces the module handler's. */
+void bridge_set_invoke_sink(jobject (*fn)(JNIEnv *, const FrameHdr *, void *),
+                            void *ctx);
+
+/* Apply-ops sink: receives validated ops batches for the renderer. */
+void bridge_set_apply_sink(void (*fn)(const uint8_t *ops, size_t len, void *ctx),
+                           void *ctx);
+
+/* Stats */
+void bridge_stats(unsigned long *invokes, unsigned long *batches,
+                  unsigned long *ops, int *version_seen);
+
+/* Initialize the bridge. Call once before loading the .so. */
+void bridge_init(void);
 
 #ifdef __cplusplus
 }

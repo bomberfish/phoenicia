@@ -402,36 +402,21 @@ struct JNIInvokeInterface_ {
 /* Public API                                                         */
 /* ------------------------------------------------------------------ */
 
-/*
- * Get the fake JNIEnv and JavaVM pointers. These are what
- * JNI_OnLoad receives, and what we pass to the .so's functions.
- */
+/* Fake JNIEnv/JavaVM — passed to JNI_OnLoad and native* functions. */
 JNIEnv *phoenix_jni_get_env(void);
 JavaVM *phoenix_jni_get_vm(void);
 
-/*
- * Initialize the fake JNI environment. Call once before loading the .so.
- */
+/* Sentinel bridge object — passed as 'this' to nativeCreateLinked. */
+jobject phoenix_jni_bridge_obj(void);
+
+/* Sentinel runtime class — passed as 'cls' to native* functions. */
+jclass  phoenix_jni_runtime_class(void);
+
+/* Initialize the fake JNI environment. Call once before loading the .so. */
 void phoenix_jni_init(void);
 
-/*
- * Call after loading the .so: looks up and calls JNI_OnLoad.
- */
-jint phoenix_jni_on_load(void);
-
-/*
- * Store a native function pointer registered by the .so via RegisterNatives.
- * This is how the Rust core registers its event dispatch callback.
- */
-typedef struct {
-    char name[128];
-    char signature[256];
-    void *fnPtr;
-} registered_native_t;
-
-#define MAX_REGISTERED_NATIVES 64
-
-registered_native_t *phoenix_jni_get_registered_natives(int *count);
+/* Create a byte array pre-filled with data (for bridge replies). */
+jobject phoenix_jni_new_byte_array_with(const uint8_t *data, size_t len);
 
 #ifdef __cplusplus
 }
