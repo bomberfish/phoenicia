@@ -1,26 +1,64 @@
 /*
- * host_events.c — Host-to-guest event delivery
+ * host_events.c — Host-to-guest event delivery (thread-safe)
  *
- * Builds wire event frames and dispatches them to the guest runtime.
- * This bridges the gap between host modules (which call host_send_event)
- * and the guest runtime (which accepts binary frames via nativeDispatch).
+ * Builds wire event frames and queues them for delivery on the main thread.
+ * Worker threads (curl, websocket) call host_send_event() which enqueues;
+ * the main tick loop calls host_events_drain() which delivers to the guest.
+ *
+ * This ensures the guest runtime is only called from the main thread,
+ * matching the phoenix-qt contract: "decode on workers, mutate only on
+ * main/GUI thread."
  */
 #include "wire.h"
 #include "guest_runtime.h"
+#include "host_events.h"
 
 #include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+static CRITICAL_SECTION g_eq_cs;
+static int g_eq_cs_init = 0;
+#define EQ_LOCK()   do { if (!g_eq_cs_init) { InitializeCriticalSection(&g_eq_cs); g_eq_cs_init = 1; } EnterCriticalSection(&g_eq_cs); } while(0)
+#define EQ_UNLOCK() LeaveCriticalSection(&g_eq_cs)
+#else
+#include <pthread.h>
+static pthread_mutex_t g_eq_mu = PTHREAD_MUTEX_INITIALIZER;
+#define EQ_LOCK()   pthread_mutex_lock(&g_eq_mu)
+#define EQ_UNLOCK() pthread_mutex_unlock(&g_eq_mu)
+#endif
 
 static GuestRuntime *g_runtime = NULL;
+
+/* ---- Event queue (singly-linked list) ---- */
+
+typedef struct QueuedEvent {
+    struct QueuedEvent *next;
+    uint8_t *frame;
+    size_t   frame_len;
+} QueuedEvent;
+
+static QueuedEvent *g_eq_head = NULL;
+static QueuedEvent *g_eq_tail = NULL;
 
 void host_events_set_runtime(GuestRuntime *rt)
 {
     g_runtime = rt;
 }
 
+/*
+ * host_send_event — called from ANY thread (worker or main).
+ *
+ * Builds the wire event frame and enqueues it for delivery.
+ * The actual dispatch to the guest happens in host_events_drain(),
+ * which must be called from the main thread only.
+ */
 void host_send_event(uint16_t event_id,
                      const uint8_t *args, size_t args_len,
                      const uint8_t *body, size_t body_len)
 {
+    QueuedEvent *ev;
     uint8_t *frame;
     size_t frame_len;
 
@@ -32,6 +70,53 @@ void host_send_event(uint16_t event_id,
     if (!frame)
         return;
 
-    guest_runtime_dispatch(g_runtime, frame, frame_len);
-    free(frame);
+    ev = (QueuedEvent *)malloc(sizeof(QueuedEvent));
+    if (!ev) {
+        free(frame);
+        return;
+    }
+    ev->frame = frame;
+    ev->frame_len = frame_len;
+    ev->next = NULL;
+
+    EQ_LOCK();
+    if (g_eq_tail) {
+        g_eq_tail->next = ev;
+        g_eq_tail = ev;
+    } else {
+        g_eq_head = g_eq_tail = ev;
+    }
+    EQ_UNLOCK();
+}
+
+/*
+ * host_events_drain — called from the MAIN THREAD only.
+ *
+ * Atomically detaches the entire queue, then delivers each event
+ * to the guest runtime. This is O(n) in the number of queued events
+ * but the lock is held only for the pointer swap.
+ */
+void host_events_drain(void)
+{
+    QueuedEvent *batch;
+    QueuedEvent *ev;
+    QueuedEvent *next;
+
+    if (!g_runtime)
+        return;
+
+    /* Detach the queue under lock */
+    EQ_LOCK();
+    batch = g_eq_head;
+    g_eq_head = NULL;
+    g_eq_tail = NULL;
+    EQ_UNLOCK();
+
+    /* Deliver outside the lock (main thread only) */
+    for (ev = batch; ev; ev = next) {
+        next = ev->next;
+        guest_runtime_dispatch(g_runtime, ev->frame, ev->frame_len);
+        free(ev->frame);
+        free(ev);
+    }
 }

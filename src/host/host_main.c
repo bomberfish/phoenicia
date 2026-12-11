@@ -135,8 +135,10 @@ static VOID CALLBACK tick_timer_cb(PVOID param, BOOLEAN timerFired)
 {
     (void)param;
     (void)timerFired;
-    if (g_running && g_tick_runtime)
+    if (g_running && g_tick_runtime) {
+        host_events_drain();
         guest_runtime_tick(g_tick_runtime);
+    }
 }
 
 static void run_tick_loop(GuestRuntime *rt)
@@ -189,6 +191,7 @@ static void run_tick_loop(GuestRuntime *rt)
 #endif
 
     while (g_running) {
+        host_events_drain();
         guest_runtime_tick(rt);
 #ifdef _WIN32
         Sleep(16);
