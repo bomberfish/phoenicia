@@ -16,13 +16,28 @@ extern "C" {
 #endif
 
 /* Prop keys: 0-indexed into guest_prop_names.inc (verified with extract script) */
+#define PROP_AXIS        86
 #define PROP_BACKGROUND  90
+#define PROP_BORDER_COLOR 104
+#define PROP_BORDER_WIDTH 107
 #define PROP_COLOR      129
 #define PROP_ENABLED    175
+#define PROP_FIRST      194
+#define PROP_FLEX       198
 #define PROP_FONT_SIZE  207
+#define PROP_FONT_WEIGHT 208
 #define PROP_FORCE_VALUE 209
+#define PROP_GAP        220
+#define PROP_HEIGHT     235
+#define PROP_INDEX      252
+#define PROP_MARGIN     287
+#define PROP_MAX_LINES  293
+#define PROP_MULTILINE  311
 #define PROP_ON         320
+#define PROP_OPACITY    322
+#define PROP_PADDING    332
 #define PROP_PLACEHOLDER 354
+#define PROP_POSITION   371
 #define PROP_PRESSABLE  382
 #define PROP_SECURE     445
 #define PROP_SRC        471
@@ -30,6 +45,8 @@ extern "C" {
 #define PROP_TEXT_INPUT_STATE 505
 #define PROP_URI        542
 #define PROP_VALUE      543
+#define PROP_WIDTH      553
+#define PROP_ZINDEX     562
 #define PROP_PRESS      614
 #define PROP_SUBMIT     628
 

@@ -39,9 +39,10 @@ static PendingReq g_pending[MAX_PENDING];
 
 #ifdef _WIN32
 #include <windows.h>
+#include "wp_http.h"
 static CRITICAL_SECTION g_net_lock;
 static int g_lock_init = 0;
-#define NET_LOCK()   do { if (!g_lock_init) { InitializeCriticalSection(&g_net_lock); g_lock_init = 1; } EnterCriticalSection(&g_net_lock); } while(0)
+#define NET_LOCK()   do { if (!g_lock_init) { InitializeCriticalSectionEx(&g_net_lock, 0, 0); g_lock_init = 1; } EnterCriticalSection(&g_net_lock); } while(0)
 #define NET_UNLOCK() LeaveCriticalSection(&g_net_lock)
 #else
 #include <pthread.h>
@@ -476,11 +477,99 @@ static void handle_request(const FrameHdr *hdr)
         pthread_attr_destroy(&attr);
     }
 #else
-    /* WP8.1: WinHTTP implementation deferred — fire immediate error for now */
-    fire_response(id, 0, NULL, NULL, 0, NULL, 0, "HTTP not yet implemented");
-    NET_LOCK();
-    pr->active = 0;
-    NET_UNLOCK();
+    /* WP8.1: use Windows::Web::Http via wp_http.cpp */
+    {
+        wp_http_request_t req;
+        char *mstr;
+        int32_t i;
+
+        memset(&req, 0, sizeof(req));
+        req.id = id;
+
+        /* URL */
+        {
+            size_t ulen = (size_t)url_val->v.str.len;
+            req.url = (char *)malloc(ulen + 1);
+            memcpy(req.url, url_val->v.str.data, ulen);
+            req.url[ulen] = '\0';
+        }
+
+        /* Method */
+        mstr = wv_strdup(method_val);
+        if (mstr) {
+            size_t mlen = strlen(mstr);
+            if (mlen >= sizeof(req.method)) mlen = sizeof(req.method) - 1;
+            memcpy(req.method, mstr, mlen);
+            req.method[mlen] = '\0';
+            free(mstr);
+        } else {
+            memcpy(req.method, "GET", 4);
+        }
+
+        /* FollowRedirects */
+        req.follow_redirects = 1;
+        if (follow_val && follow_val->tag == WV_BOOL && !follow_val->v.boolean)
+            req.follow_redirects = 0;
+
+        /* Request headers: array of [name, value] pairs */
+        req.hdr_names = NULL;
+        req.hdr_values = NULL;
+        req.hdr_count = 0;
+        if (headers_val && headers_val->tag == WV_ARR && headers_val->v.arr.n > 0) {
+            int max_hdrs = headers_val->v.arr.n;
+            if (max_hdrs > MAX_HDRS) max_hdrs = MAX_HDRS;
+            req.hdr_names = (char **)calloc(max_hdrs, sizeof(char *));
+            req.hdr_values = (char **)calloc(max_hdrs, sizeof(char *));
+            for (i = 0; i < headers_val->v.arr.n && req.hdr_count < max_hdrs; i++) {
+                const Wv *pair = &headers_val->v.arr.items[i];
+                if (pair->tag != WV_ARR || pair->v.arr.n != 2) continue;
+                char *hname = wv_strdup(&pair->v.arr.items[0]);
+                char *hval = wv_strdup(&pair->v.arr.items[1]);
+                if (hname && hval) {
+                    req.hdr_names[req.hdr_count] = hname;
+                    req.hdr_values[req.hdr_count] = hval;
+                    req.hdr_count++;
+                } else {
+                    free(hname);
+                    free(hval);
+                }
+            }
+        }
+
+        /* Wanted response headers */
+        req.wanted_resp_hdrs = NULL;
+        req.nwanted = 0;
+        if (resp_hdrs_val && resp_hdrs_val->tag == WV_ARR &&
+            resp_hdrs_val->v.arr.n > 0) {
+            req.nwanted = resp_hdrs_val->v.arr.n;
+            req.wanted_resp_hdrs = (char **)calloc(req.nwanted, sizeof(char *));
+            for (i = 0; i < resp_hdrs_val->v.arr.n; i++) {
+                char *s = wv_strdup(&resp_hdrs_val->v.arr.items[i]);
+                if (s) {
+                    char *p;
+                    for (p = s; *p; p++)
+                        if (*p >= 'A' && *p <= 'Z') *p += 32;
+                }
+                req.wanted_resp_hdrs[i] = s;
+            }
+        }
+
+        /* Request body */
+        req.body = NULL;
+        req.body_len = 0;
+        if (hdr->body && hdr->body_len > 0) {
+            req.body = (uint8_t *)malloc(hdr->body_len);
+            if (req.body) {
+                memcpy(req.body, hdr->body, hdr->body_len);
+                req.body_len = hdr->body_len;
+            }
+        }
+
+        wp_http_send(&req);
+        /* wp_http_send takes a shallow copy — its async callback
+           owns the malloc'd data and calls free_request(). Do NOT
+           free here or the async path hits use-after-free. */
+    }
 #endif
 
     wire_arena_free(&arena);
@@ -525,10 +614,38 @@ static jobject networking_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
     return NULL;
 }
 
+#ifdef _WIN32
+static void wp_http_response_handler(int32_t id, int status,
+                                      const char **hdr_names,
+                                      const char **hdr_vals, int nhdr,
+                                      const uint8_t *body, size_t body_len,
+                                      const char *error, void *ctx)
+{
+    PendingReq *pr;
+    (void)ctx;
+
+    NET_LOCK();
+    pr = find_pending(id);
+    if (pr) {
+        if (pr->cancelled) {
+            pr->active = 0;
+            NET_UNLOCK();
+            return;
+        }
+        pr->active = 0;
+    }
+    NET_UNLOCK();
+
+    fire_response(id, status, hdr_names, hdr_vals, nhdr, body, body_len, error);
+}
+#endif
+
 void host_networking_register(void)
 {
 #ifndef _WIN32
     curl_global_init(CURL_GLOBAL_DEFAULT);
+#else
+    wp_http_init(wp_http_response_handler, NULL);
 #endif
     bridge_register_module(43, networking_handler, NULL);
 }

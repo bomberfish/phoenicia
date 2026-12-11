@@ -140,6 +140,24 @@ static UIElement^ make_text(const ViewNode *node)
     apply_color_prop_tb(tb, node);
     apply_font_size_tb(tb, node);
     tb->TextWrapping = TextWrapping::Wrap;
+
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == PROP_MAX_LINES && node->props[i].tag == 3) {
+            tb->MaxLines = node->props[i].v.i32;
+        } else if (node->props[i].key == PROP_FONT_WEIGHT && node->props[i].tag == 3) {
+            int32_t w = node->props[i].v.i32;
+            if (w >= 700)
+                tb->FontWeight = Windows::UI::Text::FontWeights::Bold;
+            else if (w >= 500)
+                tb->FontWeight = Windows::UI::Text::FontWeights::SemiBold;
+        } else if (node->props[i].key == PROP_OPACITY) {
+            double op = (node->props[i].tag == 5) ? node->props[i].v.f64
+                      : (node->props[i].tag == 3) ? (double)node->props[i].v.i32
+                      : 1.0;
+            tb->Opacity = op;
+        }
+    }
+
     return tb;
 }
 
@@ -218,12 +236,64 @@ static UIElement^ make_input(const ViewNode *node)
     return tb;
 }
 
+static void apply_layout_props(FrameworkElement^ el, const ViewNode *node)
+{
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        double dval = 0;
+        if (node->props[i].tag == 5) dval = node->props[i].v.f64;
+        else if (node->props[i].tag == 3) dval = (double)node->props[i].v.i32;
+
+        switch (node->props[i].key) {
+        case PROP_WIDTH:
+            if (dval > 0) el->Width = dval;
+            break;
+        case PROP_HEIGHT:
+            if (dval > 0) el->Height = dval;
+            break;
+        case PROP_OPACITY:
+            el->Opacity = dval;
+            break;
+        }
+    }
+}
+
+static Thickness get_padding(const ViewNode *node)
+{
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == PROP_PADDING && node->props[i].tag == 9) {
+            /* RECT tag: top, right, bottom, left stored as 4 i32 in str.data */
+            /* view_tree stores rect as 4 floats packed */
+            break;
+        }
+        if (node->props[i].key == PROP_PADDING) {
+            double p = 0;
+            if (node->props[i].tag == 5) p = node->props[i].v.f64;
+            else if (node->props[i].tag == 3) p = (double)node->props[i].v.i32;
+            if (p > 0) return Thickness(p);
+        }
+    }
+    return Thickness(0);
+}
+
 static UIElement^ make_view(const ViewNode *node)
 {
     auto border = ref new Border();
     auto sp = ref new StackPanel();
 
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == PROP_AXIS) {
+            if (node->props[i].tag == 3 && node->props[i].v.i32 == 1)
+                sp->Orientation = Orientation::Horizontal;
+            else if (node->props[i].tag == 6 && node->props[i].v.str.data &&
+                     strncmp(node->props[i].v.str.data, "horizontal", 10) == 0)
+                sp->Orientation = Orientation::Horizontal;
+            break;
+        }
+    }
+
     apply_bg_border(border, node);
+    border->Padding = get_padding(node);
+    apply_layout_props(border, node);
     realize_children_into(sp, node);
     border->Child = sp;
 
@@ -256,15 +326,52 @@ static UIElement^ make_stack(const ViewNode *node)
 {
     auto sp = ref new StackPanel();
     apply_bg_prop(sp, node);
+
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == PROP_AXIS) {
+            if (node->props[i].tag == 3 && node->props[i].v.i32 == 1)
+                sp->Orientation = Orientation::Horizontal;
+            else if (node->props[i].tag == 6 && node->props[i].v.str.data &&
+                     strncmp(node->props[i].v.str.data, "horizontal", 10) == 0)
+                sp->Orientation = Orientation::Horizontal;
+            break;
+        }
+    }
+
     realize_children_into(sp, node);
     return sp;
 }
 
 static UIElement^ make_navigator(const ViewNode *node)
 {
-    auto sp = ref new StackPanel();
-    realize_children_into(sp, node);
-    return sp;
+    auto grid = ref new Grid();
+    int32_t idx = -1;
+
+    /* Read index prop to determine which child to show */
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == PROP_INDEX && node->props[i].tag == 3) {
+            idx = node->props[i].v.i32;
+            break;
+        }
+    }
+
+    /* Show only the indexed child (or last child if no index) */
+    for (int32_t i = 0; i < node->nchildren; i++) {
+        const ViewNode *child = view_tree_get(node->children[i]);
+        if (!child) continue;
+        UIElement^ child_el = realize_node(child);
+        if (!child_el) continue;
+
+        if (idx >= 0) {
+            child_el->Visibility = (i == idx)
+                ? Visibility::Visible : Visibility::Collapsed;
+        } else {
+            child_el->Visibility = (i == node->nchildren - 1)
+                ? Visibility::Visible : Visibility::Collapsed;
+        }
+        grid->Children->Append(child_el);
+    }
+    return grid;
 }
 
 static UIElement^ make_image(const ViewNode *node)
@@ -312,7 +419,9 @@ static UIElement^ realize_node(const ViewNode *node)
     case PVK_LIST:        el = make_scroll(node); break;
     case PVK_FLOW:        el = make_stack(node); break;
     case PVK_SHEET:
-    case PVK_MODAL:       el = make_view(node); break;
+    case PVK_MODAL:
+    case PVK_BANNER:      el = make_view(node); break;
+    case PVK_MARKUP:      el = make_text(node); break;
     case PVK_SPINNER: {
         auto pr = ref new ProgressRing();
         pr->IsActive = true;

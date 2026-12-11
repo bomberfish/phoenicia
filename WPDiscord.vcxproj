@@ -337,14 +337,18 @@
     </Page>
   </ItemGroup>
 
-  <!-- Platform abstraction (C) -->
+  <!-- Platform abstraction -->
   <ItemGroup>
     <ClCompile Include="src\platform\dev_websocket.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
+    <ClCompile Include="src\platform\wp_http.cpp" />
+    <ClCompile Include="src\platform\wp_websocket.cpp" />
     <ClInclude Include="src\platform\dev_websocket.h" />
+    <ClInclude Include="src\platform\wp_http.h" />
+    <ClInclude Include="src\platform\wp_websocket.h" />
   </ItemGroup>
 
   <!-- Test / mock (C) -->

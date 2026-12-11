@@ -16,6 +16,7 @@
 
 #ifdef _WIN32
 #include "xaml_renderer.h"
+#include "wp_websocket.h"
 #else
 #include "dev_websocket.h"
 #endif
@@ -243,7 +244,10 @@ int phoenix_host_main(const char *so_path)
     fprintf(stderr, "[host] bridge_modules_init OK\n");
 
     /* 3b. Initialize platform backends */
-#ifndef _WIN32
+#ifdef _WIN32
+    wp_websocket_init();
+    fprintf(stderr, "[host] wp_websocket_init OK\n");
+#else
     dev_websocket_init();
     fprintf(stderr, "[host] dev_websocket_init OK\n");
 #endif
