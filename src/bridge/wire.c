@@ -44,6 +44,7 @@ static int rd_i32(Reader *r, int32_t *v)
     return 0;
 }
 
+static int rd_bytes(Reader *r, size_t n) __attribute__((unused));
 static int rd_bytes(Reader *r, size_t n)
 {
     return need(r, n) ? -1 : (r->p += n, 0);

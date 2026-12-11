@@ -363,8 +363,8 @@ static jint jni_GetJavaVM(JNIEnv *e, JavaVM **vm)
 static jint jni_RegisterNatives(JNIEnv *e, jclass c, const void *methods, jint n)
 {
     int i;
-    const struct { const char *name; const char *sig; void *fn; } *m =
-        (const struct { const char *name; const char *sig; void *fn; } *)methods;
+    typedef struct { const char *name; const char *sig; void *fn; } NativeMethod;
+    const NativeMethod *m = (const NativeMethod *)methods;
     (void)e;
     fprintf(stderr, "JNI RegisterNatives: %s count=%d\n", class_name(c), (int)n);
     for (i = 0; i < n; i++)
