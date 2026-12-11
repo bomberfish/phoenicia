@@ -224,9 +224,6 @@ int mock_guest_run(void (*apply_ops)(const uint8_t *, size_t, void *), void *ctx
     uint8_t *args;
     size_t args_len;
     OpsBuf ops;
-    int32_t kids12[] = {2};
-    int32_t kids23[] = {3, 4};
-    int32_t kids45[] = {5};
 
     fprintf(stderr, "\n[mock] === Mock guest starting ===\n\n");
 
@@ -250,32 +247,69 @@ int mock_guest_run(void (*apply_ops)(const uint8_t *, size_t, void *), void *ctx
     mock_invoke("HostRules.signInRequired", 1183, 1634, 4, args, args_len);
     free(args);
 
-    /* 5. Build ops batch to create a simple view tree */
-    fprintf(stderr, "\n[mock] Building ops batch...\n");
+    /* 5. Build ops batch simulating a Discord chat view */
+    fprintf(stderr, "\n[mock] Building ops batch (chat view)...\n");
 
     ops_init(&ops);
 
-    /* Create root View (id=1) */
+    /*
+     * Tree structure (mirrors real Phoenix output):
+     *   1 View (root)
+     *   +-- 10 View (sidebar)
+     *   |   +-- 11 Text "# general"
+     *   |   +-- 12 Text "# random"
+     *   |   +-- 13 Text "# announcements"
+     *   +-- 20 View (main panel)
+     *       +-- 21 Text "general"              (channel header)
+     *       +-- 30 ScrollView (message list)
+     *       |   +-- 100 View (msg row)
+     *       |   |   +-- 101 Text "Alice"
+     *       |   |   +-- 102 Text "Hey everyone!"
+     *       |   +-- 110 View (msg row)
+     *       |   |   +-- 111 Text "Bob"
+     *       |   |   +-- 112 Text "What's up?"
+     *       |   +-- 120 View (msg row)
+     *       |       +-- 121 Text "Alice"
+     *       |       +-- 122 Text "Working on the WP Discord client :)"
+     *       +-- 40 TextInput (compose box)
+     */
     ops_create_empty(&ops, 1, "View");
+    ops_create_empty(&ops, 10, "View");
+    ops_create_text(&ops, 11, "Text", "# general");
+    ops_create_text(&ops, 12, "Text", "# random");
+    ops_create_text(&ops, 13, "Text", "# announcements");
+    ops_create_empty(&ops, 20, "View");
+    ops_create_text(&ops, 21, "Text", "general");
+    ops_create_empty(&ops, 30, "ScrollView");
+    ops_create_empty(&ops, 100, "View");
+    ops_create_text(&ops, 101, "Text", "Alice");
+    ops_create_text(&ops, 102, "Text", "Hey everyone!");
+    ops_create_empty(&ops, 110, "View");
+    ops_create_text(&ops, 111, "Text", "Bob");
+    ops_create_text(&ops, 112, "Text", "What's up?");
+    ops_create_empty(&ops, 120, "View");
+    ops_create_text(&ops, 121, "Text", "Alice");
+    ops_create_text(&ops, 122, "Text", "Working on the WP Discord client :)");
+    ops_create_empty(&ops, 40, "TextInput");
 
-    /* Create app container View (id=2) */
-    ops_create_empty(&ops, 2, "View");
+    {
+        int32_t root_kids[] = {10, 20};
+        int32_t sidebar_kids[] = {11, 12, 13};
+        int32_t main_kids[] = {21, 30, 40};
+        int32_t scroll_kids[] = {100, 110, 120};
+        int32_t msg1_kids[] = {101, 102};
+        int32_t msg2_kids[] = {111, 112};
+        int32_t msg3_kids[] = {121, 122};
 
-    /* Create title Text (id=3, text="WP Discord Mock") */
-    ops_create_text(&ops, 3, "Text", "WP Discord Mock");
+        ops_children(&ops, 1, root_kids, 2);
+        ops_children(&ops, 10, sidebar_kids, 3);
+        ops_children(&ops, 20, main_kids, 3);
+        ops_children(&ops, 30, scroll_kids, 3);
+        ops_children(&ops, 100, msg1_kids, 2);
+        ops_children(&ops, 110, msg2_kids, 2);
+        ops_children(&ops, 120, msg3_kids, 2);
+    }
 
-    /* Create message list View (id=4) */
-    ops_create_empty(&ops, 4, "View");
-
-    /* Create message Text (id=5, text="Hello from mock guest!") */
-    ops_create_text(&ops, 5, "Text", "Hello from mock guest!");
-
-    /* Set children: 1->[2], 2->[3,4], 4->[5] */
-    ops_children(&ops, 1, kids12, 1);
-    ops_children(&ops, 2, kids23, 2);
-    ops_children(&ops, 4, kids45, 1);
-
-    /* Set root */
     ops_root(&ops, 1);
 
     /* Deliver the ops batch */
