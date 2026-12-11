@@ -33,6 +33,8 @@ extern void host_deviceinfo_register(void);
 extern void host_orientation_register(void);
 extern void host_storage_register(void);
 extern void host_timing_register(void);
+extern void host_networking_register(void);
+extern void host_websocket_register(void);
 
 void bridge_modules_init(void)
 {
@@ -40,4 +42,6 @@ void bridge_modules_init(void)
     host_orientation_register();
     host_storage_register();
     host_timing_register();
+    host_networking_register();
+    host_websocket_register();
 }
