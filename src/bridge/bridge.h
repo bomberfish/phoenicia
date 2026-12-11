@@ -14,7 +14,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
-#include "bridge_jni.h"
+#include "jni_types.h"
 #include "wire.h"
 
 #ifdef __cplusplus

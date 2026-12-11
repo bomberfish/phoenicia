@@ -1,63 +1,116 @@
 /*
  * Host module: DeviceInfo (24)
- * Returns device constants spoofed as an Android device.
+ * Returns device constants using binary wire protocol.
+ *
+ * DeviceInfo.constants (method 114):
+ *   key 640: platform string ("windows")
+ *   key 641: variant string ("native")
+ *   key 565: capabilities array (host module names)
+ *   key 649: smallestScreenWidth (f64)
+ *   key 671: density (f64)
+ *   key 674: screenWidth (f64)
+ *   key 675: screenHeight (f64)
  */
-#include "host_common.h"
-#include "host_registry.h"
-#include <stdarg.h>
+#include "bridge.h"
+#include "bridge_modules.h"
+#include "wire.h"
 
-#define DEVICEINFO_CONSTANTS    114
-#define DEVICEINFO_SET_ZOOM     1699
+#include <stdlib.h>
+#include <string.h>
 
-static const char *DEVICE_CONSTANTS_JSON =
-    "{"
-    "\"os\":\"android\","
-    "\"osVersion\":\"5.0\","
-    "\"device\":\"Lumia 1020\","
-    "\"model\":\"Nokia Lumia 1020\","
-    "\"manufacturer\":\"Nokia\","
-    "\"brand\":\"Nokia\","
-    "\"sdkInt\":21,"
-    "\"densityDpi\":332,"
-    "\"widthPixels\":768,"
-    "\"heightPixels\":1280,"
-    "\"locale\":\"en_US\","
-    "\"timezone\":\"America/New_York\","
-    "\"appVersion\":\"356207\","
-    "\"appVersionName\":\"256.5\","
-    "\"buildNumber\":\"356207\","
-    "\"isEmulator\":false,"
-    "\"isTablet\":false,"
-    "\"hasNotch\":false,"
-    "\"statusBarHeight\":24,"
-    "\"navigationBarHeight\":48,"
-    "\"safeAreaInsets\":{\"top\":24,\"bottom\":0,\"left\":0,\"right\":0},"
-    "\"fontScale\":1.0,"
-    "\"screenWidth\":768,"
-    "\"screenHeight\":1280"
-    "}";
+/* Lumia 1020: 768x1280 @ 332 DPI (WXGA, ~2.075 density) */
+#define SCREEN_W  768.0
+#define SCREEN_H  1280.0
+#define DENSITY   2.075
 
-int host_deviceinfo_handler(int method_id, const char *args_json,
-                            const uint8_t *body, size_t body_len,
-                            char **result_json, uint8_t **result_body,
-                            size_t *result_body_len)
+static const char *g_capabilities[] = {
+    "DeviceInfo",
+    "Networking",
+    "Orientation",
+    "Storage",
+    "Timing",
+    "WebSocket",
+};
+#define NUM_CAPS (sizeof(g_capabilities) / sizeof(g_capabilities[0]))
+
+static jobject handle_constants(JNIEnv *env, const FrameHdr *hdr)
 {
-    *result_body = NULL;
-    *result_body_len = 0;
+    WireWriter w;
+    uint8_t *args;
+    size_t args_len;
+    uint8_t *reply;
+    size_t reply_len;
+    size_t i;
 
-    switch (method_id) {
-    case DEVICEINFO_CONSTANTS:
-        HOST_LOG("DeviceInfo.constants");
-        *result_json = json_result("%s", DEVICE_CONSTANTS_JSON);
-        return 0;
-    case DEVICEINFO_SET_ZOOM:
-        HOST_LOG("DeviceInfo.setTextZoom (no-op)");
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    default:
-        *result_json = json_result(
-            "{\"error\":\"unknown_method\",\"module\":24,\"method\":%d}",
-            method_id);
-        return -1;
+    ww_init(&w);
+
+    /* Object with 7 fields: platform, variant, capabilities, viewport x4 */
+    ww_object(&w, 7);
+
+    /* key 640: platform */
+    ww_u16(&w, 640);
+    ww_string_c(&w, "windows");
+
+    /* key 641: variant */
+    ww_u16(&w, 641);
+    ww_string_c(&w, "native");
+
+    /* key 565: capabilities array */
+    ww_u16(&w, 565);
+    ww_u8(&w, 7); /* tag 7 = array */
+    ww_i32(&w, (int32_t)NUM_CAPS);
+    for (i = 0; i < NUM_CAPS; i++)
+        ww_string_c(&w, g_capabilities[i]);
+
+    /* key 649: smallestScreenWidth */
+    ww_u16(&w, 649);
+    ww_f64(&w, SCREEN_W < SCREEN_H ? SCREEN_W : SCREEN_H);
+
+    /* key 671: density */
+    ww_u16(&w, 671);
+    ww_f64(&w, DENSITY);
+
+    /* key 674: screenWidth */
+    ww_u16(&w, 674);
+    ww_f64(&w, SCREEN_W);
+
+    /* key 675: screenHeight */
+    ww_u16(&w, 675);
+    ww_f64(&w, SCREEN_H);
+
+    args = ww_take(&w, &args_len);
+
+    /* Build kind-2 reply frame */
+    wire_build_reply(&reply, &reply_len,
+                     hdr->module, hdr->method, hdr->req,
+                     args, args_len, NULL, 0);
+    free(args);
+
+    if (!reply) return NULL;
+
+    /* Wrap in a JNI byte array */
+    {
+        jbyteArray ba = (*env)->NewByteArray(env, (jsize)reply_len);
+        if (ba)
+            (*env)->SetByteArrayRegion(env, ba, 0, (jsize)reply_len,
+                                       (const jbyte *)reply);
+        free(reply);
+        return (jobject)ba;
     }
+}
+
+static jobject deviceinfo_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
+{
+    (void)ctx;
+
+    if (hdr->method == 114)
+        return handle_constants(env, hdr);
+
+    /* setTextZoom (1699) and others: no reply needed */
+    return NULL;
+}
+
+void host_deviceinfo_register(void)
+{
+    bridge_register_module(24, deviceinfo_handler, NULL);
 }

@@ -1,0 +1,43 @@
+/*
+ * bridge_modules.c — Module init + reply helper
+ */
+#include "bridge_modules.h"
+#include "bridge_jni.h"
+
+#include <stdlib.h>
+
+jobject bridge_make_reply(JNIEnv *env, const FrameHdr *req,
+                          const uint8_t *args, size_t args_len,
+                          const uint8_t *body, size_t body_len)
+{
+    uint8_t *frame;
+    size_t frame_len;
+    jobject ba;
+
+    wire_build_reply(&frame, &frame_len,
+                     req->module, req->method, req->req,
+                     args, args_len, body, body_len);
+    if (!frame)
+        return NULL;
+
+    ba = (*env)->NewByteArray(env, (jsize)frame_len);
+    if (ba)
+        (*env)->SetByteArrayRegion(env, (jbyteArray)ba, 0, (jsize)frame_len,
+                                   (const jbyte *)frame);
+    free(frame);
+    return ba;
+}
+
+/* Forward declarations for module registration functions */
+extern void host_deviceinfo_register(void);
+extern void host_orientation_register(void);
+extern void host_storage_register(void);
+extern void host_timing_register(void);
+
+void bridge_modules_init(void)
+{
+    host_deviceinfo_register();
+    host_orientation_register();
+    host_storage_register();
+    host_timing_register();
+}

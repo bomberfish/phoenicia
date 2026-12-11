@@ -1,11 +1,11 @@
 /*
  * guest_runtime.c — Guest .so loader and runtime.
  *
- * Entry points (from RegisterNatives / dlsym):
- *   Java_com_discord_nativeapp_bridge_WasmRuntime_nativeCreateLinked
- *   Java_com_discord_nativeapp_bridge_WasmRuntime_nativeStart
- *   Java_com_discord_nativeapp_bridge_WasmRuntime_nativeDispatch
- *   Java_com_discord_nativeapp_bridge_WasmRuntime_nativeDestroy
+ * Entry points (tries leyline_bridge first, then bridge naming):
+ *   Java_com_discord_nativeapp_{leyline_,}bridge_WasmRuntime_nativeCreateLinked
+ *   Java_com_discord_nativeapp_{leyline_,}bridge_WasmRuntime_nativeStart
+ *   Java_com_discord_nativeapp_{leyline_,}bridge_WasmRuntime_nativeDispatch
+ *   Java_com_discord_nativeapp_{leyline_,}bridge_WasmRuntime_nativeDestroy
  *
  * Loading on WP8.1: we use our bionic_loader shim (LoadLibraryExW for
  * the ELF-in-PE wrapper or direct ELF loader). On Linux/macOS dev:
@@ -13,6 +13,7 @@
  */
 #include "guest_runtime.h"
 #include "bridge.h"
+#include "bridge_jni.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,20 @@ typedef jlong    (*fn_create)(JNIEnv *, jclass, jobject);
 typedef jboolean (*fn_start)(JNIEnv *, jclass, jlong);
 typedef jboolean (*fn_dispatch)(JNIEnv *, jclass, jlong, jbyteArray);
 typedef void     (*fn_destroy)(JNIEnv *, jclass, jlong);
+
+/* Try both old (bridge_WasmRuntime) and new (leyline_bridge_WasmRuntime) naming */
+static void *resolve_entry(void *lib, const char *suffix)
+{
+    char buf[256];
+    void *sym;
+    snprintf(buf, sizeof(buf),
+             "Java_com_discord_nativeapp_leyline_bridge_WasmRuntime_%s", suffix);
+    sym = DL_SYM(lib, buf);
+    if (sym) return sym;
+    snprintf(buf, sizeof(buf),
+             "Java_com_discord_nativeapp_bridge_WasmRuntime_%s", suffix);
+    return DL_SYM(lib, buf);
+}
 
 struct GuestRuntime {
     void *lib;
@@ -73,17 +88,12 @@ int guest_runtime_start(GuestRuntime *rt, const char *so_path,
     }
     fprintf(stderr, "[guest] LINK-OK\n");
 
-    /* Resolve entry points */
-    onload      = (fn_onload)DL_SYM(rt->lib,
-        "JNI_OnLoad");
-    create      = (fn_create)DL_SYM(rt->lib,
-        "Java_com_discord_nativeapp_bridge_WasmRuntime_nativeCreateLinked");
-    start       = (fn_start)DL_SYM(rt->lib,
-        "Java_com_discord_nativeapp_bridge_WasmRuntime_nativeStart");
-    rt->dispatch = (fn_dispatch)DL_SYM(rt->lib,
-        "Java_com_discord_nativeapp_bridge_WasmRuntime_nativeDispatch");
-    rt->destroy  = (fn_destroy)DL_SYM(rt->lib,
-        "Java_com_discord_nativeapp_bridge_WasmRuntime_nativeDestroy");
+    /* Resolve entry points (try leyline_bridge naming first, fall back to bridge) */
+    onload       = (fn_onload)DL_SYM(rt->lib, "JNI_OnLoad");
+    create       = (fn_create)resolve_entry(rt->lib, "nativeCreateLinked");
+    start        = (fn_start)resolve_entry(rt->lib, "nativeStart");
+    rt->dispatch = (fn_dispatch)resolve_entry(rt->lib, "nativeDispatch");
+    rt->destroy  = (fn_destroy)resolve_entry(rt->lib, "nativeDestroy");
 
     if (!onload || !create || !start || !rt->dispatch || !rt->destroy) {
         fprintf(stderr, "[guest] LINK-FAIL: entry point missing "
@@ -94,7 +104,7 @@ int guest_runtime_start(GuestRuntime *rt, const char *so_path,
     }
 
     /* JNI_OnLoad */
-    version = onload(phoenix_jni_get_vm(), NULL);
+    version = onload(host_vm(), NULL);
     fprintf(stderr, "[guest] ONLOAD: version=0x%x\n", (unsigned)version);
     if (version < 0) return -1;
 
@@ -102,9 +112,9 @@ int guest_runtime_start(GuestRuntime *rt, const char *so_path,
     bridge_set_apply_sink(apply_sink, apply_sink_ctx);
 
     /* nativeCreateLinked(env, cls, bridge_obj) → jlong handle */
-    rt->handle = create(phoenix_jni_get_env(),
-                        phoenix_jni_runtime_class(),
-                        phoenix_jni_bridge_obj());
+    rt->handle = create(host_env(),
+                        host_runtime_class(),
+                        host_bridge_obj());
     fprintf(stderr, "[guest] CREATE: handle=%ld\n", (long)rt->handle);
     if (!rt->handle) {
         fprintf(stderr, "[guest] HOST-FAIL: null handle\n");
@@ -113,8 +123,8 @@ int guest_runtime_start(GuestRuntime *rt, const char *so_path,
 
     /* nativeStart(env, cls, handle) → bool */
     {
-        jboolean started = start(phoenix_jni_get_env(),
-                                 phoenix_jni_runtime_class(),
+        jboolean started = start(host_env(),
+                                 host_runtime_class(),
                                  rt->handle);
         fprintf(stderr, "[guest] START: %s\n", started ? "ok" : "FAILED");
         if (!started) return -1;
@@ -131,12 +141,12 @@ int guest_runtime_dispatch(GuestRuntime *rt, const uint8_t *frame, size_t len)
 
     if (!rt || !rt->handle || !rt->dispatch) return 0;
 
-    env = phoenix_jni_get_env();
+    env = host_env();
     array = (*env)->NewByteArray(env, (jsize)len);
     if (!array) return 0;
     (*env)->SetByteArrayRegion(env, array, 0, (jsize)len, (const jbyte *)frame);
 
-    accepted = rt->dispatch(env, phoenix_jni_runtime_class(), rt->handle, array);
+    accepted = rt->dispatch(env, host_runtime_class(), rt->handle, array);
     free(array); /* GenArray is heap-allocated */
     return accepted ? 1 : 0;
 }
@@ -151,8 +161,8 @@ void guest_runtime_destroy(GuestRuntime *rt)
 {
     if (!rt) return;
     if (rt->handle && rt->destroy) {
-        rt->destroy(phoenix_jni_get_env(),
-                    phoenix_jni_runtime_class(),
+        rt->destroy(host_env(),
+                    host_runtime_class(),
                     rt->handle);
         rt->handle = 0;
     }
