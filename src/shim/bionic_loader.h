@@ -27,6 +27,9 @@ void *elf_dlsym(elf_soinfo_t *handle, const char *symbol);
 /* Close / unload a library. */
 int elf_dlclose(elf_soinfo_t *handle);
 
+/* Log how often guest ARM-state code had to be recovered (see arm2thumb.h). */
+void elf_a2t_log_stats(void);
+
 /* Return the last error string. */
 const char *elf_dlerror(void);
 

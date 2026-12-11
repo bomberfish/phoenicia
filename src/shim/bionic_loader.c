@@ -5,6 +5,7 @@
  * Target: MSVC (VS2013), ARM/ARM64.
  */
 #include "bionic_loader.h"
+#include "arm2thumb.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -149,6 +150,7 @@ static CRITICAL_SECTION g_loader_lock;
 static char g_error_buf[512];
 
 static void register_guest_libdl(void);
+void elf_a2t_log_stats(void);
 static const char *path_basename(const char *path);
 
 void elf_loader_init(void)
@@ -1122,6 +1124,18 @@ int elf_describe_addr(uintptr_t addr, char *buf, size_t bufsz)
                  (unsigned)(addr - (uintptr_t)g_trap_pool));
         return 1;
     }
+#if defined(_M_ARM)
+    {
+        extern uint32_t elf_a2t_origin(uint32_t addr);
+        uint32_t o = elf_a2t_origin((uint32_t)addr);
+        if (o) {
+            char d[96];
+            elf_describe_addr(o, d, sizeof(d));
+            snprintf(buf, bufsz, "a2t copy of %s", d);
+            return 1;
+        }
+    }
+#endif
     snprintf(buf, bufsz, "%08x", (unsigned)addr);
     return 0;
 }
@@ -1142,8 +1156,193 @@ void *elf_unwind_find_exidx(void *pc, int *pcount)
     return NULL;
 }
 
+
+/* ========================================================================
+ * ARM-state recovery.
+ *
+ * WP8.1 only supports Thumb-2.  Guest ARM (A32) code does execute, but the
+ * first interrupt or page fault taken in ARM state is delivered to us as
+ * STATUS_ILLEGAL_INSTRUCTION with a precise context (measured on a Lumia
+ * 1020: an ARM-state loop dies within ~0.2-0.7 ms), and the kernel cannot
+ * resume ARM state (it forces the T bit).  So the vectored handler below
+ * translates the single interrupted ARM instruction into Thumb-2
+ * (arm2thumb.c), resumes in that copy, and the copy jumps straight back to
+ * the original ARM code at the next instruction.  ARM code therefore runs
+ * natively and pays one exception (~15 us) per interrupt it absorbs.
+ * ======================================================================== */
+#if defined(_M_ARM)
+#define A2T_CHUNK_SIZE (256 * 1024)
+
+static CRITICAL_SECTION g_a2t_lock;
+static volatile LONG    g_a2t_lock_state = 0;   /* 0 none, 1 initialising, 2 ready */
+static uint8_t  *g_a2t_chunk;
+static uint32_t  g_a2t_chunk_used;
+static uint32_t *g_a2t_keys;                    /* open-addressing hash: ARM pc -> snippet */
+static uint32_t *g_a2t_vals;
+static uint32_t  g_a2t_cap, g_a2t_count;
+static volatile LONG g_a2t_redirects, g_a2t_unsupported;
+
+static void a2t_lock(void)
+{
+    if (g_a2t_lock_state != 2) {
+        if (InterlockedCompareExchange(&g_a2t_lock_state, 1, 0) == 0) {
+            InitializeCriticalSectionEx(&g_a2t_lock, 0, 0);
+            InterlockedExchange(&g_a2t_lock_state, 2);
+        } else {
+            while (g_a2t_lock_state != 2) { /* spin: another thread is initialising */ }
+        }
+    }
+    EnterCriticalSection(&g_a2t_lock);
+}
+
+static int a2t_grow(void)
+{
+    uint32_t ncap = g_a2t_cap ? g_a2t_cap * 2 : 8192, i;
+    uint32_t *nk = (uint32_t*)VirtualAlloc(NULL, ncap * 8, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    uint32_t *nv;
+    if (!nk) return 0;
+    nv = nk + ncap;
+    for (i = 0; i < g_a2t_cap; i++) {
+        if (g_a2t_keys[i]) {
+            uint32_t h = (g_a2t_keys[i] >> 2) * 2654435761u & (ncap - 1);
+            while (nk[h]) h = (h + 1) & (ncap - 1);
+            nk[h] = g_a2t_keys[i];
+            nv[h] = g_a2t_vals[i];
+        }
+    }
+    if (g_a2t_keys) VirtualFree(g_a2t_keys, 0, MEM_RELEASE);
+    g_a2t_keys = nk; g_a2t_vals = nv; g_a2t_cap = ncap;
+    return 1;
+}
+
+/* Returns the address of the Thumb-2 copy of the ARM instruction at pc
+ * (0 on failure).  *flags receives the A2T_* flags. */
+static uint32_t a2t_snippet_for(uint32_t pc, int *flags)
+{
+    uint32_t h, res = 0;
+    int fl = 0, n;
+
+    a2t_lock();
+    if (g_a2t_count * 2 >= g_a2t_cap && !a2t_grow()) goto out;
+    h = (pc >> 2) * 2654435761u & (g_a2t_cap - 1);
+    while (g_a2t_keys[h]) {
+        if (g_a2t_keys[h] == pc) {
+            res = g_a2t_vals[h] & ~3u;
+            fl = (int)(g_a2t_vals[h] & 3);
+            goto out;
+        }
+        h = (h + 1) & (g_a2t_cap - 1);
+    }
+    if (!g_a2t_chunk || g_a2t_chunk_used + A2T_MAX_BYTES > A2T_CHUNK_SIZE) {
+        g_a2t_chunk = (uint8_t*)VirtualAlloc(NULL, A2T_CHUNK_SIZE, MEM_COMMIT | MEM_RESERVE,
+                                             PAGE_EXECUTE_READWRITE);
+        g_a2t_chunk_used = 0;
+        if (!g_a2t_chunk) goto out;
+    }
+    res = (uint32_t)(uintptr_t)(g_a2t_chunk + g_a2t_chunk_used);
+    n = a2t_translate_insn(pc, *(const uint32_t*)(uintptr_t)pc, res, (uint8_t*)(uintptr_t)res, &fl);
+    FlushInstructionCache(GetCurrentProcess(), (void*)(uintptr_t)res, n);
+    g_a2t_chunk_used += (uint32_t)n;
+    g_a2t_keys[h] = pc;
+    g_a2t_vals[h] = res | (uint32_t)(fl & 3);    /* snippets are 4-aligned */
+    g_a2t_count++;
+out:
+    LeaveCriticalSection(&g_a2t_lock);
+    if (flags) *flags = fl;
+    return res;
+}
+
+/* Diagnostic: which ARM instruction does a snippet address belong to? */
+static uint32_t a2t_snippet_origin(uint32_t addr)
+{
+    uint32_t i, best = 0, bestv = 0;
+    if (!g_a2t_keys) return 0;
+    for (i = 0; i < g_a2t_cap; i++) {
+        uint32_t v = g_a2t_vals[i] & ~3u;
+        if (g_a2t_keys[i] && v <= addr && addr < v + A2T_MAX_BYTES && v >= bestv) {
+            bestv = v; best = g_a2t_keys[i];
+        }
+    }
+    return best;
+}
+
+static int addr_in_guest_image(uint32_t a);
+
+/* Called first thing from the vectored handler.  Returns 1 if the context
+ * was redirected and execution should continue. */
+static int a2t_try_recover(EXCEPTION_RECORD *er, CONTEXT *c)
+{
+    static volatile LONG s_logged = 0;
+    static uint32_t s_last_unsup_pc = 0;
+    static int s_unsup_repeat = 0;
+    uint32_t pc, w, snip;
+    int fl = 0;
+
+    if (c->Cpsr & 0x20) return 0;                       /* Thumb state: not ours */
+    if (er->ExceptionCode != 0xC000001D) return 0;      /* real faults keep their code */
+    pc = (uint32_t)c->Pc & ~3u;
+    if (!addr_in_guest_image(pc)) return 0;
+    w = *(const uint32_t*)(uintptr_t)pc;
+    if ((w & 0x0FF000F0) == 0x07F000F0) return 0;       /* a genuine UDF (abort/trap) */
+
+    snip = a2t_snippet_for(pc, &fl);
+    if (!snip) return 0;
+    if (fl & A2T_UNSUPPORTED) {
+        /* The copy just re-enters ARM state at the same instruction, which
+           works for interrupts but would loop forever on a page fault. */
+        InterlockedIncrement(&g_a2t_unsupported);
+        if (s_last_unsup_pc == pc) {
+            if (++s_unsup_repeat > 64) return 0;
+        } else {
+            s_last_unsup_pc = pc; s_unsup_repeat = 0;
+        }
+    }
+    InterlockedIncrement(&g_a2t_redirects);
+    if (s_logged < 8 || (fl & A2T_UNSUPPORTED && s_logged < 40)) {
+        char lb[200], d[96];
+        InterlockedIncrement(&s_logged);
+        elf_describe_addr(pc, d, sizeof(d));
+        snprintf(lb, sizeof(lb), "[a2t] ARM-state interrupt at %s (insn %08x)%s -> Thumb copy %08x",
+                 d, (unsigned)w, (fl & A2T_UNSUPPORTED) ? " UNSUPPORTED" : "", (unsigned)snip);
+        host_log(lb);
+    }
+    c->Pc = snip | 1;
+    c->Cpsr = (c->Cpsr | 0x20) & ~0x0600FC00u;          /* Thumb, no IT state */
+    return 1;
+}
+
+uint32_t elf_a2t_origin(uint32_t addr) { return a2t_snippet_origin(addr & ~1u); }
+
+void elf_a2t_log_stats(void)
+{
+    char lb[160];
+    snprintf(lb, sizeof(lb), "[a2t] stats: %d ARM-state recoveries, %u distinct instructions, %d unsupported hits",
+             (int)g_a2t_redirects, (unsigned)g_a2t_count, (int)g_a2t_unsupported);
+    host_log(lb);
+}
+#else
+void elf_a2t_log_stats(void) {}
+#endif
+
 static volatile LONG g_veh_reports = 0;
+#if defined(_M_ARM)
+static volatile LONG g_arm_probe_active;
+#endif
 static const char *g_diag_stage = "idle";
+
+#if defined(_M_ARM)
+static int addr_in_guest_image(uint32_t a)
+{
+    int i;
+    for (i = 0; i < MAX_LOADED; i++) {
+        elf_soinfo_t *l = &g_loaded[i];
+        if (l->base && !l->is_64bit && a >= (uint32_t)(uintptr_t)l->base &&
+            a < (uint32_t)(uintptr_t)l->base + l->size)
+            return 1;
+    }
+    return 0;
+}
+#endif
 
 #if defined(_M_ARM)
 static LONG CALLBACK elf_vectored_handler(EXCEPTION_POINTERS *ep)
@@ -1156,6 +1355,12 @@ static LONG CALLBACK elf_vectored_handler(EXCEPTION_POINTERS *ep)
     int i, found;
     MEMORY_BASIC_INFORMATION mbi;
 
+    /* An interrupt or page fault taken while guest code was in ARM state:
+       continue in a Thumb-2 copy of the interrupted instruction. */
+    if (code == 0xC000001D && !(c->Cpsr & 0x20) && !g_arm_probe_active &&
+        a2t_try_recover(er, c))
+        return EXCEPTION_CONTINUE_EXECUTION;
+
     /* Ignore C++ / WinRT exceptions and debugger chatter; we only care
        about hardware-style faults. */
     if (code == 0xE06D7363 || code == 0x406D1388 || code == 0x40010006 ||
@@ -1163,6 +1368,7 @@ static LONG CALLBACK elf_vectored_handler(EXCEPTION_POINTERS *ep)
         return EXCEPTION_CONTINUE_SEARCH;
     if ((code & 0xF0000000) != 0xC0000000 && (code & 0xF0000000) != 0x80000000)
         return EXCEPTION_CONTINUE_SEARCH;
+    if (g_arm_probe_active) return EXCEPTION_CONTINUE_SEARCH;
     if (InterlockedIncrement(&g_veh_reports) > 6)
         return EXCEPTION_CONTINUE_SEARCH;
 
@@ -1312,6 +1518,194 @@ static int exec_probe(void)
     return g_exec_mode;
 }
 
+
+/* ========================================================================
+ * ARM-mode capability probe (diagnostic).
+ * WP8.1 officially only supports Thumb-2.  Find out empirically what
+ * happens when user code runs in ARM (A32) state: plain execution, long
+ * loops (interrupt survival), page faults, undefined instructions, and
+ * whether an exception taken in ARM state can be resumed.
+ * ======================================================================== */
+#if defined(_M_ARM) && defined(PHOENICIA_ARM_PROBE)
+static int      g_ap_exc;
+static int      g_ap_action;
+static uint32_t g_ap_redirect;
+static int      g_ap_thumb_pc_odd = -1;
+static const char *g_ap_label = "";
+
+static LONG arm_probe_filter(EXCEPTION_POINTERS *ep)
+{
+    EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    CONTEXT *c = ep->ContextRecord;
+    char lb[320];
+
+    if (g_ap_action == 5) {            /* quiet Thumb skip (timing) */
+        c->Pc += 2;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    g_ap_exc++;
+    snprintf(lb, sizeof(lb),
+             "[armprobe] %s: EXC#%d code=%08x addr=%p pc=%08x lr=%08x sp=%08x cpsr=%08x r0=%08x r1=%08x np=%u i0=%08x i1=%08x",
+             g_ap_label, g_ap_exc, (unsigned)er->ExceptionCode, er->ExceptionAddress,
+             (unsigned)c->Pc, (unsigned)c->Lr, (unsigned)c->Sp, (unsigned)c->Cpsr,
+             (unsigned)c->R0, (unsigned)c->R1, (unsigned)er->NumberParameters,
+             er->NumberParameters > 0 ? (unsigned)er->ExceptionInformation[0] : 0,
+             er->NumberParameters > 1 ? (unsigned)er->ExceptionInformation[1] : 0);
+    host_log(lb);
+    if (g_ap_exc > 3) return EXCEPTION_EXECUTE_HANDLER;
+
+    switch (g_ap_action) {
+    case 1:  /* skip one ARM instruction, stay in ARM state */
+        c->Pc = (c->Pc & ~1u) + 4;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    case 2:  /* skip one 16-bit Thumb instruction */
+        g_ap_thumb_pc_odd = (int)(c->Pc & 1);
+        c->Pc += 2;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    case 3:  /* touch the page r0 points at, retry in ARM state */
+        *(volatile uint32_t*)(uintptr_t)c->R0 = 0;
+        c->Pc &= ~1u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    case 4:  /* retry unchanged, pc bit0 cleared */
+        c->Pc &= ~1u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    case 6:  /* redirect to Thumb code */
+        c->Pc = g_ap_redirect | (g_ap_thumb_pc_odd == 1 ? 1u : 0u);
+        c->Cpsr |= 0x20;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    case 7:  /* retry completely unchanged */
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+typedef int (*ap_fn2)(uintptr_t a, uintptr_t b);
+
+static int arm_probe_call(const char *label, int action, uintptr_t fn,
+                          uintptr_t a, uintptr_t b)
+{
+    char lb[200];
+    int r = -1;
+    LARGE_INTEGER t0, t1, fq;
+    g_ap_label = label;
+    g_ap_action = action;
+    g_ap_exc = 0;
+    snprintf(lb, sizeof(lb), "[armprobe] %s: calling %08x(%08x,%08x) action=%d",
+             label, (unsigned)fn, (unsigned)a, (unsigned)b, action);
+    host_log(lb);
+    QueryPerformanceFrequency(&fq);
+    QueryPerformanceCounter(&t0);
+    __try {
+        r = ((ap_fn2)fn)(a, b);
+    } __except (arm_probe_filter(GetExceptionInformation())) {
+        r = -999;
+    }
+    QueryPerformanceCounter(&t1);
+    snprintf(lb, sizeof(lb), "[armprobe] %s: result=%d exceptions=%d time=%u us",
+             label, r, g_ap_exc,
+             (unsigned)((t1.QuadPart - t0.QuadPart) * 1000000 / fq.QuadPart));
+    host_log(lb);
+    return r;
+}
+
+static int __cdecl ap_thumb_callee(int x) { return x + 1; }
+
+static void arm_mode_probe(void)
+{
+    static int s_done = 0;
+    uint32_t *w;
+    uint16_t *h;
+    uint8_t *page, *fresh;
+    int i;
+    char lb[200];
+    LARGE_INTEGER t0, t1, fq;
+
+    if (s_done) return;
+    s_done = 1;
+    page = (uint8_t*)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    fresh = (uint8_t*)VirtualAlloc(NULL, 16 * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!page || !fresh) { host_log("[armprobe] alloc failed"); return; }
+    InterlockedExchange(&g_arm_probe_active, 1);
+    w = (uint32_t*)page;
+    h = (uint16_t*)page;
+
+    /* 0x000 A1: mov r0,#42; bx lr */
+    w[0] = 0xE3A0002A; w[1] = 0xE12FFF1E;
+    /* 0x020 A2: loop r0 times */
+    w[8] = 0xE1A01000; w[9] = 0xE2511001; w[10] = 0x1AFFFFFD;
+    w[11] = 0xE3A0002A; w[12] = 0xE12FFF1E;
+    /* 0x040 A3: str r1,[r0]; mov r0,#42; bx lr */
+    w[16] = 0xE5801000; w[17] = 0xE3A0002A; w[18] = 0xE12FFF1E;
+    /* 0x050 A3b: ldr r1,[r0]; mov r0,#42; bx lr */
+    w[20] = 0xE5901000; w[21] = 0xE3A0002A; w[22] = 0xE12FFF1E;
+    /* 0x060 A4: vmov.i32 q8,#0; mov r0,#42; bx lr */
+    w[24] = 0xF2C00050; w[25] = 0xE3A0002A; w[26] = 0xE12FFF1E;
+    /* 0x070 A5: udf; mov r0,#42; bx lr */
+    w[28] = 0xE7F000F0; w[29] = 0xE3A0002A; w[30] = 0xE12FFF1E;
+    /* 0x080 A6: push {r4,lr}; mov r4,r0; mov r0,r1; blx r4; add r0,r0,#1; pop {r4,pc} */
+    w[32] = 0xE92D4010; w[33] = 0xE1A04000; w[34] = 0xE1A00001;
+    w[35] = 0xE12FFF34; w[36] = 0xE2800001; w[37] = 0xE8BD8010;
+    /* 0x0A0 T0: udf #0xf0; movs r0,#42; bx lr   (Thumb) */
+    h[0x50] = 0xDEF0; h[0x51] = 0x202A; h[0x52] = 0x4770;
+    /* 0x0B0 T1: movs r0,#43; bx lr (Thumb redirect target) */
+    h[0x58] = 0x202B; h[0x59] = 0x4770;
+    /* 0x0C0 A8: dual-mode trap word then mov r0,#42; bx lr (ARM) */
+    w[48] = 0xE7F0DEF0; w[49] = 0xE3A0002A; w[50] = 0xE12FFF1E;
+    FlushInstructionCache(GetCurrentProcess(), page, 4096);
+
+    arm_probe_call("T0 thumb udf skip", 2, (uintptr_t)page + 0xA1, 0, 0);
+    snprintf(lb, sizeof(lb), "[armprobe] thumb exception pc bit0 = %d", g_ap_thumb_pc_odd);
+    host_log(lb);
+
+    /* exception round-trip cost */
+    g_ap_action = 5; g_ap_label = "timing";
+    QueryPerformanceFrequency(&fq);
+    QueryPerformanceCounter(&t0);
+    __try {
+        for (i = 0; i < 200; i++) ((ap_fn2)((uintptr_t)page + 0xA1))(0, 0);
+    } __except (arm_probe_filter(GetExceptionInformation())) { }
+    QueryPerformanceCounter(&t1);
+    snprintf(lb, sizeof(lb), "[armprobe] 200 thumb udf round trips: %u us total",
+             (unsigned)((t1.QuadPart - t0.QuadPart) * 1000000 / fq.QuadPart));
+    host_log(lb);
+
+    arm_probe_call("A1 arm mov/bx", 0, (uintptr_t)page + 0x00, 0, 0);
+    arm_probe_call("A6 arm calls thumb", 0, (uintptr_t)page + 0x80,
+                   (uintptr_t)&ap_thumb_callee, 40);
+    arm_probe_call("A4 arm neon", 0, (uintptr_t)page + 0x60, 0, 0);
+    arm_probe_call("A2 arm loop 1e4", 0, (uintptr_t)page + 0x20, 10000, 0);
+    arm_probe_call("A2 arm loop 1e6", 0, (uintptr_t)page + 0x20, 1000000, 0);
+    arm_probe_call("A2 arm loop 1e8", 0, (uintptr_t)page + 0x20, 100000000, 0);
+    arm_probe_call("A2 arm loop 1e9", 0, (uintptr_t)page + 0x20, 1000000000, 0);
+    arm_probe_call("A2 arm loop 1e9 (retry-on-fault)", 4, (uintptr_t)page + 0x20, 1000000000, 0);
+    arm_probe_call("A3 arm store fresh page", 0, (uintptr_t)page + 0x40,
+                   (uintptr_t)fresh + 0x0000, 0x1234);
+    arm_probe_call("A3 arm store same page again", 0, (uintptr_t)page + 0x40,
+                   (uintptr_t)fresh + 0x0000, 0x1234);
+    arm_probe_call("A3 arm store fresh page, retry unchanged", 4, (uintptr_t)page + 0x40,
+                   (uintptr_t)fresh + 0x2000, 0x1234);
+    arm_probe_call("A3 arm store fresh page, touch+retry", 3, (uintptr_t)page + 0x40,
+                   (uintptr_t)fresh + 0x4000, 0x1234);
+    snprintf(lb, sizeof(lb), "[armprobe] fresh[0]=%08x fresh[0x2000]=%08x fresh[0x4000]=%08x",
+             (unsigned)*(uint32_t*)fresh, (unsigned)*(uint32_t*)(fresh + 0x2000),
+             (unsigned)*(uint32_t*)(fresh + 0x4000));
+    host_log(lb);
+    arm_probe_call("A3b arm load fresh page", 0, (uintptr_t)page + 0x50,
+                   (uintptr_t)fresh + 0x6000, 0);
+    arm_probe_call("A3b arm load fresh page, retry", 4, (uintptr_t)page + 0x50,
+                   (uintptr_t)fresh + 0x8000, 0);
+    arm_probe_call("A5 arm udf skip (stay ARM)", 1, (uintptr_t)page + 0x70, 0, 0);
+    g_ap_redirect = (uint32_t)(uintptr_t)page + 0xB0;
+    arm_probe_call("A7 arm udf -> redirect to thumb", 6, (uintptr_t)page + 0x70, 0, 0);
+    arm_probe_call("A8 dual trap word in ARM -> redirect thumb", 6, (uintptr_t)page + 0xC0, 0, 0);
+    arm_probe_call("A9 dual trap word in Thumb -> redirect thumb", 6, (uintptr_t)page + 0xC1, 0, 0);
+    arm_probe_call("A10 arm null deref", 0, (uintptr_t)page + 0x50, 0x10, 0);
+
+    InterlockedExchange(&g_arm_probe_active, 0);
+    host_log("[armprobe] done");
+}
+#endif
+
 /* Call one guest constructor, with the exception (if any) reported. */
 static int call_guest_init(uintptr_t fn, const char *what)
 {
@@ -1417,6 +1811,9 @@ elf_soinfo_t *elf_dlopen(const char *path, int flags)
     install_crash_handler();
     if (!si->is_64bit) {
         int mode = exec_probe();
+#ifdef PHOENICIA_ARM_PROBE
+        if (mode != 0) arm_mode_probe();
+#endif
         char lb2[200];
         MEMORY_BASIC_INFORMATION mbi;
 
@@ -1482,6 +1879,7 @@ elf_soinfo_t *elf_dlopen(const char *path, int flags)
                 }
             }
             host_log("[elf] init_array done");
+            elf_a2t_log_stats();
         }
     } else {
         if (si->init_func64) {
