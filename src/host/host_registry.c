@@ -65,6 +65,6 @@ int host_registry_dispatch(
         }
     }
     HOST_LOG("stub module=%d method=%d", module_id, method_id);
-    return host_stub_handler(method_id, args_json, body, body_len,
-                             result_json, result_body, result_body_len);
+    return host_stub_handler_ex(module_id, method_id, args_json, body, body_len,
+                                result_json, result_body, result_body_len);
 }

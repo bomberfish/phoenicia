@@ -36,6 +36,7 @@ int host_appstate_handler(int method_id, const char *args_json, const uint8_t *b
 int host_strings_handler(int method_id, const char *args_json, const uint8_t *body, size_t body_len, char **result_json, uint8_t **result_body, size_t *result_body_len);
 int host_uimanager_handler(int method_id, const char *args_json, const uint8_t *body, size_t body_len, char **result_json, uint8_t **result_body, size_t *result_body_len);
 int host_stub_handler(int method_id, const char *args_json, const uint8_t *body, size_t body_len, char **result_json, uint8_t **result_body, size_t *result_body_len);
+int host_stub_handler_ex(int module_id, int method_id, const char *args_json, const uint8_t *body, size_t body_len, char **result_json, uint8_t **result_body, size_t *result_body_len);
 
 /* Module init/shutdown for modules that need it */
 void host_networking_init(void);
