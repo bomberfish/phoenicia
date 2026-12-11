@@ -144,22 +144,22 @@ static jobject handle_get(JNIEnv *env, const FrameHdr *hdr)
     size_t args_len;
     jobject result;
 
-    arena_init(&arena, 4096);
+    wire_arena_init(&arena, 4096);
     if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) != 0) {
-        arena_free(&arena);
+        wire_arena_free(&arena);
         return NULL;
     }
 
-    key_val = wv_obj_field(&decoded, 405);
+    key_val = wv_obj_get(&decoded, 405);
     if (!key_val || key_val->tag != WV_STR) {
-        arena_free(&arena);
+        wire_arena_free(&arena);
         return NULL;
     }
-    key_str = (const char *)key_val->str.data;
-    key_len = key_val->str.len;
+    key_str = (const char *)key_val->v.str.data;
+    key_len = key_val->v.str.len;
 
-    secure_val = wv_obj_field(&decoded, 437);
-    secure = (secure_val && secure_val->tag == WV_BOOL && secure_val->boolean) ? 1 : 0;
+    secure_val = wv_obj_get(&decoded, 437);
+    secure = (secure_val && secure_val->tag == WV_BOOL && secure_val->v.boolean) ? 1 : 0;
 
     STORAGE_LOCK();
     entry = find_entry(key_str, key_len, secure);
@@ -177,7 +177,7 @@ static jobject handle_get(JNIEnv *env, const FrameHdr *hdr)
         result = bridge_make_reply(env, hdr, args, args_len, NULL, 0);
     STORAGE_UNLOCK();
     free(args);
-    arena_free(&arena);
+    wire_arena_free(&arena);
     return result;
 }
 
@@ -191,22 +191,22 @@ static void handle_set_or_remove(const FrameHdr *hdr, int is_set)
     int secure;
     StorageEntry *entry;
 
-    arena_init(&arena, 4096);
+    wire_arena_init(&arena, 4096);
     if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) != 0) {
-        arena_free(&arena);
+        wire_arena_free(&arena);
         return;
     }
 
-    key_val = wv_obj_field(&decoded, 405);
+    key_val = wv_obj_get(&decoded, 405);
     if (!key_val || key_val->tag != WV_STR) {
-        arena_free(&arena);
+        wire_arena_free(&arena);
         return;
     }
-    key_str = (const char *)key_val->str.data;
-    key_len = key_val->str.len;
+    key_str = (const char *)key_val->v.str.data;
+    key_len = key_val->v.str.len;
 
-    secure_val = wv_obj_field(&decoded, 437);
-    secure = (secure_val && secure_val->tag == WV_BOOL && secure_val->boolean) ? 1 : 0;
+    secure_val = wv_obj_get(&decoded, 437);
+    secure = (secure_val && secure_val->tag == WV_BOOL && secure_val->v.boolean) ? 1 : 0;
 
     STORAGE_LOCK();
     entry = find_entry(key_str, key_len, secure);
@@ -222,7 +222,7 @@ static void handle_set_or_remove(const FrameHdr *hdr, int is_set)
         if (!entry) {
             if (g_entry_count >= MAX_ENTRIES) {
                 STORAGE_UNLOCK();
-                arena_free(&arena);
+                wire_arena_free(&arena);
                 return;
             }
             entry = &g_entries[g_entry_count++];
@@ -248,7 +248,7 @@ static void handle_set_or_remove(const FrameHdr *hdr, int is_set)
 
     persist_storage();
     STORAGE_UNLOCK();
-    arena_free(&arena);
+    wire_arena_free(&arena);
 }
 
 static jobject storage_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
