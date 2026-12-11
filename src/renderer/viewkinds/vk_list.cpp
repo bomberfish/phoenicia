@@ -26,7 +26,7 @@ UIElement^ VK_CreateList(view_node_t *node)
     const prop_t *p;
 
     if ((p = view_node_get_prop(node, "padding")))
-        sp->Padding = ThicknessFromRect(&p->value.rect);
+        sp->Margin = ThicknessFromRect(&p->value.rect);
 
     // Realize all children as list items
     for (int i = 0; i < node->child_count; i++) {

@@ -8,9 +8,9 @@
  * stub at the bottom provides no-op implementations.
  */
 
-#ifdef _WIN32
-
 #include "pch.h"
+
+#ifdef _WIN32
 #include "xaml_renderer.h"
 #include "view_tree.h"
 #include "host_input_events.h"
@@ -284,7 +284,7 @@ static UIElement^ make_stub(const ViewNode *node)
 {
     auto tb = ref new TextBlock();
     char label[128];
-    snprintf(label, sizeof(label), "[%s #%d]", node->kind, (int)node->id);
+    _snprintf(label, sizeof(label), "[%s #%d]", node->kind, (int)node->id);
     tb->Text = to_pstr(label);
     tb->FontSize = 10;
     tb->Opacity = 0.5;
@@ -301,19 +301,19 @@ static UIElement^ realize_node(const ViewNode *node)
     viewkind_t vk = viewkind_from_string(node->kind);
 
     switch (vk) {
-    case VK_VIEW:       el = make_view(node); break;
-    case VK_TEXT:        el = make_text(node); break;
-    case VK_STACK:       el = make_stack(node); break;
-    case VK_IMAGE:       el = make_image(node); break;
-    case VK_SCROLL:
-    case VK_HSCROLL:     el = make_scroll(node); break;
-    case VK_NAVIGATOR:   el = make_navigator(node); break;
-    case VK_INPUT:       el = make_input(node); break;
-    case VK_LIST:        el = make_scroll(node); break;
-    case VK_FLOW:        el = make_stack(node); break;
-    case VK_SHEET:
-    case VK_MODAL:       el = make_view(node); break;
-    case VK_SPINNER: {
+    case PVK_VIEW:       el = make_view(node); break;
+    case PVK_TEXT:        el = make_text(node); break;
+    case PVK_STACK:       el = make_stack(node); break;
+    case PVK_IMAGE:       el = make_image(node); break;
+    case PVK_SCROLL:
+    case PVK_HSCROLL:     el = make_scroll(node); break;
+    case PVK_NAVIGATOR:   el = make_navigator(node); break;
+    case PVK_INPUT:       el = make_input(node); break;
+    case PVK_LIST:        el = make_scroll(node); break;
+    case PVK_FLOW:        el = make_stack(node); break;
+    case PVK_SHEET:
+    case PVK_MODAL:       el = make_view(node); break;
+    case PVK_SPINNER: {
         auto pr = ref new ProgressRing();
         pr->IsActive = true;
         el = pr;

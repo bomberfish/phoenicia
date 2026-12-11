@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * Host module: Access (1) + AccessSignIn (1255)
  * Auth state management using binary wire protocol.

@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * host_input_events.c — Host-to-guest UI input event delivery.
  *

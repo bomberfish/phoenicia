@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * bridge_modules.c — Module init + reply helper
  */

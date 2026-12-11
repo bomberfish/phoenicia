@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * view_tree.c — In-memory view tree from Phoenix ops batches.
  *

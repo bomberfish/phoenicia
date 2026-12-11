@@ -38,7 +38,7 @@ UIElement^ VK_CreateStack(view_node_t *node)
     }
 
     if ((p = view_node_get_prop(node, "padding"))) {
-        sp->Padding = ThicknessFromRect(&p->value.rect);
+        sp->Margin = ThicknessFromRect(&p->value.rect);
     }
 
     for (int i = 0; i < node->child_count; i++) {

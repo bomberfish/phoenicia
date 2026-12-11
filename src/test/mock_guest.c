@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * mock_guest.c -- Simulates the Phoenix guest for dev testing.
  *

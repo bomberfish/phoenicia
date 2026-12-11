@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * main.c — Dev-build entry point for Phoenix host.
  * Usage: phoenicia <path-to-liblibdiscord_wasm_host.so>

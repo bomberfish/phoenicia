@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * host_events.c — Host-to-guest event delivery (thread-safe)
  *

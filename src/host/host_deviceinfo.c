@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * Host module: DeviceInfo (24)
  * Returns device constants using binary wire protocol.

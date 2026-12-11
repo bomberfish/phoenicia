@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * text_tui.c — Text-mode renderer for dev builds.
  *

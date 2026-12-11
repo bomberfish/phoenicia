@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * Host module: Crypto (20)
  * Key generation and AES-GCM decryption using binary wire protocol.

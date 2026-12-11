@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * Host module: Networking (43) — Binary wire protocol
  *

@@ -34,20 +34,20 @@ UIElement^ XamlBridge::Realize(view_node_t *node)
     UIElement^ el = nullptr;
 
     switch (node->kind) {
-    case VK_VIEW:       el = VK_CreateView(node); break;
-    case VK_TEXT:        el = VK_CreateText(node); break;
-    case VK_STACK:       el = VK_CreateStack(node); break;
-    case VK_IMAGE:       el = VK_CreateImage(node); break;
-    case VK_LIST:        el = VK_CreateList(node); break;
-    case VK_SCROLL:      el = VK_CreateScroll(node, false); break;
-    case VK_HSCROLL:     el = VK_CreateScroll(node, true); break;
-    case VK_FLOW:        el = VK_CreateFlow(node); break;
-    case VK_NAVIGATOR:   el = VK_CreateNavigator(node); break;
-    case VK_INPUT:       el = VK_CreateInput(node); break;
-    case VK_SHEET:       el = VK_CreateSheet(node); break;
-    case VK_MODAL:       el = VK_CreateModal(node); break;
-    case VK_BANNER:      el = VK_CreateBanner(node); break;
-    case VK_SPINNER:     el = VK_CreateSpinner(node); break;
+    case PVK_VIEW:       el = VK_CreateView(node); break;
+    case PVK_TEXT:        el = VK_CreateText(node); break;
+    case PVK_STACK:       el = VK_CreateStack(node); break;
+    case PVK_IMAGE:       el = VK_CreateImage(node); break;
+    case PVK_LIST:        el = VK_CreateList(node); break;
+    case PVK_SCROLL:      el = VK_CreateScroll(node, false); break;
+    case PVK_HSCROLL:     el = VK_CreateScroll(node, true); break;
+    case PVK_FLOW:        el = VK_CreateFlow(node); break;
+    case PVK_NAVIGATOR:   el = VK_CreateNavigator(node); break;
+    case PVK_INPUT:       el = VK_CreateInput(node); break;
+    case PVK_SHEET:       el = VK_CreateSheet(node); break;
+    case PVK_MODAL:       el = VK_CreateModal(node); break;
+    case PVK_BANNER:      el = VK_CreateBanner(node); break;
+    case PVK_SPINNER:     el = VK_CreateSpinner(node); break;
     default:             el = VK_CreateStub(node); break;
     }
 

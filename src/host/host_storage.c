@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * Host module: Storage (52) — Binary wire protocol
  *

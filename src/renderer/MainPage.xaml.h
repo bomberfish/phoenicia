@@ -1,6 +1,6 @@
 #pragma once
 
-#include "MainPage.g.h"
+#include "src\renderer\MainPage.g.h"
 
 namespace Phoenicia
 {

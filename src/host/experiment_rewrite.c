@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * experiment_rewrite.c — Gateway READY experiment enrollment
  *

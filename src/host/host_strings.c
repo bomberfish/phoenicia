@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * Host module: RnStrings (1403)
  * String resource loading and formatting using binary wire protocol.

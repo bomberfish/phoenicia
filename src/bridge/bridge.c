@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * bridge.c — Phoenix bridge: binary frame dispatch.
  *

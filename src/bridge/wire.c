@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * wire.c — Phoenix binary wire codec implementation.
  * All integers little-endian. Ported from phoenix-qt for C89/MSVC.

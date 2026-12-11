@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 #include "view_node.h"
 #include <stdlib.h>
 #include <string.h>

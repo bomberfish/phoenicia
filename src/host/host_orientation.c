@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * Host module: Orientation (44)
  * Method 170: constants → { supported: false }

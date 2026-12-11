@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * Host module: UIManager (59)
  * Receives batched UI update events using binary wire protocol.

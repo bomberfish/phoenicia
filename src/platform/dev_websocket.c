@@ -1,3 +1,5 @@
+#include "msvc_compat.h"
+#ifndef _WIN32
 /*
  * dev_websocket.c — curl-based WebSocket backend for dev builds
  *
@@ -332,3 +334,5 @@ void dev_websocket_shutdown(void)
     }
     pthread_mutex_unlock(&s_conn_lock);
 }
+
+#endif /* !_WIN32 */

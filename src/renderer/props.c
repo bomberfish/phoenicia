@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 #include "props.h"
 #include <string.h>
 

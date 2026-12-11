@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * guest_runtime.c — Guest .so loader and runtime.
  *

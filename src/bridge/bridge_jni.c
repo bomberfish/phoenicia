@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * bridge_jni.c -- Fake JNI environment for the Phoenix .so
  *

@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * Host module: Database (22)
  * File-backed key-value store using binary wire protocol.
@@ -16,7 +17,9 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#if WINAPI_FAMILY != WINAPI_FAMILY_PHONE_APP
 #include <shlobj.h>
+#endif
 #else
 #include <pthread.h>
 #include <sys/stat.h>
@@ -89,6 +92,9 @@ static void ensure_base_path(void)
     if (s_db_base_path[0]) return;
 #ifdef _WIN32
     {
+#if WINAPI_FAMILY == WINAPI_FAMILY_PHONE_APP
+        strncpy(s_db_base_path, ".\\db", sizeof(s_db_base_path));
+#else
         char app_data[PATH_MAX_LEN];
         if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, app_data))) {
             snprintf(s_db_base_path, sizeof(s_db_base_path),
@@ -96,6 +102,7 @@ static void ensure_base_path(void)
         } else {
             strncpy(s_db_base_path, ".\\db", sizeof(s_db_base_path));
         }
+#endif
         CreateDirectoryA(s_db_base_path, NULL);
     }
 #else

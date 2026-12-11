@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * Host module: WebSocket (63) — Binary wire protocol
  *

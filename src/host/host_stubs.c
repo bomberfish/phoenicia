@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * host_stubs.c — Stub handlers for modules without full implementations.
  * Binary wire protocol. Each stub registers via bridge_register_module().

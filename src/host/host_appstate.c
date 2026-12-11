@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * Host module: AppState (9)
  * App lifecycle and preferences using binary wire protocol.

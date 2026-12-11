@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 // Minimal JSON parser for Phoenix view trees.
 // Day-1 implementation: uses a simple recursive descent parser.
 // Production would use a proper JSON library (cJSON, rapidjson, etc.)
