@@ -1,0 +1,545 @@
+/*
+ * view_tree.c — In-memory view tree from Phoenix ops batches.
+ *
+ * Maintains a hash table of ViewNodes keyed by int32_t id.
+ * Ops are walked via wire_walk_ops() and applied to the tree:
+ *   CREATE(1): insert node with kind, props, children
+ *   UPDATE(2): merge new props into existing node
+ *   CHILDREN(3): replace children list
+ *   DELETE(4): remove node and unlink from all parents
+ *   ROOT(5): set root node id
+ *   FOCUS(6): set focused node id
+ *   REQUESTFRAME(8): signal frame request
+ *   CHILDEDITS(10): splice children (keep/delete/insert)
+ */
+#include "view_tree.h"
+#include "wire.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+/* Hash table size — must be power of 2 */
+#define HT_SIZE 8192
+#define HT_MASK (HT_SIZE - 1)
+
+/* Slot states */
+#define SLOT_EMPTY    0
+#define SLOT_OCCUPIED 1
+#define SLOT_DELETED  2
+
+typedef struct {
+    uint8_t   state;
+    ViewNode  node;
+} HtSlot;
+
+static HtSlot  *s_slots;
+static int32_t  s_root;
+static int32_t  s_focused;
+static int       s_node_count;
+static int       s_frame_requested;
+
+/* ---- Hash table ---- */
+
+static uint32_t hash_id(int32_t id)
+{
+    uint32_t h = (uint32_t)id;
+    h ^= h >> 16;
+    h *= 0x45d9f3b;
+    h ^= h >> 16;
+    return h & HT_MASK;
+}
+
+static HtSlot *ht_find(int32_t id)
+{
+    uint32_t idx = hash_id(id);
+    uint32_t i;
+    for (i = 0; i < HT_SIZE; i++) {
+        HtSlot *s = &s_slots[(idx + i) & HT_MASK];
+        if (s->state == SLOT_EMPTY)
+            return NULL;
+        if (s->state == SLOT_OCCUPIED && s->node.id == id)
+            return s;
+    }
+    return NULL;
+}
+
+static void node_free_props(ViewNode *n)
+{
+    int32_t i;
+    for (i = 0; i < n->prop_count; i++) {
+        if (n->props[i].tag == WV_STR && n->props[i].v.str.data)
+            free(n->props[i].v.str.data);
+    }
+    free(n->props);
+    n->props = NULL;
+    n->prop_count = 0;
+    n->prop_cap = 0;
+}
+
+static void node_free(ViewNode *n)
+{
+    node_free_props(n);
+    free(n->children);
+    n->children = NULL;
+    n->nchildren = 0;
+    n->cap_children = 0;
+}
+
+static HtSlot *ht_insert(int32_t id)
+{
+    uint32_t idx = hash_id(id);
+    uint32_t i;
+    HtSlot *first_deleted = NULL;
+    for (i = 0; i < HT_SIZE; i++) {
+        HtSlot *s = &s_slots[(idx + i) & HT_MASK];
+        if (s->state == SLOT_OCCUPIED && s->node.id == id) {
+            node_free(&s->node);
+            return s;
+        }
+        if (s->state == SLOT_DELETED && !first_deleted)
+            first_deleted = s;
+        if (s->state == SLOT_EMPTY) {
+            HtSlot *target = first_deleted ? first_deleted : s;
+            memset(&target->node, 0, sizeof(target->node));
+            target->state = SLOT_OCCUPIED;
+            target->node.id = id;
+            s_node_count++;
+            return target;
+        }
+    }
+    if (first_deleted) {
+        memset(&first_deleted->node, 0, sizeof(first_deleted->node));
+        first_deleted->state = SLOT_OCCUPIED;
+        first_deleted->node.id = id;
+        s_node_count++;
+        return first_deleted;
+    }
+    return NULL;
+}
+
+static void ht_remove(int32_t id)
+{
+    HtSlot *s = ht_find(id);
+    if (!s)
+        return;
+    node_free(&s->node);
+    s->state = SLOT_DELETED;
+    s_node_count--;
+}
+
+/* ---- Prop deep copy ---- */
+
+static VtProp prop_from_wv(uint16_t key, const Wv *wv)
+{
+    VtProp p;
+    memset(&p, 0, sizeof(p));
+    p.key = key;
+    p.tag = (uint8_t)wv->tag;
+    switch (wv->tag) {
+    case WV_NULL:
+        break;
+    case WV_BOOL:
+        p.v.boolean = wv->v.boolean;
+        break;
+    case WV_I32:
+        p.v.i32 = wv->v.i32;
+        break;
+    case WV_I64:
+        p.v.i64 = wv->v.i64;
+        break;
+    case WV_F64:
+        p.v.f64 = wv->v.f64;
+        break;
+    case WV_STR: {
+        int32_t len = wv->v.str.len;
+        char *copy = (char *)malloc(len + 1);
+        if (copy) {
+            memcpy(copy, wv->v.str.data, len);
+            copy[len] = '\0';
+        }
+        p.v.str.data = copy;
+        p.v.str.len = len;
+        break;
+    }
+    default:
+        /* Complex types (arr, obj, map, rect, words, wpatch) stored as opaque tag only.
+         * We don't deep-copy these for now — the renderer reads simple scalars. */
+        break;
+    }
+    return p;
+}
+
+static void node_set_props(ViewNode *n, const Wv *props)
+{
+    int32_t i;
+    if (!props || props->tag != WV_OBJ)
+        return;
+    node_free_props(n);
+    if (props->v.obj.n == 0)
+        return;
+    n->prop_cap = props->v.obj.n;
+    n->props = (VtProp *)calloc(n->prop_cap, sizeof(VtProp));
+    if (!n->props)
+        return;
+    n->prop_count = props->v.obj.n;
+    for (i = 0; i < props->v.obj.n; i++)
+        n->props[i] = prop_from_wv(props->v.obj.keys[i], &props->v.obj.vals[i]);
+}
+
+static void node_merge_props(ViewNode *n, const Wv *props)
+{
+    int32_t i, j;
+    if (!props || props->tag != WV_OBJ)
+        return;
+    for (i = 0; i < props->v.obj.n; i++) {
+        uint16_t key = props->v.obj.keys[i];
+        int found = 0;
+        for (j = 0; j < n->prop_count; j++) {
+            if (n->props[j].key == key) {
+                if (n->props[j].tag == WV_STR && n->props[j].v.str.data)
+                    free(n->props[j].v.str.data);
+                n->props[j] = prop_from_wv(key, &props->v.obj.vals[i]);
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            if (n->prop_count >= n->prop_cap) {
+                int32_t new_cap = n->prop_cap ? n->prop_cap * 2 : 8;
+                VtProp *new_props = (VtProp *)realloc(n->props, new_cap * sizeof(VtProp));
+                if (!new_props)
+                    continue;
+                n->props = new_props;
+                n->prop_cap = new_cap;
+            }
+            n->props[n->prop_count++] = prop_from_wv(key, &props->v.obj.vals[i]);
+        }
+    }
+}
+
+/* ---- Children management ---- */
+
+static void node_set_children(ViewNode *n, const int32_t *kids, int32_t nkids)
+{
+    free(n->children);
+    n->children = NULL;
+    n->nchildren = 0;
+    n->cap_children = 0;
+    if (nkids <= 0 || !kids)
+        return;
+    n->children = (int32_t *)malloc(nkids * sizeof(int32_t));
+    if (!n->children)
+        return;
+    memcpy(n->children, kids, nkids * sizeof(int32_t));
+    n->nchildren = nkids;
+    n->cap_children = nkids;
+}
+
+static void node_apply_child_edits(ViewNode *n, const OpEdit *edits, int32_t nedits)
+{
+    int32_t *result;
+    int32_t  rcount = 0;
+    int32_t  rcap;
+    int32_t  at = 0;
+    int32_t  i;
+
+    rcap = n->nchildren + 64;
+    result = (int32_t *)malloc(rcap * sizeof(int32_t));
+    if (!result)
+        return;
+
+    for (i = 0; i < nedits; i++) {
+        int32_t keep = edits[i].keep;
+        int32_t del  = edits[i].del;
+        int32_t nins = edits[i].nins;
+
+        if (keep < 0) keep = 0;
+        if (del < 0)  del = 0;
+        if (keep > n->nchildren - at)
+            keep = n->nchildren - at;
+
+        /* grow result if needed */
+        while (rcount + keep + nins > rcap) {
+            rcap *= 2;
+            result = (int32_t *)realloc(result, rcap * sizeof(int32_t));
+            if (!result)
+                return;
+        }
+
+        /* copy kept children */
+        if (keep > 0) {
+            memcpy(result + rcount, n->children + at, keep * sizeof(int32_t));
+            rcount += keep;
+            at += keep;
+        }
+
+        /* skip deleted */
+        if (del > n->nchildren - at)
+            del = n->nchildren - at;
+        at += del;
+
+        /* insert new */
+        if (nins > 0 && edits[i].ins) {
+            memcpy(result + rcount, edits[i].ins, nins * sizeof(int32_t));
+            rcount += nins;
+        }
+    }
+
+    /* copy remaining children after all edits */
+    if (at < n->nchildren) {
+        int32_t remaining = n->nchildren - at;
+        while (rcount + remaining > rcap) {
+            rcap *= 2;
+            result = (int32_t *)realloc(result, rcap * sizeof(int32_t));
+            if (!result)
+                return;
+        }
+        memcpy(result + rcount, n->children + at, remaining * sizeof(int32_t));
+        rcount += remaining;
+    }
+
+    free(n->children);
+    n->children = result;
+    n->nchildren = rcount;
+    n->cap_children = rcap;
+}
+
+/* ---- Detach: remove node and clean up references ---- */
+
+static void detach_node(int32_t id)
+{
+    uint32_t i;
+    ht_remove(id);
+    /* Remove from all children lists (like phoenix-qt) */
+    for (i = 0; i < HT_SIZE; i++) {
+        HtSlot *s = &s_slots[i];
+        int32_t j, w;
+        if (s->state != SLOT_OCCUPIED)
+            continue;
+        w = 0;
+        for (j = 0; j < s->node.nchildren; j++) {
+            if (s->node.children[j] != id)
+                s->node.children[w++] = s->node.children[j];
+        }
+        s->node.nchildren = w;
+    }
+}
+
+/* ---- Op callback ---- */
+
+static void ops_cb(uint8_t op, int32_t id,
+                   const char *kind, size_t kind_len,
+                   const Wv *props,
+                   const int32_t *kids, int32_t nkids,
+                   const OpEdit *edits, int32_t nedits,
+                   void *ctx)
+{
+    HtSlot *slot;
+    (void)ctx;
+
+    switch (op) {
+    case OP_CREATE: {
+        slot = ht_insert(id);
+        if (!slot)
+            return;
+        if (kind && kind_len > 0) {
+            size_t copy_len = kind_len < 63 ? kind_len : 63;
+            memcpy(slot->node.kind, kind, copy_len);
+            slot->node.kind[copy_len] = '\0';
+        }
+        node_set_props(&slot->node, props);
+        node_set_children(&slot->node, kids, nkids);
+        break;
+    }
+    case OP_UPDATE: {
+        slot = ht_find(id);
+        if (!slot)
+            return;
+        node_merge_props(&slot->node, props);
+        break;
+    }
+    case OP_CHILDREN: {
+        slot = ht_find(id);
+        if (!slot)
+            return;
+        node_set_children(&slot->node, kids, nkids);
+        break;
+    }
+    case OP_DELETE: {
+        /* DELETE op: kids list contains ids to remove */
+        int32_t i;
+        for (i = 0; i < nkids; i++)
+            detach_node(kids[i]);
+        break;
+    }
+    case OP_ROOT:
+        s_root = id;
+        break;
+    case OP_FOCUS:
+        s_focused = id;
+        break;
+    case OP_REQUESTFRAME:
+        s_frame_requested = 1;
+        break;
+    case OP_CHILDEDITS: {
+        slot = ht_find(id);
+        if (!slot || nedits <= 0)
+            return;
+        node_apply_child_edits(&slot->node, edits, nedits);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+/* ---- Public API ---- */
+
+void view_tree_init(void)
+{
+    s_slots = (HtSlot *)calloc(HT_SIZE, sizeof(HtSlot));
+    s_root = 0;
+    s_focused = 0;
+    s_node_count = 0;
+    s_frame_requested = 0;
+}
+
+void view_tree_destroy(void)
+{
+    if (s_slots) {
+        uint32_t i;
+        for (i = 0; i < HT_SIZE; i++) {
+            if (s_slots[i].state == SLOT_OCCUPIED)
+                node_free(&s_slots[i].node);
+        }
+        free(s_slots);
+        s_slots = NULL;
+    }
+    s_root = 0;
+    s_focused = 0;
+    s_node_count = 0;
+}
+
+void view_tree_apply_ops(const uint8_t *batch, size_t len)
+{
+    s_frame_requested = 0;
+    wire_walk_ops(batch, len, ops_cb, NULL);
+}
+
+int32_t view_tree_root(void)
+{
+    return s_root;
+}
+
+const ViewNode *view_tree_get(int32_t id)
+{
+    HtSlot *s = ht_find(id);
+    return s ? &s->node : NULL;
+}
+
+const char *view_tree_node_str(const ViewNode *node, uint16_t key)
+{
+    int32_t i;
+    if (!node)
+        return NULL;
+    for (i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == key && node->props[i].tag == WV_STR)
+            return node->props[i].v.str.data;
+    }
+    return NULL;
+}
+
+int view_tree_find_text(int32_t id, char *buf, size_t bufsz)
+{
+    const ViewNode *node;
+    const char *text;
+    size_t len;
+
+    if (!buf || bufsz == 0)
+        return 0;
+    buf[0] = '\0';
+
+    node = view_tree_get(id);
+    if (!node)
+        return 0;
+
+    text = view_tree_node_str(node, PROP_TEXT);
+    if (text) {
+        len = strlen(text);
+        if (len >= bufsz)
+            len = bufsz - 1;
+        memcpy(buf, text, len);
+        buf[len] = '\0';
+        return (int)len;
+    }
+
+    /* Walk children looking for text nodes */
+    {
+        int32_t i;
+        int written = 0;
+        for (i = 0; i < node->nchildren && (size_t)written < bufsz - 1; i++) {
+            int n = view_tree_find_text(node->children[i],
+                                         buf + written,
+                                         bufsz - written);
+            written += n;
+        }
+        return written;
+    }
+}
+
+int view_tree_node_count(void)
+{
+    return s_node_count;
+}
+
+/* ---- Tree dump ---- */
+
+static void dump_node(FILE *out, int32_t id, int depth, int max_depth)
+{
+    const ViewNode *node;
+    const char *text;
+    const char *uri;
+    int i;
+
+    if (depth > max_depth)
+        return;
+
+    node = view_tree_get(id);
+    if (!node)
+        return;
+
+    for (i = 0; i < depth * 2; i++)
+        fputc(' ', out);
+
+    fprintf(out, "%d %s", id, node->kind);
+
+    text = view_tree_node_str(node, PROP_TEXT);
+    if (text) {
+        fprintf(out, " \"%.60s\"", text);
+    }
+
+    uri = view_tree_node_str(node, PROP_URI);
+    if (uri) {
+        fprintf(out, " <%.80s>", uri);
+    }
+
+    fputc('\n', out);
+
+    for (i = 0; i < node->nchildren; i++)
+        dump_node(out, node->children[i], depth + 1, max_depth);
+}
+
+void view_tree_dump(FILE *out)
+{
+    if (!out)
+        out = stderr;
+    if (s_root == 0 || !view_tree_get(s_root)) {
+        fprintf(out, "TREE-EMPTY\n");
+        return;
+    }
+    fprintf(out, "--- View Tree (%d nodes, root=%d) ---\n",
+            s_node_count, s_root);
+    dump_node(out, s_root, 0, 64);
+    fprintf(out, "--- End Tree ---\n");
+}
