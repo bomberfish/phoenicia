@@ -189,32 +189,32 @@ static jobject timing_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
     (void)env;
     (void)ctx;
 
-    arena_init(&arena, 4096);
+    wire_arena_init(&arena, 4096);
     if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) != 0) {
-        arena_free(&arena);
+        wire_arena_free(&arena);
         return NULL;
     }
 
-    id_val = wv_obj_field(&decoded, 417);
+    id_val = wv_obj_get(&decoded, 417);
     if (!id_val || id_val->tag != WV_I32) {
-        arena_free(&arena);
+        wire_arena_free(&arena);
         return NULL;
     }
-    id = id_val->i32;
+    id = id_val->v.i32;
 
     if (hdr->method == 234) {
         clear_timer(id);
     } else if (hdr->method == 235) {
-        delay_val = wv_obj_field(&decoded, 438);
+        delay_val = wv_obj_get(&decoded, 438);
         delay = 0;
         if (delay_val) {
-            if (delay_val->tag == WV_I64) delay = delay_val->i64;
-            else if (delay_val->tag == WV_I32) delay = delay_val->i32;
+            if (delay_val->tag == WV_I64) delay = delay_val->v.i64;
+            else if (delay_val->tag == WV_I32) delay = delay_val->v.i32;
         }
         set_timer(id, delay);
     }
 
-    arena_free(&arena);
+    wire_arena_free(&arena);
     return NULL;
 }
 
