@@ -148,9 +148,6 @@ static UIElement^ make_input(const ViewNode *node)
     bool secure = view_tree_node_bool(node, PROP_SECURE);
     const char *placeholder = view_tree_node_str(node, PROP_PLACEHOLDER);
     const char *value = view_tree_node_str(node, PROP_VALUE);
-    bool enabled = true;
-    if (!view_tree_node_bool(node, PROP_ENABLED))
-        enabled = view_tree_node_bool(node, PROP_ENABLED);
 
     int32_t nid = node->id;
 
