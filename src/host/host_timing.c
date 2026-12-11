@@ -1,74 +1,68 @@
 /*
  * Host module: Timing (57)
- * Timer management via Win32 timer queues.
- * Dispatches @timer:368 events when timers fire.
+ * Timer management — set/clear timers, dispatch @timer events.
  */
 #include "host_common.h"
 #include "host_registry.h"
 #include <stdarg.h>
 
-/* Method IDs */
-#define TIMING_CLEAR 234
-#define TIMING_SET   235
+#define TIMING_CLEAR    234
+#define TIMING_SET      235
 
-#define MAX_TIMERS 256
+#define MAX_TIMERS      256
 
 typedef struct {
     int timer_id;
+    HANDLE hTimer;
     int active;
-    int repeating;
-#ifdef _WIN32
-    HANDLE h_timer;
-#endif
 } timer_entry_t;
 
 static timer_entry_t s_timers[MAX_TIMERS];
-static CRITICAL_SECTION s_timer_lock;
-#ifdef _WIN32
 static HANDLE s_timer_queue = NULL;
-#endif
+static CRITICAL_SECTION s_timing_lock;
+static int s_initialized = 0;
+
+static void CALLBACK timer_callback(PVOID lpParam, BOOLEAN TimerOrWaitFired)
+{
+    int timer_id = (int)(intptr_t)lpParam;
+    char payload[128];
+    (void)TimerOrWaitFired;
+    snprintf(payload, sizeof(payload), "{\"id\":%d}", timer_id);
+    host_fire_event(EVENT_TIMER, payload, NULL, 0);
+}
+
+static timer_entry_t *find_timer(int id)
+{
+    int i;
+    for (i = 0; i < MAX_TIMERS; i++) {
+        if (s_timers[i].active && s_timers[i].timer_id == id)
+            return &s_timers[i];
+    }
+    return NULL;
+}
 
 void host_timing_init(void)
 {
-    InitializeCriticalSection(&s_timer_lock);
+    if (s_initialized) return;
+    InitializeCriticalSectionEx(&s_timing_lock, 0, 0);
     memset(s_timers, 0, sizeof(s_timers));
-#ifdef _WIN32
     s_timer_queue = CreateTimerQueue();
-#endif
+    s_initialized = 1;
 }
 
 void host_timing_shutdown(void)
 {
-#ifdef _WIN32
+    if (!s_initialized) return;
+    EnterCriticalSection(&s_timing_lock);
     if (s_timer_queue) {
         DeleteTimerQueueEx(s_timer_queue, INVALID_HANDLE_VALUE);
         s_timer_queue = NULL;
     }
-#endif
-    DeleteCriticalSection(&s_timer_lock);
+    memset(s_timers, 0, sizeof(s_timers));
+    LeaveCriticalSection(&s_timing_lock);
+    DeleteCriticalSection(&s_timing_lock);
+    s_initialized = 0;
 }
-
-#ifdef _WIN32
-static VOID CALLBACK timer_callback(PVOID param, BOOLEAN fired)
-{
-    timer_entry_t *te = (timer_entry_t *)param;
-    char event_json[128];
-
-    (void)fired;
-    if (!te || !te->active) return;
-
-    snprintf(event_json, sizeof(event_json),
-        "{\"timerId\":%d}", te->timer_id);
-    host_fire_event(EVENT_TIMER, event_json, NULL, 0);
-
-    if (!te->repeating) {
-        EnterCriticalSection(&s_timer_lock);
-        te->active = 0;
-        te->h_timer = NULL;
-        LeaveCriticalSection(&s_timer_lock);
-    }
-}
-#endif
 
 int host_timing_handler(int method_id, const char *args_json,
                         const uint8_t *body, size_t body_len,
@@ -80,82 +74,54 @@ int host_timing_handler(int method_id, const char *args_json,
 
     switch (method_id) {
     case TIMING_SET: {
-        int timer_id = json_get_int(args_json, "id", -1);
-        int delay_ms = json_get_int(args_json, "delay", 0);
+        int id = json_get_int(args_json, "id", -1);
+        int delay = json_get_int(args_json, "delay", 0);
         int repeat = json_get_bool(args_json, "repeat", 0);
-        timer_entry_t *te = NULL;
         int i;
+        DWORD period;
 
-        HOST_LOG("Timing.set id=%d delay=%d repeat=%d", timer_id, delay_ms, repeat);
-
-        EnterCriticalSection(&s_timer_lock);
-        /* Reuse slot if same timer_id, or find empty */
-        for (i = 0; i < MAX_TIMERS; i++) {
-            if (s_timers[i].active && s_timers[i].timer_id == timer_id) {
-                /* Cancel existing timer with same ID */
-#ifdef _WIN32
-                if (s_timers[i].h_timer) {
-                    DeleteTimerQueueTimer(s_timer_queue, s_timers[i].h_timer, NULL);
-                    s_timers[i].h_timer = NULL;
-                }
-#endif
-                te = &s_timers[i];
-                break;
-            }
-        }
-        if (!te) {
-            for (i = 0; i < MAX_TIMERS; i++) {
-                if (!s_timers[i].active) {
-                    te = &s_timers[i];
-                    break;
-                }
-            }
-        }
-
-        if (!te) {
-            LeaveCriticalSection(&s_timer_lock);
-            *result_json = json_result("{\"error\":\"too_many_timers\"}");
+        HOST_LOG("Timing.set id=%d delay=%d repeat=%d", id, delay, repeat);
+        if (id < 0 || delay < 0) {
+            *result_json = json_result("{\"error\":\"invalid_args\"}");
             return -1;
         }
 
-        te->timer_id = timer_id;
-        te->active = 1;
-        te->repeating = repeat;
+        period = repeat ? (DWORD)delay : 0;
 
-#ifdef _WIN32
-        if (s_timer_queue) {
-            DWORD period = repeat ? (DWORD)delay_ms : 0;
-            CreateTimerQueueTimer(&te->h_timer, s_timer_queue,
-                timer_callback, te, (DWORD)delay_ms, period,
-                WT_EXECUTEDEFAULT);
-        }
-#endif
-        LeaveCriticalSection(&s_timer_lock);
-
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    }
-    case TIMING_CLEAR: {
-        int timer_id = json_get_int(args_json, "id", -1);
-        int i;
-
-        HOST_LOG("Timing.clear id=%d", timer_id);
-
-        EnterCriticalSection(&s_timer_lock);
+        EnterCriticalSection(&s_timing_lock);
         for (i = 0; i < MAX_TIMERS; i++) {
-            if (s_timers[i].active && s_timers[i].timer_id == timer_id) {
-#ifdef _WIN32
-                if (s_timers[i].h_timer) {
-                    DeleteTimerQueueTimer(s_timer_queue, s_timers[i].h_timer, NULL);
-                    s_timers[i].h_timer = NULL;
-                }
-#endif
-                s_timers[i].active = 0;
-                break;
+            if (!s_timers[i].active) {
+                s_timers[i].timer_id = id;
+                s_timers[i].active = 1;
+                CreateTimerQueueTimer(
+                    &s_timers[i].hTimer,
+                    s_timer_queue,
+                    timer_callback,
+                    (PVOID)(intptr_t)id,
+                    (DWORD)delay,
+                    period,
+                    WT_EXECUTEDEFAULT);
+                LeaveCriticalSection(&s_timing_lock);
+                *result_json = json_result("{\"ok\":true}");
+                return 0;
             }
         }
-        LeaveCriticalSection(&s_timer_lock);
-
+        LeaveCriticalSection(&s_timing_lock);
+        *result_json = json_result("{\"error\":\"timer_table_full\"}");
+        return -1;
+    }
+    case TIMING_CLEAR: {
+        int id = json_get_int(args_json, "id", -1);
+        timer_entry_t *t;
+        HOST_LOG("Timing.clear id=%d", id);
+        EnterCriticalSection(&s_timing_lock);
+        t = find_timer(id);
+        if (t) {
+            DeleteTimerQueueTimer(s_timer_queue, t->hTimer, NULL);
+            t->active = 0;
+            t->hTimer = NULL;
+        }
+        LeaveCriticalSection(&s_timing_lock);
         *result_json = json_result("{\"ok\":true}");
         return 0;
     }

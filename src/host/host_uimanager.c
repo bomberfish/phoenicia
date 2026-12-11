@@ -1,42 +1,31 @@
 /*
  * Host module: UIManager (59)
- * Receives batched UI update events from the Phoenix Rust core.
- * This is the main UI update path — the core sends ViewKind tree diffs here.
- *
- * The UIManager receives serialized view tree operations (create, update,
- * delete nodes) and forwards them to the XAML renderer. For day-1 PoC,
- * we parse the batch and pass it to the renderer callback.
+ * Receives batched UI update events from the Rust core and forwards to renderer.
  */
 #include "host_common.h"
 #include "host_registry.h"
 #include <stdarg.h>
 
-/* Method IDs */
-#define UI_BATCH_EVENTS 238
-#define UI_WARM_UP      1428
+#define UIMANAGER_BATCH_EVENTS  238
+#define UIMANAGER_WARM_UP       1428
 
-/*
- * Callback for UI updates — set by the renderer layer.
- * The renderer implements this to receive view tree diffs.
- *
- * batch_json: JSON array of operations like:
- *   [{"op":"create","id":1,"kind":"view","props":{...},"parent":0,"index":0},
- *    {"op":"update","id":1,"props":{"text":"hello"}},
- *    {"op":"delete","id":1}]
- *
- * body may contain binary data (e.g. images) referenced by the batch.
- */
-typedef void (*ui_batch_callback_t)(
-    const char *batch_json,
-    const uint8_t *body,
-    size_t body_len
-);
+typedef void (*ui_update_callback_t)(const char *json, int json_len,
+                                     const uint8_t *body, size_t body_len);
 
-static ui_batch_callback_t s_ui_callback = NULL;
+static ui_update_callback_t s_ui_callback = NULL;
+static CRITICAL_SECTION s_ui_lock;
+static int s_initialized = 0;
+static int s_batch_count = 0;
 
-void host_uimanager_set_callback(ui_batch_callback_t cb)
+void host_uimanager_set_callback(ui_update_callback_t cb)
 {
+    if (!s_initialized) {
+        InitializeCriticalSectionEx(&s_ui_lock, 0, 0);
+        s_initialized = 1;
+    }
+    EnterCriticalSection(&s_ui_lock);
     s_ui_callback = cb;
+    LeaveCriticalSection(&s_ui_lock);
 }
 
 int host_uimanager_handler(int method_id, const char *args_json,
@@ -48,25 +37,32 @@ int host_uimanager_handler(int method_id, const char *args_json,
     *result_body_len = 0;
 
     switch (method_id) {
-    case UI_BATCH_EVENTS: {
-        HOST_LOG("UIManager.batchEvents len=%zu",
-                 args_json ? strlen(args_json) : 0);
+    case UIMANAGER_BATCH_EVENTS: {
+        int args_len;
+        s_batch_count++;
+        HOST_LOG("UIManager.batchEvents #%d argsLen=%d bodyLen=%zu",
+                 s_batch_count,
+                 args_json ? (int)strlen(args_json) : 0,
+                 body_len);
 
-        if (s_ui_callback && args_json) {
-            s_ui_callback(args_json, body, body_len);
+        args_len = args_json ? (int)strlen(args_json) : 0;
+
+        if (s_initialized) {
+            EnterCriticalSection(&s_ui_lock);
+            if (s_ui_callback) {
+                s_ui_callback(args_json, args_len, body, body_len);
+            }
+            LeaveCriticalSection(&s_ui_lock);
         }
 
-        /* Fire @batch event to acknowledge */
         host_fire_event(EVENT_BATCH, "{\"ok\":true}", NULL, 0);
-
         *result_json = json_result("{\"ok\":true}");
         return 0;
     }
-    case UI_WARM_UP: {
+    case UIMANAGER_WARM_UP:
         HOST_LOG("UIManager.warmUp (no-op)");
         *result_json = json_result("{\"ok\":true}");
         return 0;
-    }
     default:
         *result_json = json_result(
             "{\"error\":\"unknown_method\",\"module\":59,\"method\":%d}",
