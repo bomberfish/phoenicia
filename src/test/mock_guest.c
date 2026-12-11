@@ -8,6 +8,7 @@
 #include "bridge.h"
 #include "bridge_jni.h"
 #include "wire.h"
+#include "host_input_events.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -587,8 +588,14 @@ int mock_guest_run_chat(void (*apply_ops)(const uint8_t *, size_t, void *),
     apply_ops(ops.buf, ops.len, ctx);
     ops_free(&ops);
 
-    /* Simulate user typing credentials and pressing Log In.
-     * The real guest sends a Networking.request to Discord's auth endpoint;
+    /* Simulate user typing email and password, then pressing Log In.
+     * These view events would come from the XAML renderer on WP8.1. */
+    fprintf(stderr, "\n[mock] Simulating user input...\n");
+    host_input_text_change(204, "user@example.com", 16);
+    host_input_text_change(205, "hunter2", 7);
+    host_press(206);
+
+    /* The real guest sends a Networking.request to Discord's auth endpoint;
      * host_networking handles it via libcurl (or mock returns a canned reply). */
     fprintf(stderr, "\n[mock] Simulating login POST...\n");
     make_networking_request_args(1, "POST",
