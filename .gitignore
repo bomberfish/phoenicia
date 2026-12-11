@@ -8,3 +8,6 @@ apk-armeabi/
 phoenicia
 *.o
 tools/patch_experiment
+
+HANDOFF.md
+HANDOFF2_BRIEF.md
