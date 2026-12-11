@@ -13,7 +13,8 @@ int main(int argc, char **argv)
 
     if (argc < 2) {
         fprintf(stderr, "Usage: %s <path-to-host.so>\n", argv[0]);
-        fprintf(stderr, "       %s --mock\n", argv[0]);
+        fprintf(stderr, "       %s --mock          (login flow)\n", argv[0]);
+        fprintf(stderr, "       %s --mock-chat     (full chat flow)\n", argv[0]);
         return 1;
     }
     so_path = argv[1];

@@ -178,6 +178,40 @@ static void ops_create_text(OpsBuf *b, int32_t id, const char *kind,
     ops_wire_str(b, text);
 }
 
+/* Create a TextInput node with a placeholder string prop.
+ * If secure is non-zero, also sets the secure(448) bool prop. */
+static void ops_create_input(OpsBuf *b, int32_t id,
+                             const char *placeholder, int secure)
+{
+    const char *kind = "TextInput";
+    size_t klen = strlen(kind);
+    ops_u8(b, OP_CREATE);
+    ops_i32(b, id);
+    ops_u16(b, (uint16_t)klen);
+    ops_bytes(b, (const uint8_t *)kind, klen);
+    ops_u16(b, secure ? 2 : 1); /* prop count */
+    ops_u16(b, 357);            /* placeholder key */
+    ops_wire_str(b, placeholder);
+    if (secure) {
+        ops_u16(b, 448);        /* secure key */
+        ops_wire_bool(b, 1);
+    }
+}
+
+/* Create a View node with pressable=true. */
+static void ops_create_pressable(OpsBuf *b, int32_t id)
+{
+    const char *kind = "View";
+    size_t klen = strlen(kind);
+    ops_u8(b, OP_CREATE);
+    ops_i32(b, id);
+    ops_u16(b, (uint16_t)klen);
+    ops_bytes(b, (const uint8_t *)kind, klen);
+    ops_u16(b, 1);    /* 1 prop */
+    ops_u16(b, 385);  /* pressable key */
+    ops_wire_bool(b, 1);
+}
+
 /* OP_CHILDREN: op(3), id(i32), nkids(i32), kid_ids(i32[]) */
 static void ops_children(OpsBuf *b, int32_t id,
                          const int32_t *kids, int32_t nkids)
@@ -408,14 +442,110 @@ static void build_chat_tree(OpsBuf *ops)
     ops_root(ops, 1);
 }
 
-int mock_guest_run(void (*apply_ops)(const uint8_t *, size_t, void *), void *ctx)
+/*
+ * mock_guest_run_login -- Exercises the login flow only.
+ *
+ * Makes the same initial invocations the real guest does on cold start
+ * (HostRules.signInRequired, DeviceInfo, Storage.get("token")),
+ * then builds an ops batch for the Discord login screen and stops.
+ */
+int mock_guest_run_login(void (*apply_ops)(const uint8_t *, size_t, void *),
+                         void *ctx)
+{
+    uint8_t *args;
+    size_t args_len;
+    OpsBuf ops;
+
+    fprintf(stderr, "\n[mock] === Mock guest starting (login flow) ===\n\n");
+
+    /* 1. HostRules.signInRequired (mod=1183, meth=1634)
+     *    Real guest checks this first; reply is false (no forced sign-in). */
+    make_empty_args(&args, &args_len);
+    mock_invoke("HostRules.signInRequired", 1183, 1634, 1, args, args_len);
+    free(args);
+
+    /* 2. DeviceInfo.constants (mod=24, meth=114) */
+    make_empty_args(&args, &args_len);
+    mock_invoke("DeviceInfo.constants", 24, 114, 2, args, args_len);
+    free(args);
+
+    /* 3. Storage.get("token") (mod=52, meth=214)
+     *    Reply is "not found" -> triggers login UI. */
+    make_storage_get_args("token", &args, &args_len);
+    mock_invoke("Storage.get(token)", 52, 214, 3, args, args_len);
+    free(args);
+
+    /* 4. Build ops batch for the Discord login screen.
+     *
+     * Tree structure:
+     *   1 View (root container)
+     *   +-- 2 Text "Welcome back!"
+     *   +-- 3 Text "Log in to continue"
+     *   +-- 4 TextInput (email, placeholder="Email")
+     *   +-- 5 TextInput (password, placeholder="Password", secure=true)
+     *   +-- 6 View (login button, pressable=true)
+     *   |   +-- 7 Text "Log In"
+     */
+    fprintf(stderr, "\n[mock] Building ops batch (login screen)...\n");
+    ops_init(&ops);
+
+    ops_create_empty(&ops, 1, "View");
+    ops_create_text(&ops, 2, "Text", "Welcome back!");
+    ops_create_text(&ops, 3, "Text", "Log in to continue");
+    ops_create_input(&ops, 4, "Email", 0);
+    ops_create_input(&ops, 5, "Password", 1);
+    ops_create_pressable(&ops, 6);
+    ops_create_text(&ops, 7, "Text", "Log In");
+
+    {
+        int32_t root_kids[] = {2, 3, 4, 5, 6};
+        int32_t btn_kids[] = {7};
+
+        ops_children(&ops, 1, root_kids, 5);
+        ops_children(&ops, 6, btn_kids, 1);
+    }
+
+    ops_root(&ops, 1);
+
+    /* Deliver the ops batch */
+    fprintf(stderr, "[mock] Sending ops batch (%zu bytes, version=%d)\n",
+            ops.len, ops.buf[0]);
+    apply_ops(ops.buf, ops.len, ctx);
+    ops_free(&ops);
+
+    fprintf(stderr, "\n[mock] Login view tree:\n");
+    fprintf(stderr, "  1 View (root)\n");
+    fprintf(stderr, "  +-- 2 Text \"Welcome back!\"\n");
+    fprintf(stderr, "  +-- 3 Text \"Log in to continue\"\n");
+    fprintf(stderr, "  +-- 4 TextInput [placeholder=\"Email\"]\n");
+    fprintf(stderr, "  +-- 5 TextInput [placeholder=\"Password\", secure]\n");
+    fprintf(stderr, "  +-- 6 View [pressable] (login button)\n");
+    fprintf(stderr, "      +-- 7 Text \"Log In\"\n");
+    fprintf(stderr, "\n[mock] NOTE: host would deliver text-input and press\n"
+                    "[mock]       events to continue the login flow.\n");
+
+    fprintf(stderr, "\n[mock] === Mock guest finished (login flow) ===\n\n");
+    return 0;
+}
+
+/* ================================================================== */
+
+/*
+ * mock_guest_run_chat -- Full login-to-chat mock scenario.
+ *
+ * Runs bootstrap queries, displays the login screen, simulates
+ * credential entry and auth, then transitions to the chat view.
+ * Accessible via --mock-chat.
+ */
+int mock_guest_run_chat(void (*apply_ops)(const uint8_t *, size_t, void *),
+                        void *ctx)
 {
     uint8_t *args;
     size_t args_len;
     OpsBuf ops;
     int32_t req_id = 1;
 
-    fprintf(stderr, "\n[mock] === Mock guest starting ===\n\n");
+    fprintf(stderr, "\n[mock] === Mock guest starting (chat flow) ===\n\n");
 
     /* ---- Phase 1: Bootstrap queries ---- */
 
@@ -471,7 +601,7 @@ int mock_guest_run(void (*apply_ops)(const uint8_t *, size_t, void *), void *ctx
     mock_invoke("Storage.set(token)", 52, 217, req_id++, args, args_len);
     free(args);
 
-    /* AccessSignIn.login — tell host we have a token */
+    /* AccessSignIn.login -- tell host we have a token */
     {
         WireWriter w;
         ww_init(&w);
@@ -516,4 +646,12 @@ int mock_guest_run(void (*apply_ops)(const uint8_t *, size_t, void *), void *ctx
     fprintf(stderr, "\n[mock] === Mock guest finished (req_id=%d) ===\n\n",
             req_id);
     return 0;
+}
+
+/* ================================================================== */
+
+/* Default mock entry point: runs the login flow. */
+int mock_guest_run(void (*apply_ops)(const uint8_t *, size_t, void *), void *ctx)
+{
+    return mock_guest_run_login(apply_ops, ctx);
 }

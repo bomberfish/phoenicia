@@ -211,15 +211,18 @@ int phoenix_host_main(const char *so_path)
 {
     GuestRuntime *rt;
     int mock_mode = (so_path && strcmp(so_path, "--mock") == 0);
+    int mock_chat = (so_path && strcmp(so_path, "--mock-chat") == 0);
 
-    if (!mock_mode && (!so_path || !so_path[0])) {
+    if (!mock_mode && !mock_chat && (!so_path || !so_path[0])) {
         fprintf(stderr, "[host] ERROR: no .so path\n");
         return -1;
     }
 
     fprintf(stderr, "[host] --- Phoenix host starting ---\n");
     if (mock_mode)
-        fprintf(stderr, "[host] mode: MOCK GUEST\n");
+        fprintf(stderr, "[host] mode: MOCK GUEST (login)\n");
+    else if (mock_chat)
+        fprintf(stderr, "[host] mode: MOCK GUEST (chat)\n");
     else
         fprintf(stderr, "[host] guest library: %s\n", so_path);
 
@@ -245,9 +248,12 @@ int phoenix_host_main(const char *so_path)
     /* 4. Set up ops delivery */
     bridge_set_apply_sink(apply_ops_sink, NULL);
 
-    if (mock_mode) {
+    if (mock_mode || mock_chat) {
         /* Run mock guest (no .so, no tick loop) */
-        mock_guest_run(apply_ops_sink, NULL);
+        if (mock_chat)
+            mock_guest_run_chat(apply_ops_sink, NULL);
+        else
+            mock_guest_run_login(apply_ops_sink, NULL);
         fprintf(stderr, "\n[host] View tree after mock:\n");
         view_tree_dump(stderr);
         fprintf(stderr, "\n");
