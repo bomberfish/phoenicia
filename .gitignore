@@ -2,4 +2,6 @@
 lib/*.so
 *.apk
 phoenix-qt-ref/
+phoenix-patcher-ref/
 sunbird-ref/
+apk-armeabi/
