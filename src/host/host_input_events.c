@@ -25,6 +25,7 @@
 #include "host_input_events.h"
 #include "host_events.h"
 #include "wire.h"
+#include "../renderer/view_tree.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -134,6 +135,18 @@ void host_input_text_change(int32_t node_id, const char *text, size_t len)
     uint8_t *pbuf;
     size_t plen;
     int count;
+    const ViewNode *node = view_tree_get(node_id);
+
+    if (!node) {
+        fprintf(stderr, "[input] WARNING: changeText node %d not found\n",
+                (int)node_id);
+        return;
+    }
+    if (strcmp(node->kind, "input") != 0) {
+        fprintf(stderr, "[input] WARNING: changeText node %d is '%s', not 'input'\n",
+                (int)node_id, node->kind);
+        return;
+    }
 
     count = next_event_count(node_id);
 
@@ -165,6 +178,13 @@ void host_input_submit(int32_t node_id)
     WireWriter payload;
     uint8_t *pbuf;
     size_t plen;
+    const ViewNode *node = view_tree_get(node_id);
+
+    if (!node) {
+        fprintf(stderr, "[input] WARNING: submit node %d not found\n",
+                (int)node_id);
+        return;
+    }
 
     ww_init(&payload);
     ww_object(&payload, 0);    /* empty object — no fields */
@@ -189,6 +209,13 @@ void host_press(int32_t node_id)
     WireWriter payload;
     uint8_t *pbuf;
     size_t plen;
+    const ViewNode *node = view_tree_get(node_id);
+
+    if (!node) {
+        fprintf(stderr, "[input] WARNING: press node %d not found\n",
+                (int)node_id);
+        return;
+    }
 
     ww_init(&payload);
     ww_object(&payload, 0);    /* empty object — no fields */

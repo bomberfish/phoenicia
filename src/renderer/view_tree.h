@@ -21,6 +21,7 @@ extern "C" {
 #define PROP_ENABLED    175
 #define PROP_FONT_SIZE  207
 #define PROP_FORCE_VALUE 209
+#define PROP_ON         320
 #define PROP_PLACEHOLDER 354
 #define PROP_PRESSABLE  382
 #define PROP_SECURE     445

@@ -9,6 +9,7 @@
 #include "bridge_jni.h"
 #include "wire.h"
 #include "host_input_events.h"
+#include "host_events.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -184,17 +185,17 @@ static void ops_create_text(OpsBuf *b, int32_t id, const char *kind,
 static void ops_create_input(OpsBuf *b, int32_t id,
                              const char *placeholder, int secure)
 {
-    const char *kind = "TextInput";
+    const char *kind = "input";
     size_t klen = strlen(kind);
     ops_u8(b, OP_CREATE);
     ops_i32(b, id);
     ops_u16(b, (uint16_t)klen);
     ops_bytes(b, (const uint8_t *)kind, klen);
     ops_u16(b, secure ? 2 : 1); /* prop count */
-    ops_u16(b, 357);            /* placeholder key */
+    ops_u16(b, 354);            /* placeholder key */
     ops_wire_str(b, placeholder);
     if (secure) {
-        ops_u16(b, 448);        /* secure key */
+        ops_u16(b, 445);        /* secure key */
         ops_wire_bool(b, 1);
     }
 }
@@ -202,14 +203,14 @@ static void ops_create_input(OpsBuf *b, int32_t id,
 /* Create a View node with pressable=true. */
 static void ops_create_pressable(OpsBuf *b, int32_t id)
 {
-    const char *kind = "View";
+    const char *kind = "view";
     size_t klen = strlen(kind);
     ops_u8(b, OP_CREATE);
     ops_i32(b, id);
     ops_u16(b, (uint16_t)klen);
     ops_bytes(b, (const uint8_t *)kind, klen);
     ops_u16(b, 1);    /* 1 prop */
-    ops_u16(b, 385);  /* pressable key */
+    ops_u16(b, 382);  /* pressable key */
     ops_wire_bool(b, 1);
 }
 
@@ -490,13 +491,13 @@ int mock_guest_run_login(void (*apply_ops)(const uint8_t *, size_t, void *),
     fprintf(stderr, "\n[mock] Building ops batch (login screen)...\n");
     ops_init(&ops);
 
-    ops_create_empty(&ops, 1, "View");
-    ops_create_text(&ops, 2, "Text", "Welcome back!");
-    ops_create_text(&ops, 3, "Text", "Log in to continue");
+    ops_create_empty(&ops, 1, "view");
+    ops_create_text(&ops, 2, "text", "Welcome back!");
+    ops_create_text(&ops, 3, "text", "Log in to continue");
     ops_create_input(&ops, 4, "Email", 0);
     ops_create_input(&ops, 5, "Password", 1);
     ops_create_pressable(&ops, 6);
-    ops_create_text(&ops, 7, "Text", "Log In");
+    ops_create_text(&ops, 7, "text", "Log In");
 
     {
         int32_t root_kids[] = {2, 3, 4, 5, 6};
@@ -522,8 +523,24 @@ int mock_guest_run_login(void (*apply_ops)(const uint8_t *, size_t, void *),
     fprintf(stderr, "  +-- 5 TextInput [placeholder=\"Password\", secure]\n");
     fprintf(stderr, "  +-- 6 View [pressable] (login button)\n");
     fprintf(stderr, "      +-- 7 Text \"Log In\"\n");
-    fprintf(stderr, "\n[mock] NOTE: host would deliver text-input and press\n"
-                    "[mock]       events to continue the login flow.\n");
+    /* 5. Simulate user input: type email, type password, press Log In.
+     *    These enqueue view event frames via host_input_events, then
+     *    host_events_drain() delivers them on the main thread. */
+    fprintf(stderr, "\n[mock] Simulating user input...\n");
+
+    fprintf(stderr, "[mock] Typing email: user@example.com\n");
+    host_input_text_change(4, "user@example.com", 16);
+    host_events_drain();
+
+    fprintf(stderr, "[mock] Typing password: ********\n");
+    host_input_text_change(5, "hunter2", 7);
+    host_events_drain();
+
+    fprintf(stderr, "[mock] Pressing Log In button\n");
+    host_press(6);
+    host_events_drain();
+
+    fprintf(stderr, "[mock] Input events delivered successfully.\n");
 
     fprintf(stderr, "\n[mock] === Mock guest finished (login flow) ===\n\n");
     return 0;
