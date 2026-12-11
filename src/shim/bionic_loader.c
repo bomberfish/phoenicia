@@ -683,11 +683,22 @@ static int load_elf32(elf_soinfo_t *si, const uint8_t *file_data, size_t file_si
 
     /* Apply Android packed relocations (APS2 format) */
     if (android_rel_addr && android_rel_sz) {
-        const uint8_t *packed = (const uint8_t*)(android_rel_addr + base_off);
+        const uint8_t *packed_src = (const uint8_t*)(android_rel_addr + base_off);
         snprintf(lb, sizeof(lb), "[elf32] applying ANDROID_REL (%u bytes packed)",
                  (unsigned)android_rel_sz);
         host_log(lb);
-        if (apply_android_rel(si, packed, android_rel_sz, min_vaddr, 0) != 0) {
+        /* Copy packed data to a separate buffer: apply_one_reloc writes into
+           the loaded image, which overlaps the packed relocation section.
+           Without this copy the decoder corrupts its own input stream. */
+        uint8_t *packed_copy = (uint8_t*)malloc(android_rel_sz);
+        if (!packed_copy) {
+            host_log("[elf32] ANDROID_REL malloc failed");
+            return -1;
+        }
+        memcpy(packed_copy, packed_src, android_rel_sz);
+        int rc = apply_android_rel(si, packed_copy, android_rel_sz, min_vaddr, 0);
+        free(packed_copy);
+        if (rc != 0) {
             host_log("[elf32] ANDROID_REL failed");
             return -1;
         }
