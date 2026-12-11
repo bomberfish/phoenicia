@@ -79,9 +79,52 @@ echo "==> Saved to $LOCAL_OUT/$APPX_NAME"
 ls -lh "$LOCAL_OUT/$APPX_NAME"
 
 # Step 4: Deploy to phone (requires USB forwarded to VM)
+#
+# Reinstalling wipes the app's LocalFolder (login token, storage, db), and
+# /update fails with 0x81030137, so the app data is snapshotted before the
+# install and restored after it. The snapshot stays on the VM in
+# $STATE_DIR; it holds the auth token, so it is never copied to the Mac.
+# The IP-over-USB link drops often, so phone commands are retried.
+ISETOOL='"C:\Program Files (x86)\Microsoft SDKs\Windows Phone\v8.1\Tools\IsolatedStorageExplorerTool\ISETool.exe"'
+PRODUCT_ID="a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+STATE_DIR='C:\phoenicia_state'
+STATE_TMP='C:\phoenicia_state_tmp'
+
+phone() {
+    local out i
+    for i in 1 2 3 4 5 6 7 8; do
+        out=$(ssh "$VM_HOST" "$1" 2>&1 | tr -d '\r')
+        if echo "$out" | grep -q '^Done'; then return 0; fi
+        echo "    (attempt $i: $(echo "$out" | grep -m1 Error))" >&2
+        sleep 8
+    done
+    echo "$out" >&2
+    return 1
+}
+
 if [ "$DEPLOY" -eq 1 ]; then
-    echo "==> Deploying to phone via AppDeployCmd..."
-    ssh "$VM_HOST" "\"C:\\Program Files (x86)\\Microsoft SDKs\\Windows Phone\\v8.1\\Tools\\AppDeploy\\AppDeployCmd.exe\" /installlaunch \"C:\\phoenicia\\AppPackages\\WPDiscord\\WPDiscord_1.0.0.0_ARM_Debug_Test\\$APPX_NAME\" /targetdevice:de 2>&1"
+    echo "==> Saving app data from phone..."
+    ssh "$VM_HOST" "rmdir /s /q $STATE_TMP 2>NUL & mkdir $STATE_TMP" >/dev/null
+    if phone "$ISETOOL ts de $PRODUCT_ID $STATE_TMP" &&
+       ssh "$VM_HOST" "if exist $STATE_TMP\\IsolatedStore\\phoenicia_kv.dat (echo yes)" | grep -q yes; then
+        ssh "$VM_HOST" "rmdir /s /q $STATE_DIR 2>NUL & move $STATE_TMP $STATE_DIR" >/dev/null
+        echo "    saved to $STATE_DIR"
+    else
+        echo "    nothing saved (app not installed or no data); keeping previous $STATE_DIR"
+    fi
+    # Logs are regenerated each run; don't push stale ones back.
+    ssh "$VM_HOST" "del /q $STATE_DIR\\IsolatedStore\\*.txt 2>NUL" >/dev/null || true
+
+    echo "==> Installing on phone..."
+    phone "$APPDEPLOY /install \"C:\\phoenicia\\AppPackages\\WPDiscord\\WPDiscord_1.0.0.0_ARM_Debug_Test\\$APPX_NAME\" /targetdevice:de"
+
+    if ssh "$VM_HOST" "if exist $STATE_DIR\\IsolatedStore\\phoenicia_kv.dat (echo yes)" | grep -q yes; then
+        echo "==> Restoring app data..."
+        phone "$ISETOOL rs de $PRODUCT_ID $STATE_DIR\\IsolatedStore"
+    fi
+
+    echo "==> Launching..."
+    phone "$APPDEPLOY /launch $PRODUCT_ID /targetdevice:de"
     echo "==> Deploy complete."
 fi
 
