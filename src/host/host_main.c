@@ -5,13 +5,13 @@
  * fires initial lifecycle events, and runs the tick loop until shutdown.
  */
 #include "host_main.h"
-#include "../bridge/bridge.h"
-#include "../bridge/bridge_jni.h"
-#include "../bridge/bridge_modules.h"
-#include "../bridge/wire.h"
+#include "bridge.h"
+#include "bridge_jni.h"
+#include "bridge_modules.h"
+#include "wire.h"
 #include "guest_runtime.h"
 #include "host_events.h"
-#include "../renderer/view_tree.h"
+#include "view_tree.h"
 
 #ifndef _WIN32
 #include "dev_websocket.h"
