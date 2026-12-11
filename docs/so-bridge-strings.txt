@@ -1,0 +1,43 @@
+=== libapp.so Key Exports (ld_* = libdiscord API entry points) ===
+ld_abi_version
+ld_alloc
+ld_app_init
+ld_built_commit
+ld_event
+ld_free
+ld_motion_jni
+ld_product_calls
+ld_start
+ld_stop
+
+=== libapp.so Internal Entry Points ===
+__libdiscord_app_event
+__libdiscord_app_start
+__libdiscord_app_stop
+libdiscord_domain_hooks
+
+=== Media Engine Exports (dme_*) ===
+dme_compiled_dave_protocol_version
+dme_mobile_host_abi_version
+dme_mobile_host_start
+dme_mobile_host_state
+dme_mobile_host_stop
+dme_mobile_host_configure
+dme_mobile_host_create
+dme_mobile_host_destroy
+dme_mobile_host_connect
+(+ ~60 more dme_ functions - see libapp-exports-full.txt)
+
+=== JNI Exports ===
+JNI_OnLoad
+JNI_OnUnload
+Java_com_discord_media_MobileMediaHost_native* (~55 methods)
+Java_com_discord_media_VideoTiles_native* (~19 methods)
+Java_com_discord_media_audio_route_NativeAudioRoute_native* (~22 methods)
+Java_com_discord_media_projection_ProjectionBridge_native* (5 methods)
+
+=== Architecture Note ===
+This APK (versionCode 359201) only ships arm64-v8a.
+No armeabi-v7a (arm32) build found.
+This is a BLOCKER for the Lumia 1020 which runs ARMv7 (WP8.1).
+The brief's versionCode 356207 schema should still apply - the ld_* API is stable.

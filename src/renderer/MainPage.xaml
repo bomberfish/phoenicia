@@ -1,0 +1,26 @@
+<Page
+    x:Class="WPDiscord.MainPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:WPDiscord"
+    Background="#313338">
+
+    <!-- Root container for the Phoenix view tree -->
+    <Grid x:Name="RootContainer">
+        <!-- The renderer populates this dynamically from ViewKind trees -->
+
+        <!-- Loading overlay shown until Phoenix engine initializes -->
+        <Grid x:Name="LoadingOverlay" Background="#313338">
+            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                <ProgressRing x:Name="LoadingRing" IsActive="True"
+                              Width="48" Height="48"
+                              Foreground="#5865F2" />
+                <TextBlock Text="Loading Discord..."
+                           Foreground="#B5BAC1"
+                           FontSize="16"
+                           Margin="0,16,0,0"
+                           HorizontalAlignment="Center" />
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Page>

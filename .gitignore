@@ -1,0 +1,3 @@
+# Large binary files - track only analysis docs
+lib/*.so
+*.apk
