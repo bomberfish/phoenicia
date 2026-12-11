@@ -445,10 +445,8 @@ extern "C" void xaml_renderer_init(void *root_panel)
     s_elements.clear();
 }
 
-extern "C" void xaml_renderer_update(void)
+static void do_render(void)
 {
-    if (!s_root_panel) return;
-
     int32_t root_id = view_tree_root();
     if (root_id == 0) return;
 
@@ -461,6 +459,23 @@ extern "C" void xaml_renderer_update(void)
     UIElement^ root_el = realize_node(root);
     if (root_el)
         s_root_panel->Children->Append(root_el);
+}
+
+extern "C" void xaml_renderer_update(void)
+{
+    if (!s_root_panel) return;
+
+    /* Must dispatch to UI thread since XAML controls are thread-affinitive */
+    auto dispatcher = s_root_panel->Dispatcher;
+    if (dispatcher->HasThreadAccess) {
+        do_render();
+    } else {
+        dispatcher->RunAsync(
+            Windows::UI::Core::CoreDispatcherPriority::Normal,
+            ref new Windows::UI::Core::DispatchedHandler([]() {
+                do_render();
+            }));
+    }
 }
 
 extern "C" void xaml_renderer_shutdown(void)
