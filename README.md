@@ -164,8 +164,8 @@ WPDiscord.vcxproj  VS2013 project for WP8.1
 
 ## Status
 
-Working end-to-end in mock mode: bootstrap, AccessSignIn negotiation, login screen rendering, user input delivery, HTTP auth, token storage, and chat view transition. The dev build runs on macOS; the WP8.1 build has not yet been tested on the target device.
+Working end-to-end in mock mode: bootstrap, AccessSignIn negotiation, login screen rendering, user input delivery, HTTP auth, token storage, and chat view transition. The WP8.1 build deploys and runs on the Lumia 1020: the ELF loader successfully loads both .so files and applies all 231,230+ packed relocations. Init functions are partially executing; ARM-mode code compatibility is under active development.
 
-## License
+## Licence
 
-Not yet decided.
+MIT. See [LICENCE](LICENCE).
