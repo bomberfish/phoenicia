@@ -23,6 +23,7 @@
 
 #include "mock_guest.h"
 #include "text_tui.h"
+#include "bionic_symbols.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -223,6 +224,16 @@ static void run_tick_loop(GuestRuntime *rt)
 /* Entry point                                                         */
 /* ------------------------------------------------------------------ */
 
+void host_log(const char *msg)
+{
+    char path[512];
+    FILE *f;
+    snprintf(path, sizeof(path), "%s\\host_log.txt", g_data_path);
+    f = fopen(path, "a");
+    if (f) { fprintf(f, "%s\n", msg); fclose(f); }
+    fprintf(stderr, "%s\n", msg);
+}
+
 int phoenix_host_main(const char *so_path)
 {
     GuestRuntime *rt;
@@ -233,6 +244,13 @@ int phoenix_host_main(const char *so_path)
         fprintf(stderr, "[host] ERROR: no .so path\n");
         return -1;
     }
+
+    host_log("[host] --- Phoenix host starting ---");
+
+    /* Initialize the bionic shim (locks, fd table, symbol tables, ELF loader) */
+    host_log("[host] calling bionic_shim_init");
+    bionic_shim_init();
+    host_log("[host] bionic_shim_init OK");
 
     fprintf(stderr, "[host] --- Phoenix host starting ---\n");
     if (mock_mode)
@@ -255,22 +273,27 @@ int phoenix_host_main(const char *so_path)
     }
 
     /* 1. Initialize view tree and bridge frame dispatcher */
+    host_log("[host] calling view_tree_init");
     view_tree_init();
+    host_log("[host] calling bridge_init");
     bridge_init();
-    fprintf(stderr, "[host] bridge_init OK\n");
+    host_log("[host] bridge_init OK");
 
     /* 2. Initialize JNI shim (vtable, env, vm, bridge object) */
+    host_log("[host] calling jni_shim_init");
     jni_shim_init();
-    fprintf(stderr, "[host] jni_shim_init OK\n");
+    host_log("[host] jni_shim_init OK");
 
     /* 3. Register all host module handlers */
+    host_log("[host] calling bridge_modules_init");
     bridge_modules_init();
-    fprintf(stderr, "[host] bridge_modules_init OK\n");
+    host_log("[host] bridge_modules_init OK");
 
     /* 3b. Initialize platform backends */
 #ifdef _WIN32
+    host_log("[host] calling wp_websocket_init");
     wp_websocket_init();
-    fprintf(stderr, "[host] wp_websocket_init OK\n");
+    host_log("[host] wp_websocket_init OK");
 #else
     dev_websocket_init();
     fprintf(stderr, "[host] dev_websocket_init OK\n");
@@ -295,19 +318,22 @@ int phoenix_host_main(const char *so_path)
     }
 
     /* 5. Create guest runtime */
+    host_log("[host] calling guest_runtime_create");
     rt = guest_runtime_create();
     if (!rt) {
-        fprintf(stderr, "[host] ERROR: guest_runtime_create failed\n");
+        host_log("[host] ERROR: guest_runtime_create failed");
         return -1;
     }
+    host_log("[host] guest_runtime_create OK");
 
     /* 6. Connect event delivery to guest */
     host_events_set_runtime(rt);
-    fprintf(stderr, "[host] host_events_set_runtime OK\n");
+    host_log("[host] host_events_set_runtime OK");
 
     /* 7. Load .so, run JNI_OnLoad, nativeCreateLinked, nativeStart */
+    host_log("[host] calling guest_runtime_start");
     if (guest_runtime_start(rt, so_path, apply_ops_sink, NULL) != 0) {
-        fprintf(stderr, "[host] ERROR: guest_runtime_start failed\n");
+        host_log("[host] ERROR: guest_runtime_start failed");
         guest_runtime_destroy(rt);
         return -1;
     }

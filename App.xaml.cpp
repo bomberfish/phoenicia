@@ -11,13 +11,43 @@ using namespace Windows::Foundation;
 using namespace Windows::UI::Xaml;
 using namespace Windows::UI::Xaml::Controls;
 
+static void write_crash_log(const char *msg)
+{
+    auto folder = Windows::Storage::ApplicationData::Current->LocalFolder;
+    auto path = folder->Path + "\\crash_log.txt";
+    char pathBuf[512];
+    size_t len = 0;
+    wcstombs_s(&len, pathBuf, sizeof(pathBuf), path->Data(), _TRUNCATE);
+    FILE *f = fopen(pathBuf, "a");
+    if (f) { fprintf(f, "%s\n", msg); fclose(f); }
+}
+
 App::App()
 {
+    UnhandledException += ref new UnhandledExceptionEventHandler(
+        [](Object^ sender, UnhandledExceptionEventArgs^ e) {
+            auto folder = Windows::Storage::ApplicationData::Current->LocalFolder;
+            auto path = folder->Path + "\\crash_log.txt";
+            char pathBuf[512];
+            size_t len = 0;
+            wcstombs_s(&len, pathBuf, sizeof(pathBuf), path->Data(), _TRUNCATE);
+            FILE *f = fopen(pathBuf, "a");
+            if (f) {
+                char msgBuf[1024];
+                wcstombs_s(&len, msgBuf, sizeof(msgBuf),
+                           e->Message->Data(), _TRUNCATE);
+                fprintf(f, "UNHANDLED: hr=0x%08x msg=%s\n",
+                        (unsigned)e->Exception.Value, msgBuf);
+                fclose(f);
+            }
+        });
     Suspending += ref new SuspendingEventHandler(this, &App::OnSuspending);
 }
 
 void App::OnLaunched(LaunchActivatedEventArgs^ e)
 {
+    write_crash_log("OnLaunched enter");
+
     auto rootFrame = dynamic_cast<Frame^>(Window::Current->Content);
 
     if (rootFrame == nullptr)
@@ -26,12 +56,17 @@ void App::OnLaunched(LaunchActivatedEventArgs^ e)
         Window::Current->Content = rootFrame;
     }
 
+    write_crash_log("OnLaunched: frame created");
+
     if (rootFrame->Content == nullptr)
     {
         rootFrame->Navigate(MainPage::typeid, e->Arguments);
     }
 
+    write_crash_log("OnLaunched: navigate done");
+
     Window::Current->Activate();
+    write_crash_log("OnLaunched: activated");
 
     /* Resolve writable LocalFolder path for storage/database persistence */
     {
@@ -44,11 +79,26 @@ void App::OnLaunched(LaunchActivatedEventArgs^ e)
         phoenix_host_set_data_path(pathBuf);
     }
 
-    Windows::System::Threading::ThreadPool::RunAsync(
-        ref new Windows::System::Threading::WorkItemHandler(
-            [](IAsyncAction^ action) {
-                phoenix_host_main("Assets\\liblibdiscord_wasm_host.so");
-            }));
+    write_crash_log("OnLaunched: data path set, launching host thread");
+
+    /* Build absolute path to the .so — WP8.1 cwd is NOT the package dir */
+    Platform::String^ installPath = Windows::ApplicationModel::Package::Current->InstalledLocation->Path;
+    Platform::String^ soFullPath = installPath + "\\Assets\\liblibdiscord_wasm_host.so";
+    {
+        char soPathBuf[512];
+        size_t solen = 0;
+        wcstombs_s(&solen, soPathBuf, sizeof(soPathBuf), soFullPath->Data(), _TRUNCATE);
+
+        /* Copy to static buffer so the lambda can capture it */
+        static char s_so_path[512];
+        strncpy(s_so_path, soPathBuf, sizeof(s_so_path) - 1);
+
+        Windows::System::Threading::ThreadPool::RunAsync(
+            ref new Windows::System::Threading::WorkItemHandler(
+                [](IAsyncAction^ action) {
+                    phoenix_host_main(s_so_path);
+                }));
+    }
 }
 
 void App::OnSuspending(Object^ sender, SuspendingEventArgs^ e)

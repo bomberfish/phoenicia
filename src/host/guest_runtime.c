@@ -23,6 +23,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern void host_log(const char *msg);
+
 /* Platform-specific dynamic loader */
 #ifdef _WIN32
 #include <windows.h>
@@ -107,17 +109,17 @@ int guest_runtime_start(GuestRuntime *rt, const char *so_path,
 
     if (!rt || !so_path) return -1;
 
-    /*
-     * Step 1: Load liblibdiscord_wasm_host.so — this has all WasmRuntime
-     * entry points (nativeCreateLinked/Start/Dispatch/Destroy).
-     */
-    fprintf(stderr, "[guest] loading host lib: %s\n", so_path);
+    {
+        char logbuf[600];
+        snprintf(logbuf, sizeof(logbuf), "[guest] loading host lib: %s", so_path);
+        host_log(logbuf);
+    }
     rt->host_lib = DL_OPEN(so_path);
     if (!rt->host_lib) {
-        fprintf(stderr, "[guest] LINK-FAIL (host): %s\n", DL_ERROR());
+        host_log("[guest] LINK-FAIL (host): load failed");
         return -1;
     }
-    fprintf(stderr, "[guest] host LINK-OK\n");
+    host_log("[guest] host LINK-OK");
 
     /* Resolve WasmRuntime entry points from the host lib */
     create       = (fn_create)resolve_entry(rt->host_lib, "nativeCreateLinked");
@@ -126,13 +128,15 @@ int guest_runtime_start(GuestRuntime *rt, const char *so_path,
     rt->destroy  = (fn_destroy)resolve_entry(rt->host_lib, "nativeDestroy");
 
     if (!create || !start || !rt->dispatch || !rt->destroy) {
-        fprintf(stderr, "[guest] LINK-FAIL: WasmRuntime entry missing "
-                "(create=%p start=%p dispatch=%p destroy=%p)\n",
-                (void*)create, (void*)start,
-                (void*)rt->dispatch, (void*)rt->destroy);
+        char logbuf[256];
+        snprintf(logbuf, sizeof(logbuf),
+                 "[guest] LINK-FAIL: entry missing c=%p s=%p d=%p D=%p",
+                 (void*)create, (void*)start,
+                 (void*)rt->dispatch, (void*)rt->destroy);
+        host_log(logbuf);
         return -1;
     }
-    fprintf(stderr, "[guest] WasmRuntime symbols resolved\n");
+    host_log("[guest] WasmRuntime symbols resolved");
 
     /*
      * Step 2: Resolve JNI_OnLoad. Try the host lib first; if not there,
@@ -141,46 +145,59 @@ int guest_runtime_start(GuestRuntime *rt, const char *so_path,
     onload = (fn_onload)DL_SYM(rt->host_lib, "JNI_OnLoad");
     if (!onload) {
         derive_app_path(so_path, app_path, sizeof(app_path));
-        fprintf(stderr, "[guest] JNI_OnLoad not in host lib, loading app: %s\n",
-                app_path);
+        {
+            char logbuf[600];
+            snprintf(logbuf, sizeof(logbuf),
+                     "[guest] JNI_OnLoad not in host, loading app: %s", app_path);
+            host_log(logbuf);
+        }
         rt->app_lib = DL_OPEN(app_path);
         if (!rt->app_lib) {
-            fprintf(stderr, "[guest] LINK-FAIL (app): %s\n", DL_ERROR());
+            host_log("[guest] LINK-FAIL (app): load failed");
             return -1;
         }
-        fprintf(stderr, "[guest] app LINK-OK\n");
+        host_log("[guest] app LINK-OK");
         onload = (fn_onload)DL_SYM(rt->app_lib, "JNI_OnLoad");
     }
 
     if (!onload) {
-        fprintf(stderr, "[guest] LINK-FAIL: JNI_OnLoad not found in either lib\n");
+        host_log("[guest] LINK-FAIL: JNI_OnLoad not found in either lib");
         return -1;
     }
 
-    /* JNI_OnLoad */
+    host_log("[guest] calling JNI_OnLoad");
     version = onload(host_vm(), NULL);
-    fprintf(stderr, "[guest] ONLOAD: version=0x%x\n", (unsigned)version);
+    {
+        char logbuf[128];
+        snprintf(logbuf, sizeof(logbuf), "[guest] ONLOAD: version=0x%x", (unsigned)version);
+        host_log(logbuf);
+    }
     if (version < 0) return -1;
 
     /* Hook up the apply-ops sink (renderer) before creating */
     bridge_set_apply_sink(apply_sink, apply_sink_ctx);
 
     /* nativeCreateLinked(env, cls, bridge_obj) → jlong handle */
+    host_log("[guest] calling nativeCreateLinked");
     rt->handle = create(host_env(),
                         host_runtime_class(),
                         host_bridge_obj());
-    fprintf(stderr, "[guest] CREATE: handle=%ld\n", (long)rt->handle);
+    {
+        char logbuf[128];
+        snprintf(logbuf, sizeof(logbuf), "[guest] CREATE: handle=%ld", (long)rt->handle);
+        host_log(logbuf);
+    }
     if (!rt->handle) {
-        fprintf(stderr, "[guest] HOST-FAIL: null handle\n");
+        host_log("[guest] HOST-FAIL: null handle");
         return -1;
     }
 
-    /* nativeStart(env, cls, handle) → bool */
+    host_log("[guest] calling nativeStart");
     {
         jboolean started = start(host_env(),
                                  host_runtime_class(),
                                  rt->handle);
-        fprintf(stderr, "[guest] START: %s\n", started ? "ok" : "FAILED");
+        host_log(started ? "[guest] START: ok" : "[guest] START: FAILED");
         if (!started) return -1;
     }
 

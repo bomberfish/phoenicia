@@ -787,7 +787,42 @@ void *elf_dlsym(elf_soinfo_t *handle, const char *symbol)
                 }
             }
         }
-        /* Fallback: brute-force (need nchain from hash) */
+
+        /* GNU hash lookup for 32-bit ELFs (most modern Android .so only have GNU hash) */
+        if (handle->gnu_hash) {
+            uint32_t *gh = handle->gnu_hash;
+            uint32_t nbuckets   = gh[0];
+            uint32_t symoffset  = gh[1];
+            uint32_t bloom_size = gh[2];
+            /* uint32_t bloom_shift = gh[3]; — skip bloom filter, just use buckets */
+            uint32_t *bloom  = &gh[4];
+            uint32_t *buckets = (uint32_t*)((uint8_t*)bloom + bloom_size * sizeof(uint32_t));
+            uint32_t *chains  = &buckets[nbuckets];
+
+            /* GNU hash function */
+            uint32_t h = 5381;
+            const char *p = symbol;
+            while (*p) h = h * 33 + (unsigned char)*p++;
+
+            uint32_t idx = buckets[h % nbuckets];
+            if (idx >= symoffset) {
+                uint32_t *chain_entry = &chains[idx - symoffset];
+                for (;;) {
+                    uint32_t chain_val = *chain_entry;
+                    if ((chain_val | 1) == (h | 1)) {
+                        Elf32_Sym *s = &handle->symtab32[idx];
+                        if (s->st_shndx != SHN_UNDEF &&
+                            strcmp(handle->strtab + s->st_name, symbol) == 0) {
+                            return (void*)((uintptr_t)handle->base + s->st_value);
+                        }
+                    }
+                    if (chain_val & 1) break;
+                    ++chain_entry;
+                    ++idx;
+                }
+            }
+        }
+
         return NULL;
     } else {
         /* 64-bit symbol lookup */
