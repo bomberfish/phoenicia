@@ -15,16 +15,22 @@
 extern "C" {
 #endif
 
-/* Known prop keys (from phoenix-qt guest_schema.h) */
+/* Prop keys: 0-indexed into guest_prop_names.inc (verified with extract script) */
+#define PROP_BACKGROUND  90
+#define PROP_COLOR      129
+#define PROP_ENABLED    175
+#define PROP_FONT_SIZE  207
+#define PROP_FORCE_VALUE 209
+#define PROP_PLACEHOLDER 354
+#define PROP_PRESSABLE  382
+#define PROP_SECURE     445
+#define PROP_SRC        471
 #define PROP_TEXT       499
-#define PROP_URI        460
-#define PROP_ENABLED    612
-#define PROP_ON         617
+#define PROP_TEXT_INPUT_STATE 505
+#define PROP_URI        542
+#define PROP_VALUE      543
 #define PROP_PRESS      614
-#define PROP_COLOR      497
-#define PROP_BG_COLOR    79
-#define PROP_FONT_SIZE  165
-#define PROP_PLACEHOLDER 489
+#define PROP_SUBMIT     628
 
 /* Forward decl of Wv from wire.h */
 struct Wv;
@@ -71,6 +77,9 @@ const ViewNode *view_tree_get(int32_t id);
 
 /* Get a string property value from a node. Returns NULL if not found. */
 const char *view_tree_node_str(const ViewNode *node, uint16_t key);
+
+/* Get a boolean property value from a node. Returns 0 if not found or false. */
+int view_tree_node_bool(const ViewNode *node, uint16_t key);
 
 /* Extract text content (prop 499) from a node. Returns bytes written. */
 int view_tree_find_text(int32_t id, char *buf, size_t bufsz);

@@ -10,30 +10,28 @@
 #include <stdio.h>
 #include <string.h>
 
-/* ViewKind categories for display */
+/* ViewKind categories — Phoenix uses lowercase kind strings */
 static int is_text_kind(const char *kind)
 {
-    return strcmp(kind, "Text") == 0
-        || strcmp(kind, "RawText") == 0;
+    return strcmp(kind, "text") == 0
+        || strcmp(kind, "markup") == 0;
 }
 
 static int is_input_kind(const char *kind)
 {
-    return strcmp(kind, "TextInput") == 0
-        || strcmp(kind, "SearchInput") == 0;
+    return strcmp(kind, "input") == 0;
 }
 
 static int is_image_kind(const char *kind)
 {
-    return strcmp(kind, "Image") == 0
-        || strcmp(kind, "FastImage") == 0;
+    return strcmp(kind, "image") == 0;
 }
 
 static int is_scroll_kind(const char *kind)
 {
-    return strcmp(kind, "ScrollView") == 0
-        || strcmp(kind, "FlatList") == 0
-        || strcmp(kind, "SectionList") == 0;
+    return strcmp(kind, "scroll") == 0
+        || strcmp(kind, "hscroll") == 0
+        || strcmp(kind, "list") == 0;
 }
 
 /* Render a single node at given depth. Returns count of text nodes printed. */
@@ -55,6 +53,8 @@ static int render_node(int32_t id, int depth, int max_depth)
 
     text = view_tree_node_str(node, PROP_TEXT);
     uri = view_tree_node_str(node, PROP_URI);
+    if (!uri)
+        uri = view_tree_node_str(node, PROP_SRC);
     placeholder = view_tree_node_str(node, PROP_PLACEHOLDER);
 
     if (is_text_kind(node->kind) && text) {
@@ -65,12 +65,20 @@ static int render_node(int32_t id, int depth, int max_depth)
     } else if (is_input_kind(node->kind)) {
         for (i = 0; i < depth; i++)
             fputs("  ", stdout);
-        if (text && text[0])
-            printf("[%s]\n", text);
-        else if (placeholder && placeholder[0])
-            printf("[%s]\n", placeholder);
-        else
-            printf("[...]\n");
+        {
+            const char *val = view_tree_node_str(node, PROP_VALUE);
+            int is_secure = view_tree_node_bool(node, PROP_SECURE);
+            if (val && val[0]) {
+                if (is_secure)
+                    printf("[****]\n");
+                else
+                    printf("[%s]\n", val);
+            } else if (placeholder && placeholder[0]) {
+                printf("[%s]\n", placeholder);
+            } else {
+                printf("[...]\n");
+            }
+        }
     } else if (is_image_kind(node->kind) && uri) {
         for (i = 0; i < depth; i++)
             fputs("  ", stdout);

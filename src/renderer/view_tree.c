@@ -450,6 +450,23 @@ const char *view_tree_node_str(const ViewNode *node, uint16_t key)
     return NULL;
 }
 
+int view_tree_node_bool(const ViewNode *node, uint16_t key)
+{
+    int32_t i;
+    if (!node)
+        return 0;
+    for (i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == key) {
+            if (node->props[i].tag == WV_BOOL)
+                return node->props[i].v.boolean;
+            if (node->props[i].tag == WV_I32)
+                return node->props[i].v.i32 != 0;
+            return 0;
+        }
+    }
+    return 0;
+}
+
 int view_tree_find_text(int32_t id, char *buf, size_t bufsz)
 {
     const ViewNode *node;
