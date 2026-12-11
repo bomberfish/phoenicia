@@ -1,134 +1,224 @@
 /*
- * Host module: Timing (57)
- * Timer management — set/clear timers, dispatch @timer events.
+ * Host module: Timing (57) — Binary wire protocol
+ *
+ * Methods:
+ *   234 = clearTimer (Id)
+ *   235 = setTimer   (Id, Delay)
+ *
+ * Timer expiry fires host event 321 (same as Networking) with timer ID.
+ * On dev (non-WP8.1), uses pthreads + usleep. On WP8.1, uses CreateTimerQueueTimer.
+ *
+ * Wire keys: Id=417, Delay=438
  */
-#include "host_common.h"
-#include "host_registry.h"
-#include <stdarg.h>
+#include "bridge.h"
+#include "bridge_modules.h"
+#include "wire.h"
 
-#define TIMING_CLEAR    234
-#define TIMING_SET      235
+#include <stdlib.h>
+#include <string.h>
 
-#define MAX_TIMERS      256
+#define MAX_TIMERS 256
 
 typedef struct {
-    int timer_id;
-    HANDLE hTimer;
+    int32_t id;
+    int64_t delay_ms;
     int active;
-} timer_entry_t;
+#ifdef _WIN32
+    HANDLE hTimer;
+#else
+    int cancelled;
+#endif
+} TimerSlot;
 
-static timer_entry_t s_timers[MAX_TIMERS];
-static HANDLE s_timer_queue = NULL;
-static CRITICAL_SECTION s_timing_lock;
-static int s_initialized = 0;
+static TimerSlot g_timers[MAX_TIMERS];
 
-static void CALLBACK timer_callback(PVOID lpParam, BOOLEAN TimerOrWaitFired)
+#ifdef _WIN32
+#include <windows.h>
+static HANDLE g_timer_queue = NULL;
+static CRITICAL_SECTION g_timing_lock;
+static int g_lock_init = 0;
+#define TIMING_LOCK()   do { if (!g_lock_init) { InitializeCriticalSection(&g_timing_lock); g_lock_init = 1; } EnterCriticalSection(&g_timing_lock); } while(0)
+#define TIMING_UNLOCK() LeaveCriticalSection(&g_timing_lock)
+#else
+#include <pthread.h>
+#include <unistd.h>
+static pthread_mutex_t g_timing_lock = PTHREAD_MUTEX_INITIALIZER;
+#define TIMING_LOCK()   pthread_mutex_lock(&g_timing_lock)
+#define TIMING_UNLOCK() pthread_mutex_unlock(&g_timing_lock)
+#endif
+
+/* Callback context for host event delivery */
+static void (*g_timer_fire_fn)(int32_t id, void *ctx) = NULL;
+static void *g_timer_fire_ctx = NULL;
+
+void host_timing_set_callback(void (*fn)(int32_t id, void *ctx), void *ctx)
 {
-    int timer_id = (int)(intptr_t)lpParam;
-    char payload[128];
-    (void)TimerOrWaitFired;
-    snprintf(payload, sizeof(payload), "{\"id\":%d}", timer_id);
-    host_fire_event(EVENT_TIMER, payload, NULL, 0);
+    g_timer_fire_fn = fn;
+    g_timer_fire_ctx = ctx;
 }
 
-static timer_entry_t *find_timer(int id)
+static TimerSlot *find_timer(int32_t id)
 {
     int i;
     for (i = 0; i < MAX_TIMERS; i++) {
-        if (s_timers[i].active && s_timers[i].timer_id == id)
-            return &s_timers[i];
+        if (g_timers[i].active && g_timers[i].id == id)
+            return &g_timers[i];
     }
     return NULL;
 }
 
-void host_timing_init(void)
+static void clear_timer(int32_t id)
 {
-    if (s_initialized) return;
-    InitializeCriticalSectionEx(&s_timing_lock, 0, 0);
-    memset(s_timers, 0, sizeof(s_timers));
-    s_timer_queue = CreateTimerQueue();
-    s_initialized = 1;
+    TimerSlot *t;
+    TIMING_LOCK();
+    t = find_timer(id);
+    if (t) {
+#ifdef _WIN32
+        if (g_timer_queue && t->hTimer)
+            DeleteTimerQueueTimer(g_timer_queue, t->hTimer, NULL);
+        t->hTimer = NULL;
+#else
+        t->cancelled = 1;
+#endif
+        t->active = 0;
+    }
+    TIMING_UNLOCK();
 }
 
-void host_timing_shutdown(void)
+#ifdef _WIN32
+static void CALLBACK timer_callback(PVOID param, BOOLEAN fired)
 {
-    if (!s_initialized) return;
-    EnterCriticalSection(&s_timing_lock);
-    if (s_timer_queue) {
-        DeleteTimerQueueEx(s_timer_queue, INVALID_HANDLE_VALUE);
-        s_timer_queue = NULL;
+    int32_t id = (int32_t)(intptr_t)param;
+    TimerSlot *t;
+    (void)fired;
+
+    TIMING_LOCK();
+    t = find_timer(id);
+    if (t) {
+        t->active = 0;
+        t->hTimer = NULL;
     }
-    memset(s_timers, 0, sizeof(s_timers));
-    LeaveCriticalSection(&s_timing_lock);
-    DeleteCriticalSection(&s_timing_lock);
-    s_initialized = 0;
+    TIMING_UNLOCK();
+
+    if (g_timer_fire_fn)
+        g_timer_fire_fn(id, g_timer_fire_ctx);
+}
+#else
+static void *timer_thread(void *param)
+{
+    int32_t id = (int32_t)(intptr_t)param;
+    int64_t delay_ms;
+    TimerSlot *t;
+
+    TIMING_LOCK();
+    t = find_timer(id);
+    delay_ms = t ? t->delay_ms : 0;
+    TIMING_UNLOCK();
+
+    if (delay_ms > 0)
+        usleep((useconds_t)(delay_ms * 1000));
+
+    TIMING_LOCK();
+    t = find_timer(id);
+    if (t && !t->cancelled) {
+        t->active = 0;
+        TIMING_UNLOCK();
+        if (g_timer_fire_fn)
+            g_timer_fire_fn(id, g_timer_fire_ctx);
+    } else {
+        TIMING_UNLOCK();
+    }
+
+    return NULL;
+}
+#endif
+
+static void set_timer(int32_t id, int64_t delay_ms)
+{
+    TimerSlot *slot = NULL;
+    int i;
+
+    clear_timer(id);
+
+    TIMING_LOCK();
+    for (i = 0; i < MAX_TIMERS; i++) {
+        if (!g_timers[i].active) {
+            slot = &g_timers[i];
+            break;
+        }
+    }
+    if (!slot) {
+        TIMING_UNLOCK();
+        return;
+    }
+
+    slot->id = id;
+    slot->delay_ms = delay_ms;
+    slot->active = 1;
+
+#ifdef _WIN32
+    slot->hTimer = NULL;
+    if (!g_timer_queue)
+        g_timer_queue = CreateTimerQueue();
+    CreateTimerQueueTimer(&slot->hTimer, g_timer_queue,
+                          timer_callback, (PVOID)(intptr_t)id,
+                          (DWORD)(delay_ms > 0 ? delay_ms : 1), 0,
+                          WT_EXECUTEDEFAULT);
+    TIMING_UNLOCK();
+#else
+    slot->cancelled = 0;
+    TIMING_UNLOCK();
+    {
+        pthread_t th;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_create(&th, &attr, timer_thread, (void *)(intptr_t)id);
+        pthread_attr_destroy(&attr);
+    }
+#endif
 }
 
-int host_timing_handler(int method_id, const char *args_json,
-                        const uint8_t *body, size_t body_len,
-                        char **result_json, uint8_t **result_body,
-                        size_t *result_body_len)
+static jobject timing_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
-    *result_body = NULL;
-    *result_body_len = 0;
+    WireArena arena;
+    Wv decoded;
+    const Wv *id_val, *delay_val;
+    int32_t id;
+    int64_t delay;
+    (void)env;
+    (void)ctx;
 
-    switch (method_id) {
-    case TIMING_SET: {
-        int id = json_get_int(args_json, "id", -1);
-        int delay = json_get_int(args_json, "delay", 0);
-        int repeat = json_get_bool(args_json, "repeat", 0);
-        int i;
-        DWORD period;
-
-        HOST_LOG("Timing.set id=%d delay=%d repeat=%d", id, delay, repeat);
-        if (id < 0 || delay < 0) {
-            *result_json = json_result("{\"error\":\"invalid_args\"}");
-            return -1;
-        }
-
-        period = repeat ? (DWORD)delay : 0;
-
-        EnterCriticalSection(&s_timing_lock);
-        for (i = 0; i < MAX_TIMERS; i++) {
-            if (!s_timers[i].active) {
-                s_timers[i].timer_id = id;
-                s_timers[i].active = 1;
-                CreateTimerQueueTimer(
-                    &s_timers[i].hTimer,
-                    s_timer_queue,
-                    timer_callback,
-                    (PVOID)(intptr_t)id,
-                    (DWORD)delay,
-                    period,
-                    WT_EXECUTEDEFAULT);
-                LeaveCriticalSection(&s_timing_lock);
-                *result_json = json_result("{\"ok\":true}");
-                return 0;
-            }
-        }
-        LeaveCriticalSection(&s_timing_lock);
-        *result_json = json_result("{\"error\":\"timer_table_full\"}");
-        return -1;
+    arena_init(&arena, 4096);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) != 0) {
+        arena_free(&arena);
+        return NULL;
     }
-    case TIMING_CLEAR: {
-        int id = json_get_int(args_json, "id", -1);
-        timer_entry_t *t;
-        HOST_LOG("Timing.clear id=%d", id);
-        EnterCriticalSection(&s_timing_lock);
-        t = find_timer(id);
-        if (t) {
-            DeleteTimerQueueTimer(s_timer_queue, t->hTimer, NULL);
-            t->active = 0;
-            t->hTimer = NULL;
+
+    id_val = wv_obj_field(&decoded, 417);
+    if (!id_val || id_val->tag != WV_I32) {
+        arena_free(&arena);
+        return NULL;
+    }
+    id = id_val->i32;
+
+    if (hdr->method == 234) {
+        clear_timer(id);
+    } else if (hdr->method == 235) {
+        delay_val = wv_obj_field(&decoded, 438);
+        delay = 0;
+        if (delay_val) {
+            if (delay_val->tag == WV_I64) delay = delay_val->i64;
+            else if (delay_val->tag == WV_I32) delay = delay_val->i32;
         }
-        LeaveCriticalSection(&s_timing_lock);
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+        set_timer(id, delay);
     }
-    default:
-        *result_json = json_result(
-            "{\"error\":\"unknown_method\",\"module\":57,\"method\":%d}",
-            method_id);
-        return -1;
-    }
+
+    arena_free(&arena);
+    return NULL;
+}
+
+void host_timing_register(void)
+{
+    bridge_register_module(57, timing_handler, NULL);
 }

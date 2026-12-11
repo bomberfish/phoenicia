@@ -1,191 +1,277 @@
 /*
- * Host module: Storage (52)
- * Simple key-value persistent storage backed by a JSON file.
+ * Host module: Storage (52) — Binary wire protocol
+ *
+ * Methods:
+ *   214 = get  (key → found + body)
+ *   215 = capabilities (→ {1140: false, 1141: false})
+ *   216 = remove (key)
+ *   217 = set  (key + body)
+ *
+ * Wire keys: StorageKey=405, StorageFound=406, Secure=437
  */
-#include "host_common.h"
-#include "host_registry.h"
-#include <stdarg.h>
+#include "bridge.h"
+#include "bridge_modules.h"
+#include "wire.h"
 
-#define STORAGE_GET             214
-#define STORAGE_SET             217
-#define STORAGE_REMOVE          216
-#define STORAGE_PRODUCTION      215
-#define STORAGE_CLEAR_PROD      213
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
 
-#define MAX_STORAGE_ENTRIES     512
-#define MAX_KEY_LEN             256
-#define MAX_VALUE_LEN           4096
-#define STORAGE_FILE_PATH       "discord_storage.json"
+#define MAX_ENTRIES 1024
+#define MAX_KEY_LEN 256
 
 typedef struct {
     char key[MAX_KEY_LEN];
-    char value[MAX_VALUE_LEN];
-} storage_entry_t;
+    uint8_t *data;
+    size_t data_len;
+    int secure;
+} StorageEntry;
 
-static storage_entry_t s_entries[MAX_STORAGE_ENTRIES];
-static int s_entry_count = 0;
-static int s_initialized = 0;
-static CRITICAL_SECTION s_storage_lock;
+static StorageEntry g_entries[MAX_ENTRIES];
+static int g_entry_count = 0;
+static const char *g_storage_path = NULL;
 
-static int find_entry(const char *key)
+#ifdef _WIN32
+#include <windows.h>
+static CRITICAL_SECTION g_storage_lock;
+static int g_lock_init = 0;
+#define STORAGE_LOCK()   do { if (!g_lock_init) { InitializeCriticalSection(&g_storage_lock); g_lock_init = 1; } EnterCriticalSection(&g_storage_lock); } while(0)
+#define STORAGE_UNLOCK() LeaveCriticalSection(&g_storage_lock)
+#else
+#include <pthread.h>
+static pthread_mutex_t g_storage_lock = PTHREAD_MUTEX_INITIALIZER;
+#define STORAGE_LOCK()   pthread_mutex_lock(&g_storage_lock)
+#define STORAGE_UNLOCK() pthread_mutex_unlock(&g_storage_lock)
+#endif
+
+static StorageEntry *find_entry(const char *key, size_t key_len, int secure)
 {
     int i;
-    for (i = 0; i < s_entry_count; i++) {
-        if (strcmp(s_entries[i].key, key) == 0)
-            return i;
+    for (i = 0; i < g_entry_count; i++) {
+        if (g_entries[i].secure == secure &&
+            strlen(g_entries[i].key) == key_len &&
+            memcmp(g_entries[i].key, key, key_len) == 0)
+            return &g_entries[i];
     }
-    return -1;
+    return NULL;
 }
 
-static void storage_load(void)
+static void persist_storage(void)
 {
     FILE *f;
-    char line[MAX_KEY_LEN + MAX_VALUE_LEN + 32];
-
-    f = fopen(STORAGE_FILE_PATH, "r");
+    int i;
+    if (!g_storage_path) return;
+    f = fopen(g_storage_path, "wb");
     if (!f) return;
 
-    s_entry_count = 0;
-    while (fgets(line, sizeof(line), f) && s_entry_count < MAX_STORAGE_ENTRIES) {
-        char *k = json_get_string(line, "k");
-        char *v = json_get_string(line, "v");
-        if (k && v) {
-            strncpy(s_entries[s_entry_count].key, k, MAX_KEY_LEN - 1);
-            s_entries[s_entry_count].key[MAX_KEY_LEN - 1] = '\0';
-            strncpy(s_entries[s_entry_count].value, v, MAX_VALUE_LEN - 1);
-            s_entries[s_entry_count].value[MAX_VALUE_LEN - 1] = '\0';
-            s_entry_count++;
-        }
-        free(k);
-        free(v);
+    for (i = 0; i < g_entry_count; i++) {
+        uint32_t klen = (uint32_t)strlen(g_entries[i].key);
+        uint32_t dlen = (uint32_t)g_entries[i].data_len;
+        uint8_t sec = (uint8_t)g_entries[i].secure;
+        fwrite(&sec, 1, 1, f);
+        fwrite(&klen, 4, 1, f);
+        fwrite(g_entries[i].key, 1, klen, f);
+        fwrite(&dlen, 4, 1, f);
+        if (dlen > 0)
+            fwrite(g_entries[i].data, 1, dlen, f);
     }
     fclose(f);
 }
 
-static void storage_save(void)
+static void load_storage(void)
 {
     FILE *f;
-    int i;
-
-    f = fopen(STORAGE_FILE_PATH, "w");
+    if (!g_storage_path) return;
+    f = fopen(g_storage_path, "rb");
     if (!f) return;
 
-    for (i = 0; i < s_entry_count; i++) {
-        fprintf(f, "{\"k\":\"%s\",\"v\":\"%s\"}\n",
-                s_entries[i].key, s_entries[i].value);
+    while (g_entry_count < MAX_ENTRIES) {
+        uint8_t sec;
+        uint32_t klen, dlen;
+        StorageEntry *e;
+
+        if (fread(&sec, 1, 1, f) != 1) break;
+        if (fread(&klen, 4, 1, f) != 1) break;
+        if (klen >= MAX_KEY_LEN) break;
+
+        e = &g_entries[g_entry_count];
+        if (fread(e->key, 1, klen, f) != klen) break;
+        e->key[klen] = '\0';
+        e->secure = sec;
+
+        if (fread(&dlen, 4, 1, f) != 1) break;
+        e->data_len = dlen;
+        if (dlen > 0) {
+            e->data = (uint8_t *)malloc(dlen);
+            if (!e->data) break;
+            if (fread(e->data, 1, dlen, f) != dlen) { free(e->data); break; }
+        } else {
+            e->data = NULL;
+        }
+        g_entry_count++;
     }
     fclose(f);
 }
 
-void host_storage_init(void)
+static jobject handle_capabilities(JNIEnv *env, const FrameHdr *hdr)
 {
-    if (s_initialized) return;
-    InitializeCriticalSectionEx(&s_storage_lock, 0, 0);
-    storage_load();
-    s_initialized = 1;
+    WireWriter w;
+    uint8_t *args;
+    size_t args_len;
+
+    ww_init(&w);
+    ww_object(&w, 2);
+    ww_u16(&w, 1140);
+    ww_u8(&w, 1); /* false */
+    ww_u16(&w, 1141);
+    ww_u8(&w, 1); /* false */
+    args = ww_take(&w, &args_len);
+
+    return bridge_make_reply(env, hdr, args, args_len, NULL, 0);
 }
 
-void host_storage_shutdown(void)
+static jobject handle_get(JNIEnv *env, const FrameHdr *hdr)
 {
-    if (!s_initialized) return;
-    EnterCriticalSection(&s_storage_lock);
-    storage_save();
-    LeaveCriticalSection(&s_storage_lock);
-    DeleteCriticalSection(&s_storage_lock);
-    s_initialized = 0;
+    WireArena arena;
+    Wv decoded;
+    const Wv *key_val, *secure_val;
+    const char *key_str;
+    size_t key_len;
+    int secure;
+    StorageEntry *entry;
+    WireWriter w;
+    uint8_t *args;
+    size_t args_len;
+    jobject result;
+
+    arena_init(&arena, 4096);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) != 0) {
+        arena_free(&arena);
+        return NULL;
+    }
+
+    key_val = wv_obj_field(&decoded, 405);
+    if (!key_val || key_val->tag != WV_STR) {
+        arena_free(&arena);
+        return NULL;
+    }
+    key_str = (const char *)key_val->str.data;
+    key_len = key_val->str.len;
+
+    secure_val = wv_obj_field(&decoded, 437);
+    secure = (secure_val && secure_val->tag == WV_BOOL && secure_val->boolean) ? 1 : 0;
+
+    STORAGE_LOCK();
+    entry = find_entry(key_str, key_len, secure);
+
+    ww_init(&w);
+    ww_object(&w, 1);
+    ww_u16(&w, 406); /* StorageFound */
+    ww_u8(&w, entry ? 2 : 1); /* true/false */
+    args = ww_take(&w, &args_len);
+
+    if (entry && entry->data)
+        result = bridge_make_reply(env, hdr, args, args_len,
+                                   entry->data, entry->data_len);
+    else
+        result = bridge_make_reply(env, hdr, args, args_len, NULL, 0);
+    STORAGE_UNLOCK();
+    free(args);
+    arena_free(&arena);
+    return result;
 }
 
-int host_storage_handler(int method_id, const char *args_json,
-                         const uint8_t *body, size_t body_len,
-                         char **result_json, uint8_t **result_body,
-                         size_t *result_body_len)
+static void handle_set_or_remove(const FrameHdr *hdr, int is_set)
 {
-    *result_body = NULL;
-    *result_body_len = 0;
+    WireArena arena;
+    Wv decoded;
+    const Wv *key_val, *secure_val;
+    const char *key_str;
+    size_t key_len;
+    int secure;
+    StorageEntry *entry;
 
-    switch (method_id) {
-    case STORAGE_GET: {
-        char *key = json_get_string(args_json, "key");
-        int idx;
-        HOST_LOG("Storage.get key=%s", key ? key : "(null)");
-        if (!key) {
-            *result_json = json_result("{\"error\":\"missing_key\"}");
-            return -1;
-        }
-        EnterCriticalSection(&s_storage_lock);
-        idx = find_entry(key);
-        if (idx >= 0)
-            *result_json = json_result("{\"value\":\"%s\"}", s_entries[idx].value);
-        else
-            *result_json = json_result("{\"value\":null}");
-        LeaveCriticalSection(&s_storage_lock);
-        free(key);
-        return 0;
+    arena_init(&arena, 4096);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) != 0) {
+        arena_free(&arena);
+        return;
     }
-    case STORAGE_SET: {
-        char *key = json_get_string(args_json, "key");
-        char *value = json_get_string(args_json, "value");
-        int idx;
-        HOST_LOG("Storage.set key=%s", key ? key : "(null)");
-        if (!key) {
-            free(value);
-            *result_json = json_result("{\"error\":\"missing_key\"}");
-            return -1;
-        }
-        EnterCriticalSection(&s_storage_lock);
-        idx = find_entry(key);
-        if (idx >= 0) {
-            strncpy(s_entries[idx].value, value ? value : "", MAX_VALUE_LEN - 1);
-            s_entries[idx].value[MAX_VALUE_LEN - 1] = '\0';
-        } else if (s_entry_count < MAX_STORAGE_ENTRIES) {
-            strncpy(s_entries[s_entry_count].key, key, MAX_KEY_LEN - 1);
-            s_entries[s_entry_count].key[MAX_KEY_LEN - 1] = '\0';
-            strncpy(s_entries[s_entry_count].value, value ? value : "", MAX_VALUE_LEN - 1);
-            s_entries[s_entry_count].value[MAX_VALUE_LEN - 1] = '\0';
-            s_entry_count++;
-        }
-        storage_save();
-        LeaveCriticalSection(&s_storage_lock);
-        free(key);
-        free(value);
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+
+    key_val = wv_obj_field(&decoded, 405);
+    if (!key_val || key_val->tag != WV_STR) {
+        arena_free(&arena);
+        return;
     }
-    case STORAGE_REMOVE: {
-        char *key = json_get_string(args_json, "key");
-        int idx;
-        HOST_LOG("Storage.remove key=%s", key ? key : "(null)");
-        if (!key) {
-            *result_json = json_result("{\"error\":\"missing_key\"}");
-            return -1;
+    key_str = (const char *)key_val->str.data;
+    key_len = key_val->str.len;
+
+    secure_val = wv_obj_field(&decoded, 437);
+    secure = (secure_val && secure_val->tag == WV_BOOL && secure_val->boolean) ? 1 : 0;
+
+    STORAGE_LOCK();
+    entry = find_entry(key_str, key_len, secure);
+
+    if (!is_set) {
+        if (entry) {
+            free(entry->data);
+            if (entry != &g_entries[g_entry_count - 1])
+                *entry = g_entries[g_entry_count - 1];
+            g_entry_count--;
         }
-        EnterCriticalSection(&s_storage_lock);
-        idx = find_entry(key);
-        if (idx >= 0) {
-            s_entries[idx] = s_entries[s_entry_count - 1];
-            s_entry_count--;
-            storage_save();
+    } else {
+        if (!entry) {
+            if (g_entry_count >= MAX_ENTRIES) {
+                STORAGE_UNLOCK();
+                arena_free(&arena);
+                return;
+            }
+            entry = &g_entries[g_entry_count++];
+            if (key_len >= MAX_KEY_LEN) key_len = MAX_KEY_LEN - 1;
+            memcpy(entry->key, key_str, key_len);
+            entry->key[key_len] = '\0';
+            entry->secure = secure;
+            entry->data = NULL;
+            entry->data_len = 0;
         }
-        LeaveCriticalSection(&s_storage_lock);
-        free(key);
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+        free(entry->data);
+        entry->data_len = hdr->body_len;
+        if (hdr->body_len > 0) {
+            entry->data = (uint8_t *)malloc(hdr->body_len);
+            if (entry->data)
+                memcpy(entry->data, hdr->body, hdr->body_len);
+            else
+                entry->data_len = 0;
+        } else {
+            entry->data = NULL;
+        }
     }
-    case STORAGE_PRODUCTION:
-        *result_json = json_result("{\"namespace\":\"production\"}");
-        return 0;
-    case STORAGE_CLEAR_PROD:
-        HOST_LOG("Storage.clearProduction");
-        EnterCriticalSection(&s_storage_lock);
-        s_entry_count = 0;
-        storage_save();
-        LeaveCriticalSection(&s_storage_lock);
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
-    default:
-        *result_json = json_result(
-            "{\"error\":\"unknown_method\",\"module\":52,\"method\":%d}",
-            method_id);
-        return -1;
+
+    persist_storage();
+    STORAGE_UNLOCK();
+    arena_free(&arena);
+}
+
+static jobject storage_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
+{
+    (void)ctx;
+
+    switch (hdr->method) {
+    case 214: return handle_get(env, hdr);
+    case 215: return handle_capabilities(env, hdr);
+    case 216: handle_set_or_remove(hdr, 0); return NULL;
+    case 217: handle_set_or_remove(hdr, 1); return NULL;
+    default:  return NULL;
     }
+}
+
+void host_storage_set_path(const char *path)
+{
+    g_storage_path = path;
+    if (path)
+        load_storage();
+}
+
+void host_storage_register(void)
+{
+    bridge_register_module(52, storage_handler, NULL);
 }
