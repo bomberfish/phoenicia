@@ -78,6 +78,7 @@ typedef struct {
         double      f64;
         struct { char *data; int32_t len; } str;
         struct { char **strings; int32_t count; } arr;
+        float rect[4];
     } v;
 } VtProp;
 

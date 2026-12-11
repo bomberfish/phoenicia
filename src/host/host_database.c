@@ -87,6 +87,16 @@ static pthread_mutex_t s_db_lock = PTHREAD_MUTEX_INITIALIZER;
 #define DB_LOCK_DESTROY(d) pthread_mutex_destroy(&(d)->lock)
 #endif
 
+void host_database_set_base_path(const char *path)
+{
+    if (path) {
+        snprintf(s_db_base_path, sizeof(s_db_base_path), "%s\\db", path);
+#ifdef _WIN32
+        CreateDirectoryA(s_db_base_path, NULL);
+#endif
+    }
+}
+
 static void ensure_base_path(void)
 {
     if (s_db_base_path[0]) return;

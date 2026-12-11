@@ -201,9 +201,13 @@ static VtProp prop_from_wv(uint16_t key, const Wv *wv)
         p.v.arr.count = scount;
         break;
     }
+    case WV_RECT:
+        p.v.rect[0] = val->v.rect[0];
+        p.v.rect[1] = val->v.rect[1];
+        p.v.rect[2] = val->v.rect[2];
+        p.v.rect[3] = val->v.rect[3];
+        break;
     default:
-        /* Complex types (obj, map, rect, words, wpatch) stored as opaque tag only.
-         * We don't deep-copy these for now — the renderer reads simple scalars. */
         break;
     }
     return p;

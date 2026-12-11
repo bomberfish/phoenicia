@@ -33,6 +33,17 @@ void App::OnLaunched(LaunchActivatedEventArgs^ e)
 
     Window::Current->Activate();
 
+    /* Resolve writable LocalFolder path for storage/database persistence */
+    {
+        auto localFolder = Windows::Storage::ApplicationData::Current->LocalFolder;
+        auto folderPath = localFolder->Path;
+        size_t len = 0;
+        char pathBuf[512];
+        wcstombs_s(&len, pathBuf, sizeof(pathBuf),
+                    folderPath->Data(), _TRUNCATE);
+        phoenix_host_set_data_path(pathBuf);
+    }
+
     Windows::System::Threading::ThreadPool::RunAsync(
         ref new Windows::System::Threading::WorkItemHandler(
             [](IAsyncAction^ action) {

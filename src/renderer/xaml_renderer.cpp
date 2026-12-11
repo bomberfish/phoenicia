@@ -54,6 +54,35 @@ static SolidColorBrush^ brush_argb(uint32_t argb)
     return ref new SolidColorBrush(c);
 }
 
+static uint32_t parse_hex_color(const char *s, int len)
+{
+    if (!s || len < 1) return 0xFFFFFFFF;
+    if (s[0] == '#') { s++; len--; }
+    unsigned r = 0xFF, g = 0xFF, b = 0xFF, a = 0xFF;
+    if (len == 6 || len == 8) {
+        unsigned v = 0;
+        for (int i = 0; i < len; i++) {
+            unsigned d = 0;
+            char ch = s[i];
+            if (ch >= '0' && ch <= '9') d = ch - '0';
+            else if (ch >= 'a' && ch <= 'f') d = 10 + ch - 'a';
+            else if (ch >= 'A' && ch <= 'F') d = 10 + ch - 'A';
+            v = (v << 4) | d;
+        }
+        if (len == 8) { a = (v >> 24) & 0xFF; r = (v >> 16) & 0xFF; g = (v >> 8) & 0xFF; b = v & 0xFF; }
+        else { r = (v >> 16) & 0xFF; g = (v >> 8) & 0xFF; b = v & 0xFF; }
+    }
+    return (a << 24) | (r << 16) | (g << 8) | b;
+}
+
+static SolidColorBrush^ color_from_prop(const ViewProp *p)
+{
+    if (p->tag == 3) return brush_argb((uint32_t)p->v.i32);
+    if (p->tag == 6 && p->v.str.data)
+        return brush_argb(parse_hex_color(p->v.str.data, p->v.str.len));
+    return nullptr;
+}
+
 /* Apply a text prop (key 499) to a TextBlock if present. */
 static void apply_text_prop(TextBlock^ tb, const ViewNode *node)
 {
@@ -62,13 +91,12 @@ static void apply_text_prop(TextBlock^ tb, const ViewNode *node)
         tb->Text = to_pstr(text);
 }
 
-/* Apply color prop (key 129) as Foreground. */
 static void apply_color_prop(Control^ ctl, const ViewNode *node)
 {
     for (int32_t i = 0; i < node->prop_count; i++) {
-        if (node->props[i].key == PROP_COLOR && node->props[i].tag == 3) {
-            ctl->Foreground = brush_argb((uint32_t)node->props[i].v.i32);
-            return;
+        if (node->props[i].key == PROP_COLOR) {
+            auto b = color_from_prop(&node->props[i]);
+            if (b) { ctl->Foreground = b; return; }
         }
     }
 }
@@ -76,20 +104,19 @@ static void apply_color_prop(Control^ ctl, const ViewNode *node)
 static void apply_color_prop_tb(TextBlock^ tb, const ViewNode *node)
 {
     for (int32_t i = 0; i < node->prop_count; i++) {
-        if (node->props[i].key == PROP_COLOR && node->props[i].tag == 3) {
-            tb->Foreground = brush_argb((uint32_t)node->props[i].v.i32);
-            return;
+        if (node->props[i].key == PROP_COLOR) {
+            auto b = color_from_prop(&node->props[i]);
+            if (b) { tb->Foreground = b; return; }
         }
     }
 }
 
-/* Apply background prop (key 90). */
 static void apply_bg_prop(Panel^ panel, const ViewNode *node)
 {
     for (int32_t i = 0; i < node->prop_count; i++) {
-        if (node->props[i].key == PROP_BACKGROUND && node->props[i].tag == 3) {
-            panel->Background = brush_argb((uint32_t)node->props[i].v.i32);
-            return;
+        if (node->props[i].key == PROP_BACKGROUND) {
+            auto b = color_from_prop(&node->props[i]);
+            if (b) { panel->Background = b; return; }
         }
     }
 }
@@ -97,9 +124,9 @@ static void apply_bg_prop(Panel^ panel, const ViewNode *node)
 static void apply_bg_border(Border^ border, const ViewNode *node)
 {
     for (int32_t i = 0; i < node->prop_count; i++) {
-        if (node->props[i].key == PROP_BACKGROUND && node->props[i].tag == 3) {
-            border->Background = brush_argb((uint32_t)node->props[i].v.i32);
-            return;
+        if (node->props[i].key == PROP_BACKGROUND) {
+            auto b = color_from_prop(&node->props[i]);
+            if (b) { border->Background = b; return; }
         }
     }
 }
@@ -122,6 +149,17 @@ static void apply_font_size_tb(TextBlock^ tb, const ViewNode *node)
 
 static UIElement^ realize_node(const ViewNode *node);
 
+static double get_gap(const ViewNode *node)
+{
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == PROP_GAP) {
+            if (node->props[i].tag == 5) return node->props[i].v.f64;
+            if (node->props[i].tag == 3) return (double)node->props[i].v.i32;
+        }
+    }
+    return 0;
+}
+
 static void realize_children_into(Panel^ panel, const ViewNode *node)
 {
     for (int32_t i = 0; i < node->nchildren; i++) {
@@ -130,6 +168,29 @@ static void realize_children_into(Panel^ panel, const ViewNode *node)
         UIElement^ child_el = realize_node(child);
         if (child_el)
             panel->Children->Append(child_el);
+    }
+}
+
+static void realize_children_gap(StackPanel^ sp, const ViewNode *node, double gap)
+{
+    bool is_horiz = (sp->Orientation == Orientation::Horizontal);
+    int added = 0;
+    for (int32_t i = 0; i < node->nchildren; i++) {
+        const ViewNode *child = view_tree_get(node->children[i]);
+        if (!child) continue;
+        UIElement^ child_el = realize_node(child);
+        if (!child_el) continue;
+        if (gap > 0 && added > 0) {
+            auto fe = dynamic_cast<FrameworkElement^>(child_el);
+            if (fe) {
+                Thickness m = fe->Margin;
+                if (is_horiz) m.Left += gap;
+                else m.Top += gap;
+                fe->Margin = m;
+            }
+        }
+        sp->Children->Append(child_el);
+        added++;
     }
 }
 
@@ -255,17 +316,22 @@ static void apply_layout_props(FrameworkElement^ el, const ViewNode *node)
             break;
         }
     }
+    Thickness m = get_margin(node);
+    if (m.Left != 0 || m.Top != 0 || m.Right != 0 || m.Bottom != 0)
+        el->Margin = m;
 }
 
-static Thickness get_padding(const ViewNode *node)
+static Thickness get_thickness(const ViewNode *node, uint16_t prop_key)
 {
     for (int32_t i = 0; i < node->prop_count; i++) {
-        if (node->props[i].key == PROP_PADDING && node->props[i].tag == 9) {
-            /* RECT tag: top, right, bottom, left stored as 4 i32 in str.data */
-            /* view_tree stores rect as 4 floats packed */
-            break;
-        }
-        if (node->props[i].key == PROP_PADDING) {
+        if (node->props[i].key == prop_key) {
+            if (node->props[i].tag == 9) {
+                /* RECT: 4 floats in wire order (top, right, bottom, left)
+                 * WP8.1 Thickness is (left, top, right, bottom) */
+                const float *r = node->props[i].v.rect;
+                return Thickness((double)r[3], (double)r[0],
+                                 (double)r[1], (double)r[2]);
+            }
             double p = 0;
             if (node->props[i].tag == 5) p = node->props[i].v.f64;
             else if (node->props[i].tag == 3) p = (double)node->props[i].v.i32;
@@ -273,6 +339,16 @@ static Thickness get_padding(const ViewNode *node)
         }
     }
     return Thickness(0);
+}
+
+static Thickness get_padding(const ViewNode *node)
+{
+    return get_thickness(node, PROP_PADDING);
+}
+
+static Thickness get_margin(const ViewNode *node)
+{
+    return get_thickness(node, PROP_MARGIN);
 }
 
 static UIElement^ make_view(const ViewNode *node)

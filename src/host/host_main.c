@@ -37,6 +37,18 @@
 #endif
 
 /* ------------------------------------------------------------------ */
+/* Data path (writable local folder, set before main)                  */
+/* ------------------------------------------------------------------ */
+
+static char g_data_path[512];
+
+void phoenix_host_set_data_path(const char *path)
+{
+    if (path)
+        strncpy(g_data_path, path, sizeof(g_data_path) - 1);
+}
+
+/* ------------------------------------------------------------------ */
 /* Shutdown flag                                                       */
 /* ------------------------------------------------------------------ */
 
@@ -163,7 +175,7 @@ static void run_tick_loop(GuestRuntime *rt)
     WaitForSingleObjectEx(g_shutdown_event, INFINITE, FALSE);
 
     if (g_tick_thread) {
-        WaitForSingleObject(g_tick_thread, INFINITE);
+        WaitForSingleObjectEx(g_tick_thread, INFINITE, FALSE);
         CloseHandle(g_tick_thread);
         g_tick_thread = NULL;
     }
@@ -229,6 +241,18 @@ int phoenix_host_main(const char *so_path)
         fprintf(stderr, "[host] mode: MOCK GUEST (chat)\n");
     else
         fprintf(stderr, "[host] guest library: %s\n", so_path);
+
+    /* 0. Set up writable data paths for storage and database */
+    if (g_data_path[0]) {
+        char storage_file[512];
+        extern void host_storage_set_path(const char *path);
+        extern void host_database_set_base_path(const char *path);
+        snprintf(storage_file, sizeof(storage_file), "%s\\phoenicia_kv.dat",
+                 g_data_path);
+        host_storage_set_path(storage_file);
+        host_database_set_base_path(g_data_path);
+        fprintf(stderr, "[host] data path: %s\n", g_data_path);
+    }
 
     /* 1. Initialize view tree and bridge frame dispatcher */
     view_tree_init();

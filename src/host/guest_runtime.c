@@ -80,7 +80,10 @@ GuestRuntime *guest_runtime_create(void)
  */
 static void derive_app_path(const char *host_path, char *buf, size_t bufsz)
 {
-    const char *slash = strrchr(host_path, '/');
+    const char *fwd = strrchr(host_path, '/');
+    const char *bck = strrchr(host_path, '\\');
+    const char *slash = (fwd && bck) ? (fwd > bck ? fwd : bck)
+                                     : (fwd ? fwd : bck);
     if (slash) {
         size_t dirlen = (size_t)(slash - host_path + 1);
         if (dirlen + 10 < bufsz) {

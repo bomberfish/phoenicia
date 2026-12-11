@@ -166,11 +166,37 @@ static jobject textmetrics_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
         uint8_t *a;
         size_t al;
         jobject r;
+        double width = 100.0;
+
+        if (hdr->args && hdr->args_len > 0) {
+            WireArena arena;
+            Wv decoded;
+            wire_arena_init(&arena, 4096);
+            if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) == 0
+                && decoded.tag == WV_OBJ) {
+                const Wv *text_v = wv_obj_get(&decoded, 499);  /* text */
+                const Wv *size_v = wv_obj_get(&decoded, 207);  /* fontSize */
+                double font_size = 16.0;
+                int text_len = 0;
+
+                if (size_v) {
+                    if (size_v->tag == WV_F64) font_size = size_v->v.f64;
+                    else if (size_v->tag == WV_I32) font_size = (double)size_v->v.i32;
+                }
+                if (text_v && text_v->tag == WV_STR)
+                    text_len = text_v->v.str.len;
+
+                /* ~0.55 em-width is a reasonable average for Latin text */
+                width = (double)text_len * font_size * 0.55;
+                if (width < 1.0) width = 1.0;
+            }
+            wire_arena_free(&arena);
+        }
 
         ww_init(&w);
         ww_object(&w, 1);
         ww_u16(&w, 0);
-        ww_f64(&w, 100.0);
+        ww_f64(&w, width);
         a = ww_take(&w, &al);
         r = bridge_make_reply(env, hdr, a, al, NULL, 0);
         free(a);
