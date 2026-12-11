@@ -1,504 +1,851 @@
 /*
- * bionic_loader.c — ARM ELF loader for Windows.
- * Loads ARM/ARM64 ELF .so files, maps segments, applies relocations,
- * and resolves imports against our Bionic shim symbol tables.
+ * bionic_loader.c — ARM/ARM64 ELF loader for Windows.
+ * Loads .so files, applies relocations, resolves symbols against shim tables.
+ * Target: MSVC (VS2013), ARM/ARM64.
  */
-
 #include "bionic_loader.h"
-#include "bionic_libc.h"
-#include "bionic_pthread.h"
-#include "bionic_net.h"
-#include "bionic_time.h"
-#include "bionic_io.h"
 
-#include <stdio.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <sys/mman.h>
-#include <fcntl.h>
-#include <unistd.h>
-#endif
+/* ========================================================================
+ * ARM64 ELF structures (for aarch64 .so support)
+ * ======================================================================== */
 
-/* ------------------------------------------------------------------ */
-/* Error handling                                                      */
-/* ------------------------------------------------------------------ */
+typedef uint64_t Elf64_Addr;
+typedef uint16_t Elf64_Half;
+typedef uint64_t Elf64_Off;
+typedef int32_t  Elf64_Sword;
+typedef int64_t  Elf64_Sxword;
+typedef uint32_t Elf64_Word;
+typedef uint64_t Elf64_Xword;
 
-static char s_error[512] = "";
+typedef struct {
+    unsigned char e_ident[EI_NIDENT];
+    Elf64_Half    e_type;
+    Elf64_Half    e_machine;
+    Elf64_Word    e_version;
+    Elf64_Addr    e_entry;
+    Elf64_Off     e_phoff;
+    Elf64_Off     e_shoff;
+    Elf64_Word    e_flags;
+    Elf64_Half    e_ehsize;
+    Elf64_Half    e_phentsize;
+    Elf64_Half    e_phnum;
+    Elf64_Half    e_shentsize;
+    Elf64_Half    e_shnum;
+    Elf64_Half    e_shstrndx;
+} Elf64_Ehdr;
+
+typedef struct {
+    Elf64_Word  p_type;
+    Elf64_Word  p_flags;
+    Elf64_Off   p_offset;
+    Elf64_Addr  p_vaddr;
+    Elf64_Addr  p_paddr;
+    Elf64_Xword p_filesz;
+    Elf64_Xword p_memsz;
+    Elf64_Xword p_align;
+} Elf64_Phdr;
+
+typedef struct {
+    Elf64_Word    st_name;
+    unsigned char st_info;
+    unsigned char st_other;
+    Elf64_Half    st_shndx;
+    Elf64_Addr    st_value;
+    Elf64_Xword   st_size;
+} Elf64_Sym;
+
+typedef struct {
+    Elf64_Addr    r_offset;
+    Elf64_Xword   r_info;
+    Elf64_Sxword  r_addend;
+} Elf64_Rela;
+
+typedef struct {
+    Elf64_Sxword d_tag;
+    union {
+        Elf64_Xword d_val;
+        Elf64_Addr  d_ptr;
+    } d_un;
+} Elf64_Dyn;
+
+#define ELFCLASS64   2
+#define EM_AARCH64   183
+
+#define ELF64_R_SYM(info)   ((info) >> 32)
+#define ELF64_R_TYPE(info)   ((Elf64_Word)(info))
+#define ELF64_ST_BIND(info)  ((info) >> 4)
+#define ELF64_ST_TYPE(info)  ((info) & 0xf)
+
+/* ARM64 relocation types */
+#define R_AARCH64_NONE         0
+#define R_AARCH64_ABS64        257
+#define R_AARCH64_GLOB_DAT     1025
+#define R_AARCH64_JUMP_SLOT    1026
+#define R_AARCH64_RELATIVE     1027
+#define R_AARCH64_IRELATIVE    1032
+
+/* ========================================================================
+ * Symbol registry — host-provided symbols for resolution
+ * ======================================================================== */
+
+#define MAX_SYM_TABLES 32
+#define MAX_SINGLE_SYMS 2048
+
+static struct {
+    const elf_symbol_entry_t *table;
+    size_t count;
+} g_sym_tables[MAX_SYM_TABLES];
+static int g_sym_table_count;
+
+static struct {
+    const char *name;
+    void       *addr;
+} g_single_syms[MAX_SINGLE_SYMS];
+static int g_single_sym_count;
+
+static CRITICAL_SECTION g_loader_lock;
+static char g_error_buf[512];
+
+void elf_loader_init(void)
+{
+    InitializeCriticalSectionEx(&g_loader_lock, 0, 0);
+    g_sym_table_count = 0;
+    g_single_sym_count = 0;
+    g_error_buf[0] = 0;
+}
+
+void elf_register_symbols(const elf_symbol_entry_t *table, size_t count)
+{
+    EnterCriticalSection(&g_loader_lock);
+    if (g_sym_table_count < MAX_SYM_TABLES) {
+        g_sym_tables[g_sym_table_count].table = table;
+        g_sym_tables[g_sym_table_count].count = count;
+        g_sym_table_count++;
+    }
+    LeaveCriticalSection(&g_loader_lock);
+}
+
+void elf_register_symbol(const char *name, void *addr)
+{
+    EnterCriticalSection(&g_loader_lock);
+    if (g_single_sym_count < MAX_SINGLE_SYMS) {
+        g_single_syms[g_single_sym_count].name = name;
+        g_single_syms[g_single_sym_count].addr = addr;
+        g_single_sym_count++;
+    }
+    LeaveCriticalSection(&g_loader_lock);
+}
+
+static void *resolve_symbol(const char *name)
+{
+    /* Check single symbol overrides first */
+    for (int i = 0; i < g_single_sym_count; i++) {
+        if (strcmp(g_single_syms[i].name, name) == 0)
+            return g_single_syms[i].addr;
+    }
+    /* Check symbol tables */
+    for (int i = 0; i < g_sym_table_count; i++) {
+        for (size_t j = 0; j < g_sym_tables[i].count; j++) {
+            if (strcmp(g_sym_tables[i].table[j].name, name) == 0)
+                return g_sym_tables[i].table[j].addr;
+        }
+    }
+    return NULL;
+}
+
+const char *elf_dlerror(void)
+{
+    return g_error_buf[0] ? g_error_buf : NULL;
+}
 
 static void set_error(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(s_error, sizeof(s_error), fmt, ap);
+    vsnprintf(g_error_buf, sizeof(g_error_buf), fmt, ap);
     va_end(ap);
-    fprintf(stderr, "[elf_loader] %s\n", s_error);
 }
 
-const char *elf_dlerror(void) { return s_error[0] ? s_error : NULL; }
+/* ========================================================================
+ * soinfo — per-loaded-library state
+ * ======================================================================== */
 
-/* ------------------------------------------------------------------ */
-/* Symbol registry                                                     */
-/* ------------------------------------------------------------------ */
-
-#define MAX_SYM_TABLES 32
-#define MAX_SINGLE_SYMS 512
-
-typedef struct {
-    const elf_symbol_entry_t *table;
-    size_t count;
-} sym_table_reg_t;
-
-static sym_table_reg_t s_sym_tables[MAX_SYM_TABLES];
-static int s_sym_table_count = 0;
-
-static elf_symbol_entry_t s_single_syms[MAX_SINGLE_SYMS];
-static int s_single_sym_count = 0;
-
-void elf_register_symbols(const elf_symbol_entry_t *table, size_t count)
-{
-    if (s_sym_table_count >= MAX_SYM_TABLES) return;
-    s_sym_tables[s_sym_table_count].table = table;
-    s_sym_tables[s_sym_table_count].count = count;
-    s_sym_table_count++;
-}
-
-void elf_register_symbol(const char *name, void *addr)
-{
-    if (s_single_sym_count >= MAX_SINGLE_SYMS) return;
-    s_single_syms[s_single_sym_count].name = name;
-    s_single_syms[s_single_sym_count].addr = addr;
-    s_single_sym_count++;
-}
-
-static void *resolve_symbol(const char *name)
-{
-    int i;
-    size_t j;
-
-    for (i = 0; i < s_single_sym_count; i++) {
-        if (strcmp(s_single_syms[i].name, name) == 0)
-            return s_single_syms[i].addr;
-    }
-
-    for (i = 0; i < s_sym_table_count; i++) {
-        for (j = 0; j < s_sym_tables[i].count; j++) {
-            if (strcmp(s_sym_tables[i].table[j].name, name) == 0)
-                return s_sym_tables[i].table[j].addr;
-        }
-    }
-
-    return NULL;
-}
-
-/* ------------------------------------------------------------------ */
-/* ELF soinfo structure                                                */
-/* ------------------------------------------------------------------ */
+#define MAX_LOADED 16
 
 struct elf_soinfo {
-    char path[260];
-    uint8_t *load_base;
-    size_t load_size;
-    void *entry;
+    char           path[MAX_PATH];
+    uint8_t       *base;         /* base of the mapped region */
+    size_t         size;         /* total mapped size */
+    int            is_64bit;
 
-    /* Dynamic section pointers */
-    Elf32_Sym  *symtab;
-    const char *strtab;
-    uint32_t   *hash;
-    Elf32_Rel  *rel;
-    size_t      rel_count;
-    Elf32_Rel  *plt_rel;
-    size_t      plt_rel_count;
+    /* 32-bit pointers (valid when !is_64bit) */
+    Elf32_Dyn     *dynamic32;
+    Elf32_Sym     *symtab32;
+    const char    *strtab;
+    size_t         strtab_size;
+    Elf32_Rel     *rel;
+    size_t         rel_count;
+    Elf32_Rel     *plt_rel;
+    size_t         plt_rel_count;
+    uint32_t      *gnu_hash;
+    uint32_t      *sysv_hash;
+    Elf32_Addr     init_func;
+    Elf32_Addr    *init_array;
+    size_t         init_array_count;
 
-    /* Init/fini */
-    void (*init_func)(void);
-    void (**init_array)(void);
-    size_t init_array_count;
+    /* 64-bit pointers (valid when is_64bit) */
+    Elf64_Dyn     *dynamic64;
+    Elf64_Sym     *symtab64;
+    Elf64_Rela    *rela;
+    size_t         rela_count;
+    Elf64_Rela    *plt_rela;
+    size_t         plt_rela_count;
+    Elf64_Addr     init_func64;
+    Elf64_Addr    *init_array64;
+    size_t         init_array64_count;
 
-    /* JNI_OnLoad */
-    int (*jni_onload)(void *, void *);
+    int            ref_count;
 };
 
-/* ------------------------------------------------------------------ */
-/* File reading                                                        */
-/* ------------------------------------------------------------------ */
+static elf_soinfo_t g_loaded[MAX_LOADED];
+static int g_loaded_count;
+
+/* ========================================================================
+ * File reading helper
+ * ======================================================================== */
 
 static uint8_t *read_file(const char *path, size_t *out_size)
 {
-    FILE *f;
-    uint8_t *buf;
-    long sz;
+    wchar_t wpath[MAX_PATH];
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH);
 
-    f = fopen(path, "rb");
-    if (!f) { set_error("cannot open: %s", path); return NULL; }
+    CREATEFILE2_EXTENDED_PARAMETERS params;
+    memset(&params, 0, sizeof(params));
+    params.dwSize = sizeof(params);
+    params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
 
-    fseek(f, 0, SEEK_END);
-    sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    HANDLE h = CreateFile2(wpath, GENERIC_READ, FILE_SHARE_READ,
+                           OPEN_EXISTING, &params);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
 
-    buf = (uint8_t *)malloc(sz);
-    if (!buf) { fclose(f); set_error("OOM reading %s", path); return NULL; }
+    FILE_STANDARD_INFO info;
+    if (!GetFileInformationByHandleEx(h, FileStandardInfo, &info, sizeof(info))) {
+        CloseHandle(h);
+        return NULL;
+    }
 
-    fread(buf, 1, sz, f);
-    fclose(f);
+    size_t file_size = (size_t)info.EndOfFile.QuadPart;
+    uint8_t *buf = (uint8_t*)malloc(file_size);
+    if (!buf) { CloseHandle(h); return NULL; }
 
-    *out_size = (size_t)sz;
+    DWORD bytes_read;
+    /* Read in chunks for large files */
+    size_t total_read = 0;
+    while (total_read < file_size) {
+        DWORD chunk = (DWORD)((file_size - total_read > 0x7FFFFFFF) ?
+                              0x7FFFFFFF : (file_size - total_read));
+        if (!ReadFile(h, buf + total_read, chunk, &bytes_read, NULL) || bytes_read == 0) {
+            free(buf);
+            CloseHandle(h);
+            return NULL;
+        }
+        total_read += bytes_read;
+    }
+
+    CloseHandle(h);
+    *out_size = file_size;
     return buf;
 }
 
-/* ------------------------------------------------------------------ */
-/* ELF loading                                                         */
-/* ------------------------------------------------------------------ */
+/* ========================================================================
+ * 32-bit ARM ELF loading
+ * ======================================================================== */
 
-/* ARM relocation types */
-#define R_ARM_NONE         0
-#define R_ARM_ABS32        2
-#define R_ARM_REL32        3
-#define R_ARM_GLOB_DAT    21
-#define R_ARM_JUMP_SLOT   22
-#define R_ARM_RELATIVE    23
-
-/* AArch64 relocation types */
-#define R_AARCH64_ABS64       257
-#define R_AARCH64_GLOB_DAT   1025
-#define R_AARCH64_JUMP_SLOT  1026
-#define R_AARCH64_RELATIVE   1027
-
-#define PT_LOAD    1
-#define PT_DYNAMIC 2
-
-#define DT_NULL     0
-#define DT_NEEDED   1
-#define DT_HASH     4
-#define DT_STRTAB   5
-#define DT_SYMTAB   6
-#define DT_RELA     7
-#define DT_RELASZ   8
-#define DT_REL     17
-#define DT_RELSZ   18
-#define DT_INIT    12
-#define DT_INIT_ARRAY  25
-#define DT_INIT_ARRAYSZ 27
-#define DT_JMPREL  23
-#define DT_PLTRELSZ 2
-#define DT_PLTREL  20
-
-static const char *soinfo_sym_name(elf_soinfo_t *si, int sym_idx)
+static int load_elf32(elf_soinfo_t *si, const uint8_t *file_data, size_t file_size)
 {
-    if (!si->symtab || !si->strtab) return "";
-    return si->strtab + si->symtab[sym_idx].st_name;
-}
+    const Elf32_Ehdr *ehdr = (const Elf32_Ehdr*)file_data;
 
-static int apply_relocations(elf_soinfo_t *si, Elf32_Rel *rels, size_t count)
-{
-    size_t i;
-    for (i = 0; i < count; i++) {
-        uint32_t *target = (uint32_t *)(si->load_base + rels[i].r_offset);
-        uint32_t sym_idx = ELF32_R_SYM(rels[i].r_info);
-        uint32_t type    = ELF32_R_TYPE(rels[i].r_info);
-        void *sym_addr = NULL;
+    if (ehdr->e_machine != EM_ARM) {
+        set_error("Not an ARM ELF (machine=%d)", ehdr->e_machine);
+        return -1;
+    }
+    if (ehdr->e_type != ET_DYN) {
+        set_error("Not a shared object (type=%d)", ehdr->e_type);
+        return -1;
+    }
 
-        if (sym_idx != 0) {
-            const char *name = soinfo_sym_name(si, sym_idx);
-            sym_addr = resolve_symbol(name);
-            if (!sym_addr && ELF32_ST_BIND(si->symtab[sym_idx].st_info) != 2) {
-                /* STB_WEAK = 2; non-weak unresolved is an error */
-                fprintf(stderr, "[elf_loader] unresolved: %s (stubbing)\n", name);
+    si->is_64bit = 0;
+
+    /* Find load bounds */
+    const Elf32_Phdr *phdr = (const Elf32_Phdr*)(file_data + ehdr->e_phoff);
+    Elf32_Addr min_vaddr = 0xFFFFFFFF, max_vaddr = 0;
+
+    for (int i = 0; i < ehdr->e_phnum; i++) {
+        if (phdr[i].p_type != PT_LOAD) continue;
+        if (phdr[i].p_vaddr < min_vaddr) min_vaddr = phdr[i].p_vaddr;
+        Elf32_Addr end = phdr[i].p_vaddr + phdr[i].p_memsz;
+        if (end > max_vaddr) max_vaddr = end;
+    }
+
+    /* Page-align */
+    min_vaddr &= ~0xFFF;
+    max_vaddr = (max_vaddr + 0xFFF) & ~0xFFF;
+    si->size = max_vaddr - min_vaddr;
+
+    /* Allocate memory (RWX so we can relocate then set proper protections) */
+    si->base = (uint8_t*)VirtualAlloc(NULL, si->size,
+                                       MEM_COMMIT | MEM_RESERVE,
+                                       PAGE_EXECUTE_READWRITE);
+    if (!si->base) {
+        set_error("VirtualAlloc failed for %u bytes", (unsigned)si->size);
+        return -1;
+    }
+
+    memset(si->base, 0, si->size);
+
+    /* Load PT_LOAD segments */
+    for (int i = 0; i < ehdr->e_phnum; i++) {
+        if (phdr[i].p_type != PT_LOAD) continue;
+
+        uint8_t *dest = si->base + (phdr[i].p_vaddr - min_vaddr);
+        if (phdr[i].p_filesz > 0) {
+            if (phdr[i].p_offset + phdr[i].p_filesz > file_size) {
+                set_error("PT_LOAD segment extends past file end");
+                return -1;
             }
-        }
-
-        switch (type) {
-        case R_ARM_RELATIVE:
-            *target += (uint32_t)(uintptr_t)si->load_base;
-            break;
-        case R_ARM_ABS32:
-        case R_ARM_GLOB_DAT:
-        case R_ARM_JUMP_SLOT:
-            if (sym_addr)
-                *target = (uint32_t)(uintptr_t)sym_addr;
-            break;
-        case R_ARM_REL32:
-            if (sym_addr)
-                *target = (uint32_t)((uintptr_t)sym_addr -
-                          (uintptr_t)target);
-            break;
-        case R_ARM_NONE:
-            break;
-        default:
-            fprintf(stderr, "[elf_loader] unknown reloc type %u\n", type);
-            break;
-        }
-    }
-    return 0;
-}
-
-elf_soinfo_t *elf_dlopen(const char *path, int flags)
-{
-    uint8_t *file_data = NULL;
-    size_t file_size = 0;
-    elf_soinfo_t *si = NULL;
-    Elf32_Ehdr *ehdr;
-    Elf32_Phdr *phdr;
-    int i;
-    uint32_t load_min = 0xFFFFFFFF, load_max = 0;
-    size_t total_size;
-    uint8_t *base;
-
-    file_data = read_file(path, &file_size);
-    if (!file_data) return NULL;
-
-    ehdr = (Elf32_Ehdr *)file_data;
-
-    /* Verify ELF magic */
-    if (memcmp(ehdr->e_ident, "\x7f""ELF", 4) != 0) {
-        set_error("not an ELF file: %s", path);
-        free(file_data);
-        return NULL;
-    }
-
-    /* Check for ARM */
-    if (ehdr->e_machine != 40 && ehdr->e_machine != 183) {
-        set_error("not ARM ELF (machine=%d): %s", ehdr->e_machine, path);
-        free(file_data);
-        return NULL;
-    }
-
-    si = (elf_soinfo_t *)calloc(1, sizeof(elf_soinfo_t));
-    if (!si) { free(file_data); return NULL; }
-    strncpy(si->path, path, sizeof(si->path) - 1);
-
-    phdr = (Elf32_Phdr *)(file_data + ehdr->e_phoff);
-
-    /* Pass 1: find load range */
-    for (i = 0; i < ehdr->e_phnum; i++) {
-        if (phdr[i].p_type == PT_LOAD) {
-            uint32_t seg_end = phdr[i].p_vaddr + phdr[i].p_memsz;
-            if (phdr[i].p_vaddr < load_min) load_min = phdr[i].p_vaddr;
-            if (seg_end > load_max) load_max = seg_end;
+            memcpy(dest, file_data + phdr[i].p_offset, phdr[i].p_filesz);
         }
     }
 
-    if (load_min >= load_max) {
-        set_error("no LOAD segments in %s", path);
-        free(si); free(file_data); return NULL;
-    }
-
-    total_size = load_max - load_min;
-    total_size = (total_size + 4095) & ~4095u;
-
-#ifdef _WIN32
-    base = (uint8_t *)VirtualAlloc(NULL, total_size,
-                                    MEM_COMMIT | MEM_RESERVE,
-                                    PAGE_EXECUTE_READWRITE);
-#else
-    base = (uint8_t *)mmap(NULL, total_size,
-                           PROT_READ | PROT_WRITE | PROT_EXEC,
-                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED) base = NULL;
-#endif
-
-    if (!base) {
-        set_error("VirtualAlloc failed for %zu bytes", total_size);
-        free(si); free(file_data); return NULL;
-    }
-
-    si->load_base = base - load_min;
-    si->load_size = total_size;
-
-    /* Pass 2: copy LOAD segments */
-    for (i = 0; i < ehdr->e_phnum; i++) {
-        if (phdr[i].p_type == PT_LOAD) {
-            memcpy(si->load_base + phdr[i].p_vaddr,
-                   file_data + phdr[i].p_offset,
-                   phdr[i].p_filesz);
-            /* Zero BSS */
-            if (phdr[i].p_memsz > phdr[i].p_filesz) {
-                memset(si->load_base + phdr[i].p_vaddr + phdr[i].p_filesz,
-                       0, phdr[i].p_memsz - phdr[i].p_filesz);
-            }
-        }
-    }
-
-    /* Pass 3: process DYNAMIC segment */
-    for (i = 0; i < ehdr->e_phnum; i++) {
+    /* Find PT_DYNAMIC */
+    for (int i = 0; i < ehdr->e_phnum; i++) {
         if (phdr[i].p_type == PT_DYNAMIC) {
-            Elf32_Dyn *dyn = (Elf32_Dyn *)(si->load_base + phdr[i].p_vaddr);
-            size_t rel_sz = 0, plt_rel_sz = 0;
-
-            while (dyn->d_tag != DT_NULL) {
-                switch (dyn->d_tag) {
-                case DT_SYMTAB:
-                    si->symtab = (Elf32_Sym *)(si->load_base + dyn->d_un.d_ptr);
-                    break;
-                case DT_STRTAB:
-                    si->strtab = (const char *)(si->load_base + dyn->d_un.d_ptr);
-                    break;
-                case DT_HASH:
-                    si->hash = (uint32_t *)(si->load_base + dyn->d_un.d_ptr);
-                    break;
-                case DT_REL:
-                    si->rel = (Elf32_Rel *)(si->load_base + dyn->d_un.d_ptr);
-                    break;
-                case DT_RELSZ:
-                    rel_sz = dyn->d_un.d_val;
-                    break;
-                case DT_JMPREL:
-                    si->plt_rel = (Elf32_Rel *)(si->load_base + dyn->d_un.d_ptr);
-                    break;
-                case DT_PLTRELSZ:
-                    plt_rel_sz = dyn->d_un.d_val;
-                    break;
-                case DT_INIT:
-                    si->init_func = (void (*)(void))(si->load_base + dyn->d_un.d_ptr);
-                    break;
-                case DT_INIT_ARRAY:
-                    si->init_array = (void (**)(void))(si->load_base + dyn->d_un.d_ptr);
-                    break;
-                case DT_INIT_ARRAYSZ:
-                    si->init_array_count = dyn->d_un.d_val / sizeof(void *);
-                    break;
-                }
-                dyn++;
-            }
-
-            if (si->rel && rel_sz)
-                si->rel_count = rel_sz / sizeof(Elf32_Rel);
-            if (si->plt_rel && plt_rel_sz)
-                si->plt_rel_count = plt_rel_sz / sizeof(Elf32_Rel);
+            si->dynamic32 = (Elf32_Dyn*)(si->base + (phdr[i].p_vaddr - min_vaddr));
+            break;
         }
+    }
+
+    if (!si->dynamic32) {
+        set_error("No PT_DYNAMIC segment");
+        return -1;
+    }
+
+    /* Parse dynamic section */
+    Elf32_Addr base_off = (Elf32_Addr)(uintptr_t)si->base - min_vaddr;
+    size_t rel_size = 0, relsz = 0, pltrelsz = 0;
+    int pltrel_type = 0;
+    Elf32_Addr jmprel = 0, rel_addr = 0;
+    Elf32_Addr init_array_addr = 0;
+    size_t init_array_sz = 0;
+
+    for (Elf32_Dyn *d = si->dynamic32; d->d_tag != DT_NULL; d++) {
+        switch (d->d_tag) {
+        case DT_SYMTAB:
+            si->symtab32 = (Elf32_Sym*)(d->d_un.d_ptr + base_off);
+            break;
+        case DT_STRTAB:
+            si->strtab = (const char*)(d->d_un.d_ptr + base_off);
+            break;
+        case DT_STRSZ:
+            si->strtab_size = d->d_un.d_val;
+            break;
+        case DT_REL:
+            rel_addr = d->d_un.d_ptr;
+            break;
+        case DT_RELSZ:
+            relsz = d->d_un.d_val;
+            break;
+        case DT_JMPREL:
+            jmprel = d->d_un.d_ptr;
+            break;
+        case DT_PLTRELSZ:
+            pltrelsz = d->d_un.d_val;
+            break;
+        case DT_PLTREL:
+            pltrel_type = d->d_un.d_val;
+            break;
+        case DT_INIT:
+            si->init_func = d->d_un.d_ptr + base_off;
+            break;
+        case DT_INIT_ARRAY:
+            init_array_addr = d->d_un.d_ptr;
+            break;
+        case DT_INIT_ARRAYSZ:
+            init_array_sz = d->d_un.d_val;
+            break;
+        case DT_HASH:
+            si->sysv_hash = (uint32_t*)(d->d_un.d_ptr + base_off);
+            break;
+        case DT_GNU_HASH:
+            si->gnu_hash = (uint32_t*)(d->d_un.d_ptr + base_off);
+            break;
+        }
+    }
+
+    if (rel_addr) {
+        si->rel = (Elf32_Rel*)(rel_addr + base_off);
+        si->rel_count = relsz / sizeof(Elf32_Rel);
+    }
+    if (jmprel && pltrel_type == DT_REL) {
+        si->plt_rel = (Elf32_Rel*)(jmprel + base_off);
+        si->plt_rel_count = pltrelsz / sizeof(Elf32_Rel);
+    }
+    if (init_array_addr && init_array_sz) {
+        si->init_array = (Elf32_Addr*)(init_array_addr + base_off);
+        si->init_array_count = init_array_sz / sizeof(Elf32_Addr);
     }
 
     /* Apply relocations */
-    if (si->rel && si->rel_count)
-        apply_relocations(si, si->rel, si->rel_count);
-    if (si->plt_rel && si->plt_rel_count)
-        apply_relocations(si, si->plt_rel, si->plt_rel_count);
+    for (size_t i = 0; i < si->rel_count; i++) {
+        uint32_t type = ELF32_R_TYPE(si->rel[i].r_info);
+        uint32_t sym  = ELF32_R_SYM(si->rel[i].r_info);
+        uint32_t *target = (uint32_t*)(si->base + si->rel[i].r_offset - min_vaddr);
 
-    /* Look up JNI_OnLoad */
-    si->jni_onload = (int (*)(void *, void *))elf_dlsym(si, "JNI_OnLoad");
+        switch (type) {
+        case R_ARM_RELATIVE:
+            *target += (uint32_t)(uintptr_t)si->base - min_vaddr;
+            break;
+        case R_ARM_ABS32:
+        case R_ARM_GLOB_DAT:
+        case R_ARM_JUMP_SLOT: {
+            const char *sym_name = si->strtab + si->symtab32[sym].st_name;
+            void *resolved = resolve_symbol(sym_name);
+            if (!resolved && ELF32_ST_BIND(si->symtab32[sym].st_info) != STB_WEAK) {
+                /* Log but don't fail — use a stub that crashes if called */
+                OutputDebugStringA("ELF: unresolved symbol: ");
+                OutputDebugStringA(sym_name);
+                OutputDebugStringA("\n");
+            }
+            *target = (uint32_t)(uintptr_t)(resolved ? resolved : (void*)0);
+            break;
+        }
+        case R_ARM_REL32: {
+            const char *sym_name = si->strtab + si->symtab32[sym].st_name;
+            void *resolved = resolve_symbol(sym_name);
+            if (resolved) {
+                *target = (uint32_t)((uintptr_t)resolved - (uintptr_t)target);
+            }
+            break;
+        }
+        case R_ARM_NONE:
+            break;
+        default:
+            OutputDebugStringA("ELF: unknown ARM reloc type\n");
+            break;
+        }
+    }
 
-    si->entry = (void *)(si->load_base + ehdr->e_entry);
+    /* Apply PLT relocations */
+    for (size_t i = 0; i < si->plt_rel_count; i++) {
+        uint32_t type = ELF32_R_TYPE(si->plt_rel[i].r_info);
+        uint32_t sym  = ELF32_R_SYM(si->plt_rel[i].r_info);
+        uint32_t *target = (uint32_t*)(si->base + si->plt_rel[i].r_offset - min_vaddr);
+
+        if (type == R_ARM_JUMP_SLOT) {
+            const char *sym_name = si->strtab + si->symtab32[sym].st_name;
+            void *resolved = resolve_symbol(sym_name);
+            if (resolved) {
+                *target = (uint32_t)(uintptr_t)resolved;
+            } else if (ELF32_ST_BIND(si->symtab32[sym].st_info) != STB_WEAK) {
+                OutputDebugStringA("ELF: unresolved PLT: ");
+                OutputDebugStringA(sym_name);
+                OutputDebugStringA("\n");
+            }
+        }
+    }
+
+    return 0;
+}
+
+/* ========================================================================
+ * 64-bit ARM64 ELF loading
+ * ======================================================================== */
+
+static int load_elf64(elf_soinfo_t *si, const uint8_t *file_data, size_t file_size)
+{
+    const Elf64_Ehdr *ehdr = (const Elf64_Ehdr*)file_data;
+
+    if (ehdr->e_machine != EM_AARCH64) {
+        set_error("Not an AArch64 ELF (machine=%d)", ehdr->e_machine);
+        return -1;
+    }
+    if (ehdr->e_type != ET_DYN) {
+        set_error("Not a shared object (type=%d)", ehdr->e_type);
+        return -1;
+    }
+
+    si->is_64bit = 1;
+
+    /* Find load bounds */
+    const Elf64_Phdr *phdr = (const Elf64_Phdr*)(file_data + ehdr->e_phoff);
+    uint64_t min_vaddr = UINT64_MAX, max_vaddr = 0;
+
+    for (int i = 0; i < ehdr->e_phnum; i++) {
+        if (phdr[i].p_type != PT_LOAD) continue;
+        if (phdr[i].p_vaddr < min_vaddr) min_vaddr = phdr[i].p_vaddr;
+        uint64_t end = phdr[i].p_vaddr + phdr[i].p_memsz;
+        if (end > max_vaddr) max_vaddr = end;
+    }
+
+    min_vaddr &= ~(uint64_t)0xFFF;
+    max_vaddr = (max_vaddr + 0xFFF) & ~(uint64_t)0xFFF;
+    si->size = (size_t)(max_vaddr - min_vaddr);
+
+    si->base = (uint8_t*)VirtualAlloc(NULL, si->size,
+                                       MEM_COMMIT | MEM_RESERVE,
+                                       PAGE_EXECUTE_READWRITE);
+    if (!si->base) {
+        set_error("VirtualAlloc failed for %llu bytes", (unsigned long long)si->size);
+        return -1;
+    }
+
+    memset(si->base, 0, si->size);
+
+    /* Load segments */
+    for (int i = 0; i < ehdr->e_phnum; i++) {
+        if (phdr[i].p_type != PT_LOAD) continue;
+        uint8_t *dest = si->base + (size_t)(phdr[i].p_vaddr - min_vaddr);
+        if (phdr[i].p_filesz > 0) {
+            if (phdr[i].p_offset + phdr[i].p_filesz > file_size) {
+                set_error("PT_LOAD segment extends past file");
+                return -1;
+            }
+            memcpy(dest, file_data + phdr[i].p_offset, (size_t)phdr[i].p_filesz);
+        }
+    }
+
+    /* Find PT_DYNAMIC */
+    for (int i = 0; i < ehdr->e_phnum; i++) {
+        if (phdr[i].p_type == PT_DYNAMIC) {
+            si->dynamic64 = (Elf64_Dyn*)(si->base + (size_t)(phdr[i].p_vaddr - min_vaddr));
+            break;
+        }
+    }
+
+    if (!si->dynamic64) {
+        set_error("No PT_DYNAMIC segment");
+        return -1;
+    }
+
+    /* Parse dynamic section */
+    uint64_t base_off = (uint64_t)(uintptr_t)si->base - min_vaddr;
+    uint64_t rela_addr = 0, relasz = 0;
+    uint64_t jmprel_addr = 0, pltrelsz = 0;
+    int pltrel_type = 0;
+    uint64_t init_array_addr = 0, init_array_sz = 0;
+
+    for (Elf64_Dyn *d = si->dynamic64; d->d_tag != DT_NULL; d++) {
+        switch ((int)d->d_tag) {
+        case DT_SYMTAB:
+            si->symtab64 = (Elf64_Sym*)(uintptr_t)(d->d_un.d_ptr + base_off);
+            break;
+        case DT_STRTAB:
+            si->strtab = (const char*)(uintptr_t)(d->d_un.d_ptr + base_off);
+            break;
+        case DT_STRSZ:
+            si->strtab_size = (size_t)d->d_un.d_val;
+            break;
+        case DT_RELA:
+            rela_addr = d->d_un.d_ptr;
+            break;
+        case DT_RELASZ:
+            relasz = d->d_un.d_val;
+            break;
+        case DT_JMPREL:
+            jmprel_addr = d->d_un.d_ptr;
+            break;
+        case DT_PLTRELSZ:
+            pltrelsz = d->d_un.d_val;
+            break;
+        case DT_PLTREL:
+            pltrel_type = (int)d->d_un.d_val;
+            break;
+        case DT_INIT:
+            si->init_func64 = d->d_un.d_ptr + base_off;
+            break;
+        case DT_INIT_ARRAY:
+            init_array_addr = d->d_un.d_ptr;
+            break;
+        case DT_INIT_ARRAYSZ:
+            init_array_sz = d->d_un.d_val;
+            break;
+        }
+    }
+
+    if (rela_addr) {
+        si->rela = (Elf64_Rela*)(uintptr_t)(rela_addr + base_off);
+        si->rela_count = (size_t)(relasz / sizeof(Elf64_Rela));
+    }
+    if (jmprel_addr) {
+        si->plt_rela = (Elf64_Rela*)(uintptr_t)(jmprel_addr + base_off);
+        si->plt_rela_count = (size_t)(pltrelsz / sizeof(Elf64_Rela));
+    }
+    if (init_array_addr && init_array_sz) {
+        si->init_array64 = (Elf64_Addr*)(uintptr_t)(init_array_addr + base_off);
+        si->init_array64_count = (size_t)(init_array_sz / sizeof(Elf64_Addr));
+    }
+
+    /* Apply RELA relocations */
+    for (size_t i = 0; i < si->rela_count; i++) {
+        uint32_t type = ELF64_R_TYPE(si->rela[i].r_info);
+        uint32_t sym  = (uint32_t)ELF64_R_SYM(si->rela[i].r_info);
+        uint64_t *target = (uint64_t*)(si->base + (size_t)(si->rela[i].r_offset - min_vaddr));
+
+        switch (type) {
+        case R_AARCH64_RELATIVE:
+            *target = (uint64_t)(uintptr_t)si->base + si->rela[i].r_addend - min_vaddr;
+            break;
+        case R_AARCH64_ABS64:
+        case R_AARCH64_GLOB_DAT:
+        case R_AARCH64_JUMP_SLOT: {
+            const char *sym_name = si->strtab + si->symtab64[sym].st_name;
+            void *resolved = resolve_symbol(sym_name);
+            if (!resolved && ELF64_ST_BIND(si->symtab64[sym].st_info) != STB_WEAK) {
+                OutputDebugStringA("ELF64: unresolved: ");
+                OutputDebugStringA(sym_name);
+                OutputDebugStringA("\n");
+            }
+            uint64_t val = resolved ? (uint64_t)(uintptr_t)resolved : 0;
+            *target = val + si->rela[i].r_addend;
+            break;
+        }
+        case R_AARCH64_NONE:
+            break;
+        default:
+            OutputDebugStringA("ELF64: unknown reloc type\n");
+            break;
+        }
+    }
+
+    /* Apply PLT RELA relocations */
+    for (size_t i = 0; i < si->plt_rela_count; i++) {
+        uint32_t type = ELF64_R_TYPE(si->plt_rela[i].r_info);
+        uint32_t sym  = (uint32_t)ELF64_R_SYM(si->plt_rela[i].r_info);
+        uint64_t *target = (uint64_t*)(si->base + (size_t)(si->plt_rela[i].r_offset - min_vaddr));
+
+        if (type == R_AARCH64_JUMP_SLOT) {
+            const char *sym_name = si->strtab + si->symtab64[sym].st_name;
+            void *resolved = resolve_symbol(sym_name);
+            if (resolved) {
+                *target = (uint64_t)(uintptr_t)resolved + si->plt_rela[i].r_addend;
+            } else if (ELF64_ST_BIND(si->symtab64[sym].st_info) != STB_WEAK) {
+                OutputDebugStringA("ELF64: unresolved PLT: ");
+                OutputDebugStringA(sym_name);
+                OutputDebugStringA("\n");
+            }
+        }
+    }
+
+    return 0;
+}
+
+/* ========================================================================
+ * Public API
+ * ======================================================================== */
+
+elf_soinfo_t *elf_dlopen(const char *path, int flags)
+{
+    (void)flags;
+
+    EnterCriticalSection(&g_loader_lock);
+    g_error_buf[0] = 0;
+
+    /* Check if already loaded */
+    for (int i = 0; i < g_loaded_count; i++) {
+        if (strcmp(g_loaded[i].path, path) == 0) {
+            g_loaded[i].ref_count++;
+            LeaveCriticalSection(&g_loader_lock);
+            return &g_loaded[i];
+        }
+    }
+
+    if (g_loaded_count >= MAX_LOADED) {
+        set_error("Too many loaded libraries");
+        LeaveCriticalSection(&g_loader_lock);
+        return NULL;
+    }
+
+    /* Read the file */
+    size_t file_size = 0;
+    uint8_t *file_data = read_file(path, &file_size);
+    if (!file_data) {
+        set_error("Failed to read: %s", path);
+        LeaveCriticalSection(&g_loader_lock);
+        return NULL;
+    }
+
+    /* Validate ELF magic */
+    if (file_size < 16 ||
+        file_data[0] != ELFMAG0 || file_data[1] != ELFMAG1 ||
+        file_data[2] != ELFMAG2 || file_data[3] != ELFMAG3) {
+        set_error("Not an ELF file: %s", path);
+        free(file_data);
+        LeaveCriticalSection(&g_loader_lock);
+        return NULL;
+    }
+
+    elf_soinfo_t *si = &g_loaded[g_loaded_count];
+    memset(si, 0, sizeof(*si));
+    strncpy(si->path, path, MAX_PATH - 1);
+    si->ref_count = 1;
+
+    int ret;
+    if (file_data[4] == ELFCLASS64) {
+        ret = load_elf64(si, file_data, file_size);
+    } else if (file_data[4] == ELFCLASS32) {
+        ret = load_elf32(si, file_data, file_size);
+    } else {
+        set_error("Unknown ELF class: %d", file_data[4]);
+        ret = -1;
+    }
 
     free(file_data);
 
-    fprintf(stderr, "[elf_loader] loaded %s at %p (%zu bytes)\n",
-            path, (void *)base, total_size);
+    if (ret != 0) {
+        if (si->base) VirtualFree(si->base, 0, MEM_RELEASE);
+        memset(si, 0, sizeof(*si));
+        LeaveCriticalSection(&g_loader_lock);
+        return NULL;
+    }
+
+    g_loaded_count++;
+    LeaveCriticalSection(&g_loader_lock);
+
+    /* Call init functions */
+    if (!si->is_64bit) {
+        if (si->init_func) {
+            typedef void (*init_fn)(void);
+            ((init_fn)(uintptr_t)si->init_func)();
+        }
+        if (si->init_array) {
+            for (size_t i = 0; i < si->init_array_count; i++) {
+                if (si->init_array[i] && si->init_array[i] != (Elf32_Addr)-1) {
+                    typedef void (*init_fn)(void);
+                    ((init_fn)(uintptr_t)si->init_array[i])();
+                }
+            }
+        }
+    } else {
+        if (si->init_func64) {
+            typedef void (*init_fn)(void);
+            ((init_fn)(uintptr_t)si->init_func64)();
+        }
+        if (si->init_array64) {
+            for (size_t i = 0; i < si->init_array64_count; i++) {
+                if (si->init_array64[i] && si->init_array64[i] != (Elf64_Addr)-1) {
+                    typedef void (*init_fn)(void);
+                    ((init_fn)(uintptr_t)si->init_array64[i])();
+                }
+            }
+        }
+    }
 
     return si;
 }
 
 void *elf_dlsym(elf_soinfo_t *handle, const char *symbol)
 {
-    uint32_t nbuckets, i;
-    if (!handle || !handle->symtab || !handle->strtab || !handle->hash)
+    if (!handle || !symbol) return NULL;
+
+    if (!handle->is_64bit) {
+        /* Walk the symbol table using SYSV hash or linear scan */
+        if (!handle->symtab32 || !handle->strtab) return NULL;
+
+        if (handle->sysv_hash) {
+            uint32_t nbucket = handle->sysv_hash[0];
+            uint32_t nchain  = handle->sysv_hash[1];
+            uint32_t *bucket = &handle->sysv_hash[2];
+            uint32_t *chain  = &handle->sysv_hash[2 + nbucket];
+
+            /* ELF SYSV hash */
+            uint32_t h = 0;
+            const char *p = symbol;
+            while (*p) {
+                h = (h << 4) + (unsigned char)*p++;
+                uint32_t g = h & 0xf0000000;
+                if (g) h ^= g >> 24;
+                h &= ~g;
+            }
+
+            for (uint32_t idx = bucket[h % nbucket]; idx != 0; idx = chain[idx]) {
+                if (idx >= nchain) break;
+                Elf32_Sym *s = &handle->symtab32[idx];
+                if (s->st_shndx != SHN_UNDEF &&
+                    strcmp(handle->strtab + s->st_name, symbol) == 0) {
+                    return (void*)((uintptr_t)handle->base + s->st_value);
+                }
+            }
+        }
+        /* Fallback: brute-force (need nchain from hash) */
         return NULL;
+    } else {
+        /* 64-bit symbol lookup */
+        if (!handle->symtab64 || !handle->strtab) return NULL;
 
-    nbuckets = handle->hash[0];
-    /* hash[1] = nchains */
-    /* hash[2..2+nbuckets-1] = buckets */
-    /* hash[2+nbuckets..] = chains */
+        /* Use SYSV hash if available (also works for 64-bit) */
+        /* For now, we'll rely on callers using exported symbols which
+         * are typically in the SYSV hash chain */
+        uint32_t *hash = (uint32_t*)(handle->sysv_hash ? handle->sysv_hash : handle->gnu_hash);
+        if (!hash) return NULL;
 
-    /* Simple linear search through symtab (hash lookup would be faster
-       but linear is fine for PoC) */
-    for (i = 0; i < handle->hash[1]; i++) {
-        Elf32_Sym *sym = &handle->symtab[i];
-        if (sym->st_shndx == 0) continue; /* undefined */
-        const char *name = handle->strtab + sym->st_name;
-        if (strcmp(name, symbol) == 0)
-            return (void *)(handle->load_base + sym->st_value);
+        uint32_t nbucket = hash[0];
+        uint32_t nchain  = hash[1];
+        uint32_t *bucket = &hash[2];
+        uint32_t *chain  = &hash[2 + nbucket];
+
+        uint32_t h = 0;
+        const char *p = symbol;
+        while (*p) {
+            h = (h << 4) + (unsigned char)*p++;
+            uint32_t g = h & 0xf0000000;
+            if (g) h ^= g >> 24;
+            h &= ~g;
+        }
+
+        for (uint32_t idx = bucket[h % nbucket]; idx != 0; idx = chain[idx]) {
+            if (idx >= nchain) break;
+            Elf64_Sym *s = &handle->symtab64[idx];
+            if (s->st_shndx != SHN_UNDEF &&
+                strcmp(handle->strtab + s->st_name, symbol) == 0) {
+                return (void*)((uintptr_t)handle->base + (size_t)s->st_value);
+            }
+        }
+        return NULL;
     }
-    return NULL;
 }
 
 int elf_dlclose(elf_soinfo_t *handle)
 {
     if (!handle) return -1;
 
-#ifdef _WIN32
-    if (handle->load_base)
-        VirtualFree(handle->load_base, 0, MEM_RELEASE);
-#else
-    if (handle->load_base)
-        munmap(handle->load_base, handle->load_size);
-#endif
-
-    free(handle);
+    EnterCriticalSection(&g_loader_lock);
+    handle->ref_count--;
+    if (handle->ref_count <= 0) {
+        if (handle->base) {
+            VirtualFree(handle->base, 0, MEM_RELEASE);
+        }
+        memset(handle, 0, sizeof(*handle));
+    }
+    LeaveCriticalSection(&g_loader_lock);
     return 0;
 }
 
 int elf_call_jni_onload(elf_soinfo_t *handle, void *fake_jvm)
 {
-    if (!handle || !handle->jni_onload) return -1;
+    if (!handle) return -1;
 
-    fprintf(stderr, "[elf_loader] calling JNI_OnLoad\n");
-
-    /* Run DT_INIT first */
-    if (handle->init_func)
-        handle->init_func();
-
-    /* Run DT_INIT_ARRAY */
-    if (handle->init_array) {
-        size_t i;
-        for (i = 0; i < handle->init_array_count; i++) {
-            if (handle->init_array[i])
-                handle->init_array[i]();
-        }
-    }
-
-    return handle->jni_onload(fake_jvm, NULL);
-}
-
-/* ------------------------------------------------------------------ */
-/* High-level init                                                     */
-/* ------------------------------------------------------------------ */
-
-/* Extern declarations for the bridge_jni fake VM */
-extern void *jni_get_fake_jvm(void);
-
-void elf_loader_init(void)
-{
-    fprintf(stderr, "[elf_loader] initialized\n");
-}
-
-void bionic_loader_init(void)
-{
-    elf_loader_init();
-}
-
-int bionic_load_library(const char *path)
-{
-    elf_soinfo_t *si;
-
-    si = elf_dlopen(path, 0);
-    if (!si) {
-        fprintf(stderr, "[loader] failed to load %s: %s\n",
-                path, elf_dlerror());
+    typedef int (*jni_onload_fn)(void*, void*);
+    jni_onload_fn fn = (jni_onload_fn)elf_dlsym(handle, "JNI_OnLoad");
+    if (!fn) {
+        set_error("JNI_OnLoad not found in %s", handle->path);
         return -1;
     }
 
-    /* Call JNI_OnLoad with our fake JavaVM */
-    elf_call_jni_onload(si, jni_get_fake_jvm());
-
-    /* Look up and call ld_app_init / ld_start */
-    typedef void (*ld_app_init_fn)(void);
-    typedef void (*ld_start_fn)(void);
-
-    ld_app_init_fn app_init = (ld_app_init_fn)elf_dlsym(si, "ld_app_init");
-    ld_start_fn start = (ld_start_fn)elf_dlsym(si, "ld_start");
-
-    if (app_init) {
-        fprintf(stderr, "[loader] calling ld_app_init\n");
-        app_init();
-    }
-
-    if (start) {
-        fprintf(stderr, "[loader] calling ld_start\n");
-        start();
-    }
-
-    fprintf(stderr, "[loader] Phoenix core started\n");
-    return 0;
+    return fn(fake_jvm, NULL);
 }

@@ -1,0 +1,451 @@
+/*
+ * bionic_symbols.c — Master symbol registration for the Bionic shim.
+ * Maps symbol names (as they appear in the .so's import table) to
+ * our shim function addresses.
+ */
+
+#include "bionic_symbols.h"
+#include "bionic_libc.h"
+#include "bionic_pthread.h"
+#include "bionic_io.h"
+#include "bionic_net.h"
+#include "bionic_time.h"
+
+/* Helper macro for the symbol table */
+#define SYM(name, func) { name, (void*)(func) }
+
+/* ======================================================================
+ * libc symbols
+ * ====================================================================== */
+
+static const elf_symbol_entry_t libc_symbols[] = {
+    /* errno */
+    SYM("__errno",              bionic___errno),
+
+    /* properties */
+    SYM("__system_property_get", __system_property_get),
+
+    /* process/thread identity */
+    SYM("getpid",   bionic_getpid),
+    SYM("gettid",   bionic_gettid),
+    SYM("tgkill",   bionic_tgkill),
+
+    /* stat */
+    SYM("stat",     bionic_stat),
+    SYM("stat64",   bionic_stat),
+    SYM("lstat",    bionic_lstat),
+    SYM("lstat64",  bionic_lstat),
+    SYM("fstat",    bionic_fstat),
+    SYM("fstat64",  bionic_fstat),
+
+    /* string */
+    SYM("strlcpy",     bionic_strlcpy),
+    SYM("strlcat",     bionic_strlcat),
+    SYM("strndup",     bionic_strndup),
+    SYM("memcpy",      bionic_memcpy),
+    SYM("memmove",     bionic_memmove),
+    SYM("memset",      bionic_memset),
+    SYM("memcmp",      bionic_memcmp),
+    SYM("strlen",      bionic_strlen),
+    SYM("strcpy",      bionic_strcpy),
+    SYM("strncpy",     bionic_strncpy),
+    SYM("strcat",      bionic_strcat),
+    SYM("strcmp",       bionic_strcmp),
+    SYM("strncmp",     bionic_strncmp),
+    SYM("strchr",      bionic_strchr),
+    SYM("strrchr",     bionic_strrchr),
+    SYM("strstr",      bionic_strstr),
+    SYM("strdup",      bionic_strdup),
+    SYM("strerror",    bionic_strerror),
+    SYM("strcasecmp",  bionic_strcasecmp),
+    SYM("strncasecmp", bionic_strncasecmp),
+
+    /* memory */
+    SYM("malloc",          bionic_malloc),
+    SYM("calloc",          bionic_calloc),
+    SYM("realloc",         bionic_realloc),
+    SYM("free",            bionic_free),
+    SYM("memalign",        bionic_memalign),
+    SYM("posix_memalign",  bionic_posix_memalign),
+
+    /* stdio */
+    SYM("printf",          bionic_printf),
+    SYM("fprintf",         bionic_fprintf),
+    SYM("snprintf",        bionic_snprintf),
+    SYM("vsnprintf",       bionic_vsnprintf),
+    SYM("__fortify_chk",   bionic_snprintf),  /* __*_chk variants */
+    SYM("sscanf",          bionic_sscanf),
+
+    /* math */
+    SYM("log",    bionic_log),
+    SYM("log2",   bionic_log2),
+    SYM("exp",    bionic_exp),
+    SYM("pow",    bionic_pow),
+    SYM("sqrt",   bionic_sqrt),
+    SYM("ceil",   bionic_ceil),
+    SYM("floor",  bionic_floor),
+    SYM("round",  bionic_round),
+    SYM("fabs",   bionic_fabs),
+    SYM("logf",   bionic_logf),
+    SYM("expf",   bionic_expf),
+    SYM("sqrtf",  bionic_sqrtf),
+    SYM("ceilf",  bionic_ceilf),
+    SYM("floorf", bionic_floorf),
+    SYM("roundf", bionic_roundf),
+    SYM("fabsf",  bionic_fabsf),
+
+    /* setjmp */
+    SYM("setjmp",     bionic_setjmp),
+    SYM("_setjmp",    bionic__setjmp),
+    SYM("sigsetjmp",  bionic_sigsetjmp),
+    SYM("longjmp",    bionic_longjmp),
+    SYM("siglongjmp", bionic_longjmp),
+
+    /* locale */
+    SYM("setlocale",  bionic_setlocale),
+    SYM("uselocale",  bionic_uselocale),
+
+    /* sort / search / conversion */
+    SYM("qsort",    bionic_qsort),
+    SYM("bsearch",  bionic_bsearch),
+    SYM("atoi",     bionic_atoi),
+    SYM("atol",     bionic_atol),
+    SYM("strtol",   bionic_strtol),
+    SYM("strtoul",  bionic_strtoul),
+    SYM("strtoll",  bionic_strtoll),
+    SYM("strtoull", bionic_strtoull),
+    SYM("strtod",   bionic_strtod),
+
+    /* abort / exit */
+    SYM("abort",   bionic_abort),
+    SYM("_exit",   bionic__exit),
+
+    /* env */
+    SYM("getenv",  bionic_getenv),
+    SYM("setenv",  bionic_setenv),
+
+    /* random */
+    SYM("random",  bionic_random),
+    SYM("rand",    bionic_rand),
+    SYM("srand",   bionic_srand),
+};
+
+/* ======================================================================
+ * pthread symbols
+ * ====================================================================== */
+
+static const elf_symbol_entry_t pthread_symbols[] = {
+    /* mutex */
+    SYM("pthread_mutex_init",        bionic_pthread_mutex_init),
+    SYM("pthread_mutex_destroy",     bionic_pthread_mutex_destroy),
+    SYM("pthread_mutex_lock",        bionic_pthread_mutex_lock),
+    SYM("pthread_mutex_trylock",     bionic_pthread_mutex_trylock),
+    SYM("pthread_mutex_unlock",      bionic_pthread_mutex_unlock),
+    SYM("pthread_mutexattr_init",    bionic_pthread_mutexattr_init),
+    SYM("pthread_mutexattr_destroy", bionic_pthread_mutexattr_destroy),
+    SYM("pthread_mutexattr_settype", bionic_pthread_mutexattr_settype),
+    SYM("pthread_mutexattr_gettype", bionic_pthread_mutexattr_gettype),
+
+    /* condvar */
+    SYM("pthread_cond_init",        bionic_pthread_cond_init),
+    SYM("pthread_cond_destroy",     bionic_pthread_cond_destroy),
+    SYM("pthread_cond_wait",        bionic_pthread_cond_wait),
+    SYM("pthread_cond_timedwait",   bionic_pthread_cond_timedwait),
+    SYM("pthread_cond_signal",      bionic_pthread_cond_signal),
+    SYM("pthread_cond_broadcast",   bionic_pthread_cond_broadcast),
+    SYM("pthread_condattr_init",    bionic_pthread_condattr_init),
+    SYM("pthread_condattr_destroy", bionic_pthread_condattr_destroy),
+
+    /* rwlock */
+    SYM("pthread_rwlock_init",       bionic_pthread_rwlock_init),
+    SYM("pthread_rwlock_destroy",    bionic_pthread_rwlock_destroy),
+    SYM("pthread_rwlock_rdlock",     bionic_pthread_rwlock_rdlock),
+    SYM("pthread_rwlock_tryrdlock",  bionic_pthread_rwlock_tryrdlock),
+    SYM("pthread_rwlock_wrlock",     bionic_pthread_rwlock_wrlock),
+    SYM("pthread_rwlock_trywrlock",  bionic_pthread_rwlock_trywrlock),
+    SYM("pthread_rwlock_unlock",     bionic_pthread_rwlock_unlock),
+
+    /* thread */
+    SYM("pthread_create",          bionic_pthread_create),
+    SYM("pthread_join",            bionic_pthread_join),
+    SYM("pthread_detach",          bionic_pthread_detach),
+    SYM("pthread_self",            bionic_pthread_self),
+    SYM("pthread_equal",           bionic_pthread_equal),
+    SYM("pthread_exit",            bionic_pthread_exit),
+    SYM("pthread_setname_np",      bionic_pthread_setname_np),
+    SYM("pthread_getname_np",      bionic_pthread_getname_np),
+
+    /* attr */
+    SYM("pthread_attr_init",           bionic_pthread_attr_init),
+    SYM("pthread_attr_destroy",        bionic_pthread_attr_destroy),
+    SYM("pthread_attr_setstacksize",   bionic_pthread_attr_setstacksize),
+    SYM("pthread_attr_getstacksize",   bionic_pthread_attr_getstacksize),
+    SYM("pthread_attr_setdetachstate", bionic_pthread_attr_setdetachstate),
+    SYM("pthread_attr_getdetachstate", bionic_pthread_attr_getdetachstate),
+
+    /* once */
+    SYM("pthread_once",  bionic_pthread_once),
+
+    /* TLS */
+    SYM("pthread_key_create",   bionic_pthread_key_create),
+    SYM("pthread_key_delete",   bionic_pthread_key_delete),
+    SYM("pthread_getspecific",  bionic_pthread_getspecific),
+    SYM("pthread_setspecific",  bionic_pthread_setspecific),
+
+    /* semaphore */
+    SYM("sem_init",      bionic_sem_init),
+    SYM("sem_destroy",   bionic_sem_destroy),
+    SYM("sem_wait",      bionic_sem_wait),
+    SYM("sem_trywait",   bionic_sem_trywait),
+    SYM("sem_timedwait", bionic_sem_timedwait),
+    SYM("sem_post",      bionic_sem_post),
+    SYM("sem_getvalue",  bionic_sem_getvalue),
+
+    /* futex */
+    SYM("__futex_wait",  bionic___futex_wait),
+    SYM("__futex_wake",  bionic___futex_wake),
+};
+
+/* ======================================================================
+ * I/O symbols
+ * ====================================================================== */
+
+static const elf_symbol_entry_t io_symbols[] = {
+    SYM("open",       bionic_open),
+    SYM("open64",     bionic_open),
+    SYM("close",      bionic_close),
+    SYM("read",       bionic_read),
+    SYM("write",      bionic_write),
+    SYM("lseek",      bionic_lseek),
+    SYM("lseek64",    bionic_lseek64),
+    SYM("ftruncate",  bionic_ftruncate),
+    SYM("fsync",      bionic_fsync),
+    SYM("fdatasync",  bionic_fdatasync),
+    SYM("dup",        bionic_dup),
+    SYM("dup2",       bionic_dup2),
+    SYM("fcntl",      bionic_fcntl),
+    SYM("ioctl",      bionic_ioctl),
+    SYM("pipe",       bionic_pipe),
+    SYM("pipe2",      bionic_pipe),  /* pipe2 flags ignored */
+    SYM("writev",     bionic_writev),
+    SYM("readv",      bionic_readv),
+
+    SYM("access",     bionic_access),
+    SYM("unlink",     bionic_unlink),
+    SYM("rename",     bionic_rename),
+    SYM("mkdir",      bionic_mkdir),
+    SYM("rmdir",      bionic_rmdir),
+    SYM("getcwd",     bionic_getcwd),
+    SYM("chdir",      bionic_chdir),
+    SYM("chmod",      bionic_chmod),
+    SYM("link",       bionic_link),
+    SYM("symlink",    bionic_symlink),
+    SYM("readlink",   bionic_readlink),
+    SYM("realpath",   bionic_realpath),
+
+    SYM("opendir",    bionic_opendir),
+    SYM("readdir",    bionic_readdir),
+    SYM("closedir",   bionic_closedir),
+    SYM("rewinddir",  bionic_rewinddir),
+
+    SYM("mmap",       bionic_mmap),
+    SYM("mmap2",      bionic_mmap),
+    SYM("mmap64",     bionic_mmap64),
+    SYM("munmap",     bionic_munmap),
+    SYM("mprotect",   bionic_mprotect),
+    SYM("msync",      bionic_msync),
+
+    SYM("poll",       bionic_poll),
+    SYM("isatty",     bionic_isatty),
+};
+
+/* ======================================================================
+ * Network symbols
+ * ====================================================================== */
+
+static const elf_symbol_entry_t net_symbols[] = {
+    SYM("socket",       bionic_socket),
+    SYM("connect",      bionic_connect),
+    SYM("bind",         bionic_bind),
+    SYM("listen",       bionic_listen),
+    SYM("accept",       bionic_accept),
+    SYM("send",         bionic_send),
+    SYM("recv",         bionic_recv),
+    SYM("sendto",       bionic_sendto),
+    SYM("recvfrom",     bionic_recvfrom),
+    SYM("shutdown",     bionic_shutdown),
+    SYM("setsockopt",   bionic_setsockopt),
+    SYM("getsockopt",   bionic_getsockopt),
+    SYM("getsockname",  bionic_getsockname),
+    SYM("getpeername",  bionic_getpeername),
+    SYM("getaddrinfo",  bionic_getaddrinfo),
+    SYM("freeaddrinfo", bionic_freeaddrinfo),
+    SYM("gai_strerror", bionic_gai_strerror),
+    SYM("gethostbyname",bionic_gethostbyname),
+    SYM("htonl",        bionic_htonl),
+    SYM("htons",        bionic_htons),
+    SYM("ntohl",        bionic_ntohl),
+    SYM("ntohs",        bionic_ntohs),
+    SYM("inet_pton",    bionic_inet_pton),
+    SYM("inet_ntop",    bionic_inet_ntop),
+};
+
+/* ======================================================================
+ * Time symbols
+ * ====================================================================== */
+
+static const elf_symbol_entry_t time_symbols[] = {
+    SYM("clock_gettime",  bionic_clock_gettime),
+    SYM("clock_getres",   bionic_clock_getres),
+    SYM("gettimeofday",   bionic_gettimeofday),
+    SYM("time",           bionic_time),
+    SYM("nanosleep",      bionic_nanosleep),
+    SYM("usleep",         bionic_usleep),
+    SYM("sleep",          bionic_sleep),
+    SYM("gmtime",         bionic_gmtime),
+    SYM("gmtime_r",       bionic_gmtime_r),
+    SYM("localtime",      bionic_localtime),
+    SYM("localtime_r",    bionic_localtime_r),
+    SYM("mktime",         bionic_mktime),
+    SYM("strftime",       bionic_strftime),
+};
+
+/* ======================================================================
+ * Signal stubs (Linux signals don't exist on Windows)
+ * ====================================================================== */
+
+static int stub_sigaction(int sig, const void *act, void *oldact)
+{
+    (void)sig; (void)act; (void)oldact;
+    return 0;
+}
+
+static int stub_sigprocmask(int how, const void *set, void *oldset)
+{
+    (void)how; (void)set; (void)oldset;
+    return 0;
+}
+
+static void *stub_signal(int sig, void *handler)
+{
+    (void)sig; (void)handler;
+    return NULL;
+}
+
+static int stub_raise(int sig)
+{
+    (void)sig;
+    return 0;
+}
+
+static int stub_kill(int pid, int sig)
+{
+    (void)pid; (void)sig;
+    return 0;
+}
+
+static const elf_symbol_entry_t signal_symbols[] = {
+    SYM("sigaction",    stub_sigaction),
+    SYM("sigprocmask",  stub_sigprocmask),
+    SYM("signal",       stub_signal),
+    SYM("raise",        stub_raise),
+    SYM("kill",         stub_kill),
+};
+
+/* ======================================================================
+ * dl* stubs (the .so may call dlopen/dlsym for optional deps)
+ * ====================================================================== */
+
+static void *stub_dlopen(const char *fn, int flags)
+{
+    (void)fn; (void)flags;
+    return NULL;
+}
+
+static void *stub_dlsym_fn(void *handle, const char *symbol)
+{
+    (void)handle; (void)symbol;
+    return NULL;
+}
+
+static int stub_dlclose(void *handle)
+{
+    (void)handle;
+    return 0;
+}
+
+static const char *stub_dlerror_fn(void)
+{
+    return "dlopen not supported";
+}
+
+static const elf_symbol_entry_t dl_symbols[] = {
+    SYM("dlopen",   stub_dlopen),
+    SYM("dlsym",    stub_dlsym_fn),
+    SYM("dlclose",  stub_dlclose),
+    SYM("dlerror",  stub_dlerror_fn),
+};
+
+/* ======================================================================
+ * Android log stubs
+ * ====================================================================== */
+
+static int stub_android_log_print(int prio, const char *tag, const char *fmt, ...)
+{
+    (void)prio; (void)tag; (void)fmt;
+    /* TODO: route to OutputDebugString with formatting */
+    return 0;
+}
+
+static int stub_android_log_write(int prio, const char *tag, const char *text)
+{
+    (void)prio; (void)tag;
+    OutputDebugStringA(text);
+    return 0;
+}
+
+static int stub_android_log_vprint(int prio, const char *tag,
+                                    const char *fmt, void *ap)
+{
+    (void)prio; (void)tag; (void)fmt; (void)ap;
+    return 0;
+}
+
+static const elf_symbol_entry_t log_symbols[] = {
+    SYM("__android_log_print",  stub_android_log_print),
+    SYM("__android_log_write",  stub_android_log_write),
+    SYM("__android_log_vprint", stub_android_log_vprint),
+};
+
+/* ======================================================================
+ * Registration & initialization
+ * ====================================================================== */
+
+#define REGISTER_TABLE(t) \
+    elf_register_symbols(t, sizeof(t) / sizeof(t[0]))
+
+void bionic_register_all_symbols(void)
+{
+    REGISTER_TABLE(libc_symbols);
+    REGISTER_TABLE(pthread_symbols);
+    REGISTER_TABLE(io_symbols);
+    REGISTER_TABLE(net_symbols);
+    REGISTER_TABLE(time_symbols);
+    REGISTER_TABLE(signal_symbols);
+    REGISTER_TABLE(dl_symbols);
+    REGISTER_TABLE(log_symbols);
+}
+
+void bionic_shim_init(void)
+{
+    /* Initialize all subsystems */
+    bionic_libc_init();
+    bionic_time_init();
+    bionic_pthread_init();
+    bionic_io_init();
+    bionic_net_init();
+    elf_loader_init();
+
+    /* Register all symbols with the ELF loader */
+    bionic_register_all_symbols();
+}
