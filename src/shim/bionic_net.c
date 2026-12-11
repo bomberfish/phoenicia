@@ -415,7 +415,35 @@ uint16_t bionic_ntohs(uint16_t netshort)
 int bionic_inet_pton(int af, const char *src, void *dst)
 {
 #ifdef _WIN32
-    return InetPtonA(af, src, dst);
+    if (af == AF_INET) {
+        unsigned int a, b, c, d;
+        unsigned char *out = (unsigned char *)dst;
+        if (sscanf(src, "%u.%u.%u.%u", &a, &b, &c, &d) != 4)
+            return 0;
+        if (a > 255 || b > 255 || c > 255 || d > 255)
+            return 0;
+        out[0] = (unsigned char)a;
+        out[1] = (unsigned char)b;
+        out[2] = (unsigned char)c;
+        out[3] = (unsigned char)d;
+        return 1;
+    } else if (af == AF_INET6) {
+        struct sockaddr_in6 sa6;
+        INT addrlen = (INT)sizeof(sa6);
+        wchar_t wsrc[64];
+        int i;
+        for (i = 0; src[i] && i < 63; i++) wsrc[i] = (wchar_t)src[i];
+        wsrc[i] = 0;
+        memset(&sa6, 0, sizeof(sa6));
+        sa6.sin6_family = AF_INET6;
+        if (WSAStringToAddressW(wsrc, AF_INET6, NULL,
+                                (struct sockaddr *)&sa6, &addrlen) == 0) {
+            memcpy(dst, &sa6.sin6_addr, 16);
+            return 1;
+        }
+        return 0;
+    }
+    return -1;
 #else
     return inet_pton(af, src, dst);
 #endif
@@ -424,7 +452,28 @@ int bionic_inet_pton(int af, const char *src, void *dst)
 const char *bionic_inet_ntop(int af, const void *src, char *dst, bionic_socklen_t size)
 {
 #ifdef _WIN32
-    return InetNtopA(af, (PVOID)src, dst, (size_t)size);
+    if (af == AF_INET) {
+        const unsigned char *s = (const unsigned char *)src;
+        snprintf(dst, size, "%u.%u.%u.%u", s[0], s[1], s[2], s[3]);
+        return dst;
+    } else if (af == AF_INET6) {
+        struct sockaddr_in6 sa6;
+        DWORD slen = (DWORD)size;
+        wchar_t wdst[64];
+        int i;
+        memset(&sa6, 0, sizeof(sa6));
+        sa6.sin6_family = AF_INET6;
+        memcpy(&sa6.sin6_addr, src, 16);
+        if (WSAAddressToStringW((struct sockaddr *)&sa6, sizeof(sa6),
+                                NULL, wdst, &slen) == 0) {
+            for (i = 0; wdst[i] && i < (int)size - 1; i++)
+                dst[i] = (char)wdst[i];
+            dst[i] = '\0';
+            return dst;
+        }
+        return NULL;
+    }
+    return NULL;
 #else
     return inet_ntop(af, src, dst, size);
 #endif

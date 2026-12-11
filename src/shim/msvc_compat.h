@@ -9,6 +9,9 @@
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
+#ifndef _CRT_NONSTDC_NO_DEPRECATE
+#define _CRT_NONSTDC_NO_DEPRECATE
+#endif
 
 /* MSVC 2013 C mode has no inline keyword */
 #ifndef __cplusplus
@@ -17,6 +20,9 @@
 
 /* MSVC 2013 has no snprintf in C mode */
 #define snprintf _snprintf
+
+/* POSIX strdup is _strdup on MSVC */
+#define strdup _strdup
 
 /* GCC attributes are not supported */
 #define __attribute__(x)

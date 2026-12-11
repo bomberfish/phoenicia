@@ -518,25 +518,4 @@ int bionic_fstatat(int dirfd, const char *pathname,
     return bionic_stat(pathname, buf);
 }
 
-/* strftime_l — strftime with locale; ignore locale, convert bionic_tm */
-size_t bionic_strftime_l(char *s, size_t max, const char *format,
-                         const void *tm_void, void *locale)
-{
-    const struct bionic_tm *btm = (const struct bionic_tm *)tm_void;
-    struct tm ctm;
 
-    (void)locale;
-
-    memset(&ctm, 0, sizeof(ctm));
-    ctm.tm_sec   = btm->tm_sec;
-    ctm.tm_min   = btm->tm_min;
-    ctm.tm_hour  = btm->tm_hour;
-    ctm.tm_mday  = btm->tm_mday;
-    ctm.tm_mon   = btm->tm_mon;
-    ctm.tm_year  = btm->tm_year;
-    ctm.tm_wday  = btm->tm_wday;
-    ctm.tm_yday  = btm->tm_yday;
-    ctm.tm_isdst = btm->tm_isdst;
-
-    return strftime(s, max, format, &ctm);
-}

@@ -138,50 +138,33 @@ static void fire_initial_events(void)
 
 static GuestRuntime *g_tick_runtime;
 
-static VOID CALLBACK tick_timer_cb(PVOID param, BOOLEAN timerFired)
+static HANDLE g_tick_thread;
+
+static DWORD WINAPI tick_thread_proc(LPVOID param)
 {
     (void)param;
-    (void)timerFired;
-    if (g_running && g_tick_runtime) {
-        host_events_drain();
-        guest_runtime_tick(g_tick_runtime);
+    while (WaitForSingleObjectEx(g_shutdown_event, 16, FALSE) == WAIT_TIMEOUT) {
+        if (g_running && g_tick_runtime) {
+            host_events_drain();
+            guest_runtime_tick(g_tick_runtime);
+        }
     }
-}
-
-static PTP_TIMER g_tp_timer;
-
-static VOID CALLBACK tp_tick_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_TIMER t)
-{
-    (void)inst; (void)ctx; (void)t;
-    if (g_running && g_tick_runtime) {
-        host_events_drain();
-        guest_runtime_tick(g_tick_runtime);
-    }
+    return 0;
 }
 
 static void run_tick_loop(GuestRuntime *rt)
 {
-    FILETIME due;
-    LARGE_INTEGER li;
-
     g_tick_runtime = rt;
     g_shutdown_event = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
 
-    g_tp_timer = CreateThreadpoolTimer(tp_tick_cb, NULL, NULL);
-    if (g_tp_timer) {
-        li.QuadPart = 0;
-        due.dwLowDateTime = li.LowPart;
-        due.dwHighDateTime = li.HighPart;
-        SetThreadpoolTimer(g_tp_timer, &due, 16, 0);
-    }
+    g_tick_thread = CreateThread(NULL, 0, tick_thread_proc, NULL, 0, NULL);
 
     WaitForSingleObjectEx(g_shutdown_event, INFINITE, FALSE);
 
-    if (g_tp_timer) {
-        SetThreadpoolTimer(g_tp_timer, NULL, 0, 0);
-        WaitForThreadpoolTimerCallbacks(g_tp_timer, TRUE);
-        CloseThreadpoolTimer(g_tp_timer);
-        g_tp_timer = NULL;
+    if (g_tick_thread) {
+        WaitForSingleObject(g_tick_thread, INFINITE);
+        CloseHandle(g_tick_thread);
+        g_tick_thread = NULL;
     }
     CloseHandle(g_shutdown_event);
     g_shutdown_event = NULL;

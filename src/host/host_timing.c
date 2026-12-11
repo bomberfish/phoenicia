@@ -25,7 +25,8 @@ typedef struct {
     int64_t delay_ms;
     int active;
 #ifdef _WIN32
-    PTP_TIMER tp_timer;
+    HANDLE thread;
+    HANDLE cancel_event;
 #else
     int cancelled;
 #endif
@@ -74,12 +75,16 @@ static void clear_timer(int32_t id)
     t = find_timer(id);
     if (t) {
 #ifdef _WIN32
-        if (t->tp_timer) {
-            SetThreadpoolTimer(t->tp_timer, NULL, 0, 0);
-            WaitForThreadpoolTimerCallbacks(t->tp_timer, TRUE);
-            CloseThreadpoolTimer(t->tp_timer);
+        if (t->cancel_event) {
+            SetEvent(t->cancel_event);
+            if (t->thread) {
+                WaitForSingleObject(t->thread, INFINITE);
+                CloseHandle(t->thread);
+            }
+            CloseHandle(t->cancel_event);
         }
-        t->tp_timer = NULL;
+        t->thread = NULL;
+        t->cancel_event = NULL;
 #else
         t->cancelled = 1;
 #endif
@@ -89,22 +94,35 @@ static void clear_timer(int32_t id)
 }
 
 #ifdef _WIN32
-static VOID CALLBACK timer_callback(PTP_CALLBACK_INSTANCE inst, PVOID param, PTP_TIMER tp)
+static DWORD WINAPI timer_thread_proc(LPVOID param)
 {
     int32_t id = (int32_t)(intptr_t)param;
+    int64_t delay_ms;
     TimerSlot *t;
-    (void)inst; (void)tp;
+    HANDLE evt;
+
+    TIMING_LOCK();
+    t = find_timer(id);
+    delay_ms = t ? t->delay_ms : 0;
+    evt = t ? t->cancel_event : NULL;
+    TIMING_UNLOCK();
+
+    if (evt && delay_ms > 0) {
+        if (WaitForSingleObjectEx(evt, (DWORD)delay_ms, FALSE) != WAIT_TIMEOUT)
+            return 0;
+    }
 
     TIMING_LOCK();
     t = find_timer(id);
     if (t) {
         t->active = 0;
-        if (t->tp_timer) { CloseThreadpoolTimer(t->tp_timer); t->tp_timer = NULL; }
+        t->thread = NULL;
     }
     TIMING_UNLOCK();
 
     if (g_timer_fire_fn)
         g_timer_fire_fn(id, g_timer_fire_ctx);
+    return 0;
 }
 #else
 static void *timer_thread(void *param)
@@ -160,18 +178,9 @@ static void set_timer(int32_t id, int64_t delay_ms)
     slot->active = 1;
 
 #ifdef _WIN32
-    {
-        FILETIME due;
-        LARGE_INTEGER li;
-        DWORD ms = (DWORD)(delay_ms > 0 ? delay_ms : 1);
-        li.QuadPart = -(int64_t)ms * 10000;
-        due.dwLowDateTime = li.LowPart;
-        due.dwHighDateTime = li.HighPart;
-        slot->tp_timer = CreateThreadpoolTimer(timer_callback,
-                                               (PVOID)(intptr_t)id, NULL);
-        if (slot->tp_timer)
-            SetThreadpoolTimer(slot->tp_timer, &due, 0, 0);
-    }
+    slot->cancel_event = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
+    slot->thread = CreateThread(NULL, 0, timer_thread_proc,
+                                (LPVOID)(intptr_t)id, 0, NULL);
     TIMING_UNLOCK();
 #else
     slot->cancelled = 0;

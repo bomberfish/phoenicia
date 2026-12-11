@@ -78,16 +78,10 @@
     <AppxManifest Include="Package.appxmanifest" />
   </ItemGroup>
 
-  <!-- Entry point (C) — dev build only, excluded from WP8.1 (App.xaml.cpp is the entry) -->
-  <!--
+  <!-- C++/CX entry point for WP8.1 (provides int main(Array<String^>^)) -->
   <ItemGroup>
-    <ClCompile Include="src\main.c">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <CompileAsWinRT>false</CompileAsWinRT>
-      <CompileAs>CompileAsC</CompileAs>
-    </ClCompile>
+    <ClCompile Include="src\app\wp_main.cpp" />
   </ItemGroup>
-  -->
 
   <!-- Bridge layer (C) -->
   <ItemGroup>
@@ -359,13 +353,13 @@
     <ClInclude Include="src\test\mock_guest.h" />
   </ItemGroup>
 
-  <!-- Auto-generated XAML type info (produced by XAML compiler, must link) -->
-  <ItemGroup>
-    <ClCompile Include="$(IntDir)XamlTypeInfo.g.cpp">
-      <DependentUpon>$(IntDir)XamlTypeInfo.g.h</DependentUpon>
-    </ClCompile>
-    <ClCompile Include="$(IntDir)XamlLibMetadataProvider.g.cpp" />
-  </ItemGroup>
-
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+
+  <!-- XAML codegen output: MSBuild generates and compiles these but does not
+       auto-link them without explicit ClCompile entries in the project. -->
+  <ItemGroup>
+    <ClCompile Include="$(MSBuildProjectDirectory)\Generated Files\XamlTypeInfo.g.cpp" />
+    <ClCompile Include="$(MSBuildProjectDirectory)\Generated Files\XamlTypeInfo.Impl.g.cpp" />
+    <ClCompile Include="$(MSBuildProjectDirectory)\Generated Files\XamlLibMetadataProvider.g.cpp" />
+  </ItemGroup>
 </Project>
