@@ -7,3 +7,4 @@ sunbird-ref/
 apk-armeabi/
 wp-discord
 *.o
+tools/patch_experiment
