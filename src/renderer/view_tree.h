@@ -46,6 +46,7 @@ typedef struct {
         int64_t     i64;
         double      f64;
         struct { char *data; int32_t len; } str;
+        struct { char **strings; int32_t count; } arr;
     } v;
 } VtProp;
 
@@ -81,6 +82,10 @@ const char *view_tree_node_str(const ViewNode *node, uint16_t key);
 
 /* Get a boolean property value from a node. Returns 0 if not found or false. */
 int view_tree_node_bool(const ViewNode *node, uint16_t key);
+
+/* Check if a node's "on" prop (PROP_ON) contains a given event name.
+ * Returns 1 if found, 0 otherwise. */
+int view_tree_node_has_event(const ViewNode *node, const char *event_name);
 
 /* Extract text content (prop 499) from a node. Returns bytes written. */
 int view_tree_find_text(int32_t id, char *buf, size_t bufsz);

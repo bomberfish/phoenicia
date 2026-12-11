@@ -41,8 +41,8 @@
     <ClCompile>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-      <AdditionalIncludeDirectories>src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <PreprocessorDefinitions>_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>src;src\bridge;src\host;src\renderer;src\platform;src\shim;src\test;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_DEBUG;_WIN32;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <Optimization>Disabled</Optimization>
       <CompileAsWinRT>true</CompileAsWinRT>
     </ClCompile>
@@ -54,8 +54,8 @@
     <ClCompile>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-      <AdditionalIncludeDirectories>src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>src;src\bridge;src\host;src\renderer;src\platform;src\shim;src\test;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>NDEBUG;_WIN32;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <Optimization>MaxSpeed</Optimization>
       <CompileAsWinRT>true</CompileAsWinRT>
     </ClCompile>
@@ -78,48 +78,22 @@
     <AppxManifest Include="src\app\Package.appxmanifest" />
   </ItemGroup>
 
-  <!-- Bionic shim layer (C, no WinRT) -->
+  <!-- Entry point (C) -->
   <ItemGroup>
-    <ClCompile Include="src\shim\bionic_libc.c">
+    <ClCompile Include="src\main.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
-    <ClCompile Include="src\shim\bionic_pthread.c">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <CompileAsWinRT>false</CompileAsWinRT>
-      <CompileAs>CompileAsC</CompileAs>
-    </ClCompile>
-    <ClCompile Include="src\shim\bionic_io.c">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <CompileAsWinRT>false</CompileAsWinRT>
-      <CompileAs>CompileAsC</CompileAs>
-    </ClCompile>
-    <ClCompile Include="src\shim\bionic_net.c">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <CompileAsWinRT>false</CompileAsWinRT>
-      <CompileAs>CompileAsC</CompileAs>
-    </ClCompile>
-    <ClCompile Include="src\shim\bionic_time.c">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <CompileAsWinRT>false</CompileAsWinRT>
-      <CompileAs>CompileAsC</CompileAs>
-    </ClCompile>
-    <ClCompile Include="src\shim\bionic_loader.c">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <CompileAsWinRT>false</CompileAsWinRT>
-      <CompileAs>CompileAsC</CompileAs>
-    </ClCompile>
-    <ClInclude Include="src\shim\bionic_libc.h" />
-    <ClInclude Include="src\shim\bionic_pthread.h" />
-    <ClInclude Include="src\shim\bionic_io.h" />
-    <ClInclude Include="src\shim\bionic_net.h" />
-    <ClInclude Include="src\shim\bionic_time.h" />
-    <ClInclude Include="src\shim\bionic_loader.h" />
   </ItemGroup>
 
-  <!-- Bridge layer (C, no WinRT) -->
+  <!-- Bridge layer (C) -->
   <ItemGroup>
+    <ClCompile Include="src\bridge\wire.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
     <ClCompile Include="src\bridge\bridge.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
@@ -130,14 +104,36 @@
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
+    <ClCompile Include="src\bridge\bridge_modules.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClInclude Include="src\bridge\wire.h" />
     <ClInclude Include="src\bridge\bridge.h" />
     <ClInclude Include="src\bridge\bridge_jni.h" />
     <ClInclude Include="src\bridge\bridge_modules.h" />
+    <ClInclude Include="src\bridge\jni_types.h" />
   </ItemGroup>
 
-  <!-- Host modules (C, no WinRT except where noted) -->
+  <!-- Host modules (C) -->
   <ItemGroup>
-    <ClCompile Include="src\host\host_registry.c">
+    <ClCompile Include="src\host\guest_runtime.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\host\host_events.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\host\host_input_events.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\host\host_main.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
@@ -172,6 +168,11 @@
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
+    <ClCompile Include="src\host\host_orientation.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
     <ClCompile Include="src\host\host_crypto.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
@@ -202,12 +203,75 @@
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
-    <ClInclude Include="src\host\host_registry.h" />
-    <ClInclude Include="src\host\host_common.h" />
+    <ClCompile Include="src\host\experiment_rewrite.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClInclude Include="src\host\guest_runtime.h" />
+    <ClInclude Include="src\host\guest_schema.h" />
+    <ClInclude Include="src\host\host_events.h" />
+    <ClInclude Include="src\host\host_input_events.h" />
+    <ClInclude Include="src\host\host_main.h" />
+    <ClInclude Include="src\host\host_websocket.h" />
+    <ClInclude Include="src\host\experiment_patch.h" />
+    <ClInclude Include="src\host\experiment_rewrite.h" />
   </ItemGroup>
 
-  <!-- XAML renderer (C++/CX) -->
+  <!-- Bionic shim layer (C) -->
   <ItemGroup>
+    <ClCompile Include="src\shim\bionic_libc.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\shim\bionic_pthread.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\shim\bionic_io.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\shim\bionic_net.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\shim\bionic_time.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\shim\bionic_loader.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\shim\bionic_symbols.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClInclude Include="src\shim\bionic_libc.h" />
+    <ClInclude Include="src\shim\bionic_pthread.h" />
+    <ClInclude Include="src\shim\bionic_io.h" />
+    <ClInclude Include="src\shim\bionic_net.h" />
+    <ClInclude Include="src\shim\bionic_time.h" />
+    <ClInclude Include="src\shim\bionic_loader.h" />
+    <ClInclude Include="src\shim\bionic_symbols.h" />
+    <ClInclude Include="src\shim\bionic_types.h" />
+  </ItemGroup>
+
+  <!-- XAML renderer (C for tree, C++/CX for XAML) -->
+  <ItemGroup>
+    <ClCompile Include="src\renderer\view_tree.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
     <ClCompile Include="src\renderer\viewkind_map.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
@@ -223,7 +287,19 @@
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
+    <ClCompile Include="src\renderer\tree_parser.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\renderer\text_tui.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
     <ClCompile Include="src\renderer\renderer.cpp" />
+    <ClCompile Include="src\renderer\xaml_bridge.cpp" />
+    <ClCompile Include="src\renderer\MainPage.xaml.cpp" />
     <ClCompile Include="src\renderer\viewkinds\vk_view.cpp" />
     <ClCompile Include="src\renderer\viewkinds\vk_text.cpp" />
     <ClCompile Include="src\renderer\viewkinds\vk_stack.cpp" />
@@ -233,15 +309,43 @@
     <ClCompile Include="src\renderer\viewkinds\vk_input.cpp" />
     <ClCompile Include="src\renderer\viewkinds\vk_navigator.cpp" />
     <ClCompile Include="src\renderer\viewkinds\vk_spinner.cpp" />
-    <ClCompile Include="src\renderer\MainPage.xaml.cpp" />
+    <ClCompile Include="src\renderer\viewkinds\vk_banner.cpp" />
+    <ClCompile Include="src\renderer\viewkinds\vk_flow.cpp" />
+    <ClCompile Include="src\renderer\viewkinds\vk_modal.cpp" />
+    <ClCompile Include="src\renderer\viewkinds\vk_sheet.cpp" />
+    <ClCompile Include="src\renderer\viewkinds\vk_stub.cpp" />
+    <ClInclude Include="src\renderer\view_tree.h" />
     <ClInclude Include="src\renderer\renderer.h" />
     <ClInclude Include="src\renderer\viewkind_map.h" />
     <ClInclude Include="src\renderer\view_node.h" />
     <ClInclude Include="src\renderer\props.h" />
+    <ClInclude Include="src\renderer\text_tui.h" />
+    <ClInclude Include="src\renderer\tree_parser.h" />
+    <ClInclude Include="src\renderer\xaml_bridge.h" />
     <ClInclude Include="src\renderer\MainPage.xaml.h" />
     <Page Include="src\renderer\MainPage.xaml">
       <SubType>Designer</SubType>
     </Page>
+  </ItemGroup>
+
+  <!-- Platform abstraction (C) -->
+  <ItemGroup>
+    <ClCompile Include="src\platform\dev_websocket.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClInclude Include="src\platform\dev_websocket.h" />
+  </ItemGroup>
+
+  <!-- Test / mock (C) -->
+  <ItemGroup>
+    <ClCompile Include="src\test\mock_guest.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClInclude Include="src\test\mock_guest.h" />
   </ItemGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

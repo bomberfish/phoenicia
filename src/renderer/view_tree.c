@@ -68,8 +68,14 @@ static void node_free_props(ViewNode *n)
 {
     int32_t i;
     for (i = 0; i < n->prop_count; i++) {
-        if (n->props[i].tag == WV_STR && n->props[i].v.str.data)
+        if (n->props[i].tag == WV_STR && n->props[i].v.str.data) {
             free(n->props[i].v.str.data);
+        } else if (n->props[i].tag == WV_ARR && n->props[i].v.arr.strings) {
+            int32_t ai;
+            for (ai = 0; ai < n->props[i].v.arr.count; ai++)
+                free(n->props[i].v.arr.strings[ai]);
+            free(n->props[i].v.arr.strings);
+        }
     }
     free(n->props);
     n->props = NULL;
@@ -162,8 +168,35 @@ static VtProp prop_from_wv(uint16_t key, const Wv *wv)
         p.v.str.len = len;
         break;
     }
+    case WV_ARR: {
+        int32_t count = wv->v.arr.n;
+        int32_t si;
+        char **strings = NULL;
+        int32_t scount = 0;
+        if (count > 0) {
+            strings = (char **)calloc(count, sizeof(char *));
+            if (strings) {
+                for (si = 0; si < count; si++) {
+                    const Wv *elem = &wv->v.arr.items[si];
+                    if (elem->tag == WV_STR) {
+                        int32_t slen = elem->v.str.len;
+                        char *sc = (char *)malloc(slen + 1);
+                        if (sc) {
+                            memcpy(sc, elem->v.str.data, slen);
+                            sc[slen] = '\0';
+                        }
+                        strings[scount++] = sc;
+                    }
+                    /* Skip non-string array elements */
+                }
+            }
+        }
+        p.v.arr.strings = strings;
+        p.v.arr.count = scount;
+        break;
+    }
     default:
-        /* Complex types (arr, obj, map, rect, words, wpatch) stored as opaque tag only.
+        /* Complex types (obj, map, rect, words, wpatch) stored as opaque tag only.
          * We don't deep-copy these for now — the renderer reads simple scalars. */
         break;
     }
@@ -197,8 +230,14 @@ static void node_merge_props(ViewNode *n, const Wv *props)
         int found = 0;
         for (j = 0; j < n->prop_count; j++) {
             if (n->props[j].key == key) {
-                if (n->props[j].tag == WV_STR && n->props[j].v.str.data)
+                if (n->props[j].tag == WV_STR && n->props[j].v.str.data) {
                     free(n->props[j].v.str.data);
+                } else if (n->props[j].tag == WV_ARR && n->props[j].v.arr.strings) {
+                    int32_t ai;
+                    for (ai = 0; ai < n->props[j].v.arr.count; ai++)
+                        free(n->props[j].v.arr.strings[ai]);
+                    free(n->props[j].v.arr.strings);
+                }
                 n->props[j] = prop_from_wv(key, &props->v.obj.vals[i]);
                 found = 1;
                 break;
@@ -461,6 +500,24 @@ int view_tree_node_bool(const ViewNode *node, uint16_t key)
                 return node->props[i].v.boolean;
             if (node->props[i].tag == WV_I32)
                 return node->props[i].v.i32 != 0;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+int view_tree_node_has_event(const ViewNode *node, const char *event_name)
+{
+    int32_t i, j;
+    if (!node || !event_name)
+        return 0;
+    for (i = 0; i < node->prop_count; i++) {
+        if (node->props[i].key == PROP_ON && node->props[i].tag == WV_ARR) {
+            for (j = 0; j < node->props[i].v.arr.count; j++) {
+                if (node->props[i].v.arr.strings[j] &&
+                    strcmp(node->props[i].v.arr.strings[j], event_name) == 0)
+                    return 1;
+            }
             return 0;
         }
     }

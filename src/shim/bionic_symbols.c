@@ -11,6 +11,9 @@
 #include "bionic_net.h"
 #include "bionic_time.h"
 
+#include <string.h>
+#include <stdio.h>
+
 /* Helper macro for the symbol table */
 #define SYM(name, func) { name, (void*)(func) }
 
@@ -418,6 +421,200 @@ static const elf_symbol_entry_t log_symbols[] = {
 };
 
 /* ======================================================================
+ * ARM EABI runtime helpers
+ * The .so calls these for optimised memcpy/memset/memmove.
+ * ====================================================================== */
+
+static void __aeabi_memcpy(void *d, const void *s, unsigned n)  { memcpy(d, s, n); }
+static void __aeabi_memmove(void *d, const void *s, unsigned n) { memmove(d, s, n); }
+static void __aeabi_memset(void *d, unsigned n, int c)          { memset(d, c, n); }
+static void __aeabi_memclr(void *d, unsigned n)                 { memset(d, 0, n); }
+
+static const elf_symbol_entry_t eabi_symbols[] = {
+    SYM("__aeabi_memcpy",    __aeabi_memcpy),
+    SYM("__aeabi_memcpy4",   __aeabi_memcpy),
+    SYM("__aeabi_memcpy8",   __aeabi_memcpy),
+    SYM("__aeabi_memmove",   __aeabi_memmove),
+    SYM("__aeabi_memmove4",  __aeabi_memmove),
+    SYM("__aeabi_memmove8",  __aeabi_memmove),
+    SYM("__aeabi_memset",    __aeabi_memset),
+    SYM("__aeabi_memset4",   __aeabi_memset),
+    SYM("__aeabi_memset8",   __aeabi_memset),
+    SYM("__aeabi_memclr",    __aeabi_memclr),
+    SYM("__aeabi_memclr4",   __aeabi_memclr),
+    SYM("__aeabi_memclr8",   __aeabi_memclr),
+};
+
+/* ======================================================================
+ * C++ runtime stubs (__cxa_*, __sF)
+ * ====================================================================== */
+
+static int stub_cxa_atexit(void (*func)(void*), void *arg, void *dso)
+{
+    (void)func; (void)arg; (void)dso;
+    return 0;
+}
+
+static void stub_cxa_finalize(void *dso)
+{
+    (void)dso;
+}
+
+static int stub_register_atfork(void (*prepare)(void),
+                                void (*parent)(void),
+                                void (*child)(void))
+{
+    (void)prepare; (void)parent; (void)child;
+    return 0;
+}
+
+static FILE g_sF[3];
+
+static const elf_symbol_entry_t cxx_symbols[] = {
+    SYM("__cxa_atexit",        stub_cxa_atexit),
+    SYM("__cxa_finalize",      stub_cxa_finalize),
+    SYM("__register_atfork",   stub_register_atfork),
+    SYM("exit",                bionic__exit),
+    SYM("__sF",                g_sF),
+};
+
+/* ======================================================================
+ * Additional POSIX I/O (openat, unlinkat, etc.)
+ * ====================================================================== */
+
+static int stub_openat(int dirfd, const char *path, int flags, ...)
+{
+    (void)dirfd; (void)flags;
+    return bionic_open(path, flags);
+}
+
+static int stub_unlinkat(int dirfd, const char *path, int flags)
+{
+    (void)dirfd; (void)flags;
+    return bionic_unlink(path);
+}
+
+static int stub_dirfd(void *dir)
+{
+    (void)dir;
+    return -1;
+}
+
+static int stub_pread64(int fd, void *buf, unsigned count, long long off)
+{
+    (void)fd; (void)buf; (void)count; (void)off;
+    return -1;
+}
+
+static long stub_sysconf(int name)
+{
+    (void)name;
+    return 4096;
+}
+
+static int stub_prctl(int option, ...)
+{
+    (void)option;
+    return 0;
+}
+
+static long stub_syscall(long number, ...)
+{
+    (void)number;
+    return -1;
+}
+
+static int stub_sendfile(int out_fd, int in_fd, void *off, unsigned count)
+{
+    (void)out_fd; (void)in_fd; (void)off; (void)count;
+    return -1;
+}
+
+static int stub_eventfd(unsigned initval, int flags)
+{
+    (void)initval; (void)flags;
+    return -1;
+}
+
+static const elf_symbol_entry_t posix_extra_symbols[] = {
+    SYM("openat",     stub_openat),
+    SYM("openat64",   stub_openat),
+    SYM("unlinkat",   stub_unlinkat),
+    SYM("dirfd",      stub_dirfd),
+    SYM("pread64",    stub_pread64),
+    SYM("sysconf",    stub_sysconf),
+    SYM("prctl",      stub_prctl),
+    SYM("syscall",    stub_syscall),
+    SYM("sendfile",   stub_sendfile),
+    SYM("eventfd",    stub_eventfd),
+};
+
+/* ======================================================================
+ * Android native API stubs (ALooper, AndroidBitmap)
+ * ====================================================================== */
+
+static void *stub_ALooper_prepare(int opts)
+{
+    (void)opts;
+    return (void*)1;
+}
+
+static int stub_ALooper_addFd(void *l, int fd, int ident, int events,
+                               void *cb, void *data)
+{
+    (void)l; (void)fd; (void)ident; (void)events; (void)cb; (void)data;
+    return 1;
+}
+
+static int stub_ALooper_removeFd(void *l, int fd)
+{
+    (void)l; (void)fd;
+    return 1;
+}
+
+static int stub_ALooper_pollAll(int timeout, int *outFd, int *outEvents,
+                                 void **outData)
+{
+    (void)outFd; (void)outEvents; (void)outData;
+    if (timeout > 0) bionic_usleep((unsigned)(timeout * 1000));
+    return -3;
+}
+
+static void stub_ALooper_wake(void *l)
+{
+    (void)l;
+}
+
+static int stub_AndroidBitmap_getInfo(void *env, void *bitmap, void *info)
+{
+    (void)env; (void)bitmap; (void)info;
+    return -1;
+}
+
+static int stub_AndroidBitmap_lockPixels(void *env, void *bitmap, void **pixels)
+{
+    (void)env; (void)bitmap; (void)pixels;
+    return -1;
+}
+
+static int stub_AndroidBitmap_unlockPixels(void *env, void *bitmap)
+{
+    (void)env; (void)bitmap;
+    return -1;
+}
+
+static const elf_symbol_entry_t android_symbols[] = {
+    SYM("ALooper_prepare",          stub_ALooper_prepare),
+    SYM("ALooper_addFd",            stub_ALooper_addFd),
+    SYM("ALooper_removeFd",         stub_ALooper_removeFd),
+    SYM("ALooper_pollAll",           stub_ALooper_pollAll),
+    SYM("ALooper_wake",             stub_ALooper_wake),
+    SYM("AndroidBitmap_getInfo",    stub_AndroidBitmap_getInfo),
+    SYM("AndroidBitmap_lockPixels", stub_AndroidBitmap_lockPixels),
+    SYM("AndroidBitmap_unlockPixels",stub_AndroidBitmap_unlockPixels),
+};
+
+/* ======================================================================
  * Registration & initialization
  * ====================================================================== */
 
@@ -434,6 +631,10 @@ void bionic_register_all_symbols(void)
     REGISTER_TABLE(signal_symbols);
     REGISTER_TABLE(dl_symbols);
     REGISTER_TABLE(log_symbols);
+    REGISTER_TABLE(eabi_symbols);
+    REGISTER_TABLE(cxx_symbols);
+    REGISTER_TABLE(posix_extra_symbols);
+    REGISTER_TABLE(android_symbols);
 }
 
 void bionic_shim_init(void)

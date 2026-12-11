@@ -147,6 +147,11 @@ void host_input_text_change(int32_t node_id, const char *text, size_t len)
                 (int)node_id, node->kind);
         return;
     }
+    if (!view_tree_node_has_event(node, "changeText")) {
+        fprintf(stderr, "[input] WARNING: changeText node %d missing 'changeText' in on prop\n",
+                (int)node_id);
+        return;
+    }
 
     count = next_event_count(node_id);
 
@@ -185,6 +190,11 @@ void host_input_submit(int32_t node_id)
                 (int)node_id);
         return;
     }
+    if (!view_tree_node_has_event(node, "submit")) {
+        fprintf(stderr, "[input] WARNING: submit node %d missing 'submit' in on prop\n",
+                (int)node_id);
+        return;
+    }
 
     ww_init(&payload);
     ww_object(&payload, 0);    /* empty object — no fields */
@@ -213,6 +223,11 @@ void host_press(int32_t node_id)
 
     if (!node) {
         fprintf(stderr, "[input] WARNING: press node %d not found\n",
+                (int)node_id);
+        return;
+    }
+    if (!view_tree_node_has_event(node, "press")) {
+        fprintf(stderr, "[input] WARNING: press node %d missing 'press' in on prop\n",
                 (int)node_id);
         return;
     }

@@ -151,6 +151,16 @@ static void ops_wire_bool(OpsBuf *b, int val)
     ops_u8(b, val ? 2 : 1);
 }
 
+/* Write a tagged wire array of strings: tag(7) + i32 count + [str...] */
+static void ops_wire_str_array(OpsBuf *b, const char **strs, int count)
+{
+    int i;
+    ops_u8(b, 7); /* WV_ARR */
+    ops_i32(b, count);
+    for (i = 0; i < count; i++)
+        ops_wire_str(b, strs[i]);
+}
+
 /*
  * OP_CREATE: op(1), id(i32), kind_len(u16), kind(bytes),
  *            then inline props: count(u16), [key(u16), tagged_value]...
@@ -187,31 +197,37 @@ static void ops_create_input(OpsBuf *b, int32_t id,
 {
     const char *kind = "input";
     size_t klen = strlen(kind);
+    static const char *input_events[] = {"changeText", "submit", "focus", "blur"};
     ops_u8(b, OP_CREATE);
     ops_i32(b, id);
     ops_u16(b, (uint16_t)klen);
     ops_bytes(b, (const uint8_t *)kind, klen);
-    ops_u16(b, secure ? 2 : 1); /* prop count */
+    ops_u16(b, secure ? 3 : 2); /* prop count: placeholder + on + maybe secure */
     ops_u16(b, 354);            /* placeholder key */
     ops_wire_str(b, placeholder);
+    ops_u16(b, 320);            /* on key */
+    ops_wire_str_array(b, input_events, 4);
     if (secure) {
         ops_u16(b, 445);        /* secure key */
         ops_wire_bool(b, 1);
     }
 }
 
-/* Create a View node with pressable=true. */
+/* Create a View node with pressable=true and on=["press"]. */
 static void ops_create_pressable(OpsBuf *b, int32_t id)
 {
     const char *kind = "view";
     size_t klen = strlen(kind);
+    static const char *press_events[] = {"press"};
     ops_u8(b, OP_CREATE);
     ops_i32(b, id);
     ops_u16(b, (uint16_t)klen);
     ops_bytes(b, (const uint8_t *)kind, klen);
-    ops_u16(b, 1);    /* 1 prop */
+    ops_u16(b, 2);    /* 2 props: pressable + on */
     ops_u16(b, 382);  /* pressable key */
     ops_wire_bool(b, 1);
+    ops_u16(b, 320);  /* on key */
+    ops_wire_str_array(b, press_events, 1);
 }
 
 /* OP_CHILDREN: op(3), id(i32), nkids(i32), kid_ids(i32[]) */
@@ -342,28 +358,43 @@ static void build_login_tree(OpsBuf *ops)
     /* Subtitle */
     ops_create_text(ops, 203, "text", "Log in to continue");
 
-    /* Email input with placeholder */
-    ops_create_begin(ops, 204, "input", 2);
-    ops_u16(ops, 354);  /* placeholder */
-    ops_wire_str(ops, "Email");
-    ops_u16(ops, 175);  /* enabled */
-    ops_wire_bool(ops, 1);
+    /* Email input with placeholder + enabled + on */
+    {
+        static const char *input_ev[] = {"changeText", "submit", "focus", "blur"};
+        ops_create_begin(ops, 204, "input", 3);
+        ops_u16(ops, 354);  /* placeholder */
+        ops_wire_str(ops, "Email");
+        ops_u16(ops, 175);  /* enabled */
+        ops_wire_bool(ops, 1);
+        ops_u16(ops, 320);  /* on */
+        ops_wire_str_array(ops, input_ev, 4);
+    }
 
-    /* Password input: placeholder + secure + enabled */
-    ops_create_begin(ops, 205, "input", 3);
-    ops_u16(ops, 354);  /* placeholder */
-    ops_wire_str(ops, "Password");
-    ops_u16(ops, 445);  /* secure */
-    ops_wire_bool(ops, 1);
-    ops_u16(ops, 175);  /* enabled */
-    ops_wire_bool(ops, 1);
+    /* Password input: placeholder + secure + enabled + on */
+    {
+        static const char *input_ev[] = {"changeText", "submit", "focus", "blur"};
+        ops_create_begin(ops, 205, "input", 4);
+        ops_u16(ops, 354);  /* placeholder */
+        ops_wire_str(ops, "Password");
+        ops_u16(ops, 445);  /* secure */
+        ops_wire_bool(ops, 1);
+        ops_u16(ops, 175);  /* enabled */
+        ops_wire_bool(ops, 1);
+        ops_u16(ops, 320);  /* on */
+        ops_wire_str_array(ops, input_ev, 4);
+    }
 
-    /* Login button (view with pressable + press handler + text child) */
-    ops_create_begin(ops, 206, "view", 2);
-    ops_u16(ops, 614);  /* press */
-    ops_wire_bool(ops, 1);
-    ops_u16(ops, 382);  /* pressable */
-    ops_wire_bool(ops, 1);
+    /* Login button (view with pressable + press + on) */
+    {
+        static const char *press_ev[] = {"press"};
+        ops_create_begin(ops, 206, "view", 3);
+        ops_u16(ops, 614);  /* press */
+        ops_wire_bool(ops, 1);
+        ops_u16(ops, 382);  /* pressable */
+        ops_wire_bool(ops, 1);
+        ops_u16(ops, 320);  /* on */
+        ops_wire_str_array(ops, press_ev, 1);
+    }
 
     ops_create_text(ops, 207, "text", "Log In");
 
