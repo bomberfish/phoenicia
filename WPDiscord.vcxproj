@@ -279,6 +279,11 @@
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
     <ClInclude Include="src\shim\bionic_libc_ext.h" />
+    <ClCompile Include="src\shim\bionic_softfp.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
     <ClInclude Include="src\shim\msvc_compat.h" />
   </ItemGroup>
 

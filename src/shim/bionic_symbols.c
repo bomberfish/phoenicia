@@ -822,4 +822,8 @@ void bionic_shim_init(void)
 
     /* Register all symbols with the ELF loader */
     bionic_register_all_symbols();
+
+    /* Overrides that must win over the tables above (soft-float ABI
+       wrappers, logging abort paths, previously missing imports). */
+    bionic_register_abi_overrides();
 }

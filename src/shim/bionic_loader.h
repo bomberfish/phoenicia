@@ -50,6 +50,13 @@ int elf_call_jni_onload(elf_soinfo_t *handle, void *fake_jvm);
 /* Initialize the ELF loader subsystem. */
 void elf_loader_init(void);
 
+/* Describe an address as "<lib>+0xOFFSET" if it lies inside a loaded guest
+ * library (returns 1), or as a bare hex address otherwise (returns 0). */
+int elf_describe_addr(uintptr_t addr, char *buf, size_t bufsz);
+
+/* Bionic's dl_unwind_find_exidx(): locate the .ARM.exidx table covering pc. */
+void *elf_unwind_find_exidx(void *pc, int *pcount);
+
 /* --- ELF format constants we need --- */
 
 /* ELF header */
@@ -150,6 +157,7 @@ typedef struct {
 #define PT_LOAD     1
 #define PT_DYNAMIC  2
 #define PT_NOTE     4
+#define PT_ARM_EXIDX 0x70000001
 #define PT_GNU_RELRO 0x6474e552
 
 #define PF_X        0x1

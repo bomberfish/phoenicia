@@ -30,6 +30,22 @@ WINBASEAPI BOOL WINAPI UnmapViewOfFile(LPCVOID lpBaseAddress);
 #ifndef PAGE_EXECUTE_READWRITE
 #define PAGE_EXECUTE_READWRITE 0x40
 #endif
+#ifndef PAGE_EXECUTE_READ
+#define PAGE_EXECUTE_READ 0x20
+#endif
+
+/* These are exported by the phone's kernelbase (and present in
+ * WindowsPhoneCore.lib) but the WP8.1 SDK headers hide them from the "app"
+ * API partition, so declare them ourselves. */
+WINBASEAPI LPVOID WINAPI VirtualAlloc(LPVOID lpAddress, SIZE_T dwSize,
+                                      DWORD flAllocationType, DWORD flProtect);
+WINBASEAPI BOOL WINAPI VirtualFree(LPVOID lpAddress, SIZE_T dwSize, DWORD dwFreeType);
+WINBASEAPI BOOL WINAPI VirtualProtect(LPVOID lpAddress, SIZE_T dwSize,
+                                      DWORD flNewProtect, PDWORD lpflOldProtect);
+WINBASEAPI BOOL WINAPI FlushInstructionCache(HANDLE hProcess, LPCVOID lpBaseAddress,
+                                             SIZE_T dwSize);
+WINBASEAPI PVOID WINAPI AddVectoredExceptionHandler(ULONG First,
+                                                    PVECTORED_EXCEPTION_HANDLER Handler);
 
 /* ========================================================================
  * ARM64 ELF structures (for aarch64 .so support)
@@ -138,6 +154,10 @@ void elf_loader_init(void)
     g_sym_table_count = 0;
     g_single_sym_count = 0;
     g_error_buf[0] = 0;
+
+    /* Loader-provided libdl symbol: the guest's libunwind needs it to find
+       .ARM.exidx when a Rust panic or C++ exception unwinds. */
+    elf_register_symbol("dl_unwind_find_exidx", (void*)elf_unwind_find_exidx);
 }
 
 void elf_register_symbols(const elf_symbol_entry_t *table, size_t count)
@@ -216,6 +236,8 @@ struct elf_soinfo {
     uint32_t      *gnu_hash;
     uint32_t      *sysv_hash;
     Elf32_Addr     init_func;
+    uint8_t       *exidx;        /* PT_ARM_EXIDX (relocated), for unwinding */
+    size_t         exidx_count;  /* number of 8-byte exidx entries */
     Elf32_Addr    *init_array;
     size_t         init_array_count;
 
@@ -359,6 +381,116 @@ static int32_t read_sleb128(const uint8_t **pp, const uint8_t *end)
 
 static uint32_t g_reloc_applied = 0;
 static uint32_t g_reloc_skipped = 0;
+static uint32_t g_unresolved_count = 0;
+
+/* ------------------------------------------------------------------------
+ * Unresolved-import trap stubs.
+ *
+ * An import we have no shim for used to be bound to address 0, so the first
+ * call through its PLT slot was a silent jump-to-NULL crash.  Instead each
+ * missing import gets a tiny Thumb thunk that loads the symbol name into r0
+ * and tail-calls elf_unresolved_call(), which logs the name and returns an
+ * error-ish value.  Day-1 scope is text chat, so the camera/media NDK
+ * imports are expected to land here and never be called.
+ * ------------------------------------------------------------------------ */
+
+#define MAX_TRAP_STUBS 512
+#define TRAP_STUB_SIZE 16
+
+static uint8_t *g_trap_pool;
+static int      g_trap_count;
+static struct { const char *name; void *addr; } g_trap_index[MAX_TRAP_STUBS];
+
+static int __cdecl elf_unresolved_call(const char *name)
+{
+    static int s_logged = 0;
+    int ret = -1;
+    /* Constructors / getters that return pointers must yield NULL, not -1. */
+    if (name && (strstr(name, "_create") || strstr(name, "_new") ||
+                 strstr(name, "_fromSurface") || strstr(name, "_getWindow") ||
+                 strstr(name, "_getInputBuffer") || strstr(name, "_getOutputBuffer") ||
+                 strstr(name, "_getOutputFormat") || strstr(name, "_forThread") ||
+                 strcmp(name, "localeconv") == 0 || strcmp(name, "fgets") == 0 ||
+                 strcmp(name, "fdopendir") == 0 || strcmp(name, "dladdr") == 0))
+        ret = 0;
+    if (s_logged < 200) {
+        char lb[200];
+        s_logged++;
+        snprintf(lb, sizeof(lb), "[elf] CALL TO UNRESOLVED IMPORT: %s (returning %d)",
+                 name ? name : "(null)", ret);
+        host_log(lb);
+    }
+    return ret;
+}
+
+static void *get_trap_stub(const char *name)
+{
+    int i;
+    uint8_t *st;
+    uint16_t *hw;
+    uint32_t *w;
+
+    for (i = 0; i < g_trap_count; i++) {
+        if (strcmp(g_trap_index[i].name, name) == 0)
+            return g_trap_index[i].addr;
+    }
+    if (!g_trap_pool) {
+        g_trap_pool = (uint8_t*)VirtualAlloc(NULL, MAX_TRAP_STUBS * TRAP_STUB_SIZE,
+                                             MEM_COMMIT | MEM_RESERVE,
+                                             PAGE_EXECUTE_READWRITE);
+        if (!g_trap_pool) return NULL;
+    }
+    if (g_trap_count >= MAX_TRAP_STUBS) return NULL;
+
+    st = g_trap_pool + g_trap_count * TRAP_STUB_SIZE;
+    hw = (uint16_t*)st;
+    w  = (uint32_t*)st;
+    hw[0] = 0x4801;   /* ldr   r0,  [pc, #4]  -> word at +8  (name)    */
+    hw[1] = 0xF8DF;   /* ldr.w r12, [pc, #8]  -> word at +12 (handler) */
+    hw[2] = 0xC008;
+    hw[3] = 0x4760;   /* bx    r12                                      */
+    w[2]  = (uint32_t)(uintptr_t)name;
+    w[3]  = (uint32_t)(uintptr_t)&elf_unresolved_call;  /* Thumb bit set by MSVC */
+    FlushInstructionCache(GetCurrentProcess(), st, TRAP_STUB_SIZE);
+
+    g_trap_index[g_trap_count].name = name;
+    g_trap_index[g_trap_count].addr = (void*)((uintptr_t)st | 1);
+    g_trap_count++;
+    return g_trap_index[g_trap_count - 1].addr;
+}
+
+/* Resolve the symbol a relocation refers to.
+ * Order mirrors Android's linker for a plain dlopen():
+ *   1. the library's own definition (st_shndx != UNDEF) — libapp.so has 42
+ *      PLT slots that point at its own exported functions;
+ *   2. the host shim tables (our "libc.so", "liblog.so", ...);
+ *   3. exports of the other already-loaded guest libraries.
+ * *is_weak is set when the reference is weak (may legally stay NULL). */
+static void *resolve_reloc_symbol(elf_soinfo_t *si, uint32_t sym,
+                                  const char **name_out, int *is_weak)
+{
+    Elf32_Sym *s = &si->symtab32[sym];
+    const char *name = si->strtab + s->st_name;
+    void *r;
+    int i;
+
+    if (name_out) *name_out = name;
+    if (is_weak) *is_weak = (ELF32_ST_BIND(s->st_info) == STB_WEAK);
+
+    if (sym != 0 && s->st_shndx != SHN_UNDEF)
+        return (void*)((uintptr_t)si->base + s->st_value);
+
+    r = resolve_symbol(name);
+    if (r) return r;
+
+    for (i = 0; i < MAX_LOADED; i++) {
+        if (&g_loaded[i] == si || !g_loaded[i].base || g_loaded[i].is_64bit)
+            continue;
+        r = elf_dlsym(&g_loaded[i], name);
+        if (r) return r;
+    }
+    return NULL;
+}
 
 static void apply_one_reloc(elf_soinfo_t *si, uint32_t r_offset,
                             uint32_t r_info, Elf32_Addr min_vaddr)
@@ -381,27 +513,48 @@ static void apply_one_reloc(elf_soinfo_t *si, uint32_t r_offset,
     case R_ARM_ABS32:
     case R_ARM_GLOB_DAT:
     case R_ARM_JUMP_SLOT: {
-        const char *sym_name = si->strtab + si->symtab32[sym].st_name;
-        void *resolved = resolve_symbol(sym_name);
-        if (!resolved && ELF32_ST_BIND(si->symtab32[sym].st_info) != STB_WEAK) {
-            OutputDebugStringA("ELF: unresolved: ");
-            OutputDebugStringA(sym_name);
-            OutputDebugStringA("\n");
+        const char *sym_name = NULL;
+        int weak = 0;
+        void *resolved = resolve_reloc_symbol(si, sym, &sym_name, &weak);
+        if (!resolved) {
+            char lb[200];
+            g_unresolved_count++;
+            if (!weak) {
+                /* Bind to a named trap so a call logs instead of jumping to 0 */
+                resolved = get_trap_stub(sym_name);
+            }
+            snprintf(lb, sizeof(lb), "[elf] UNRESOLVED %s %s%s -> %s",
+                     type == R_ARM_JUMP_SLOT ? "PLT" :
+                     (type == R_ARM_GLOB_DAT ? "GOT" : "ABS32"),
+                     sym_name, weak ? " (weak)" : "",
+                     resolved ? "trap stub" : "NULL");
+            host_log(lb);
         }
-        *target = (uint32_t)(uintptr_t)(resolved ? resolved : (void*)0);
+        if (type == R_ARM_ABS32)
+            *target += (uint32_t)(uintptr_t)resolved;   /* REL: S + A */
+        else
+            *target = (uint32_t)(uintptr_t)resolved;
         break;
     }
     case R_ARM_REL32: {
-        const char *sym_name = si->strtab + si->symtab32[sym].st_name;
-        void *resolved = resolve_symbol(sym_name);
+        void *resolved = resolve_reloc_symbol(si, sym, NULL, NULL);
         if (resolved)
-            *target = (uint32_t)((uintptr_t)resolved - (uintptr_t)target);
+            *target += (uint32_t)((uintptr_t)resolved - (uintptr_t)target);
         break;
     }
     case R_ARM_NONE:
         break;
-    default:
+    default: {
+        static int s_unk_logged = 0;
+        if (s_unk_logged < 20) {
+            char lb[120];
+            s_unk_logged++;
+            snprintf(lb, sizeof(lb), "[elf] unhandled reloc type %u at %08x",
+                     (unsigned)type, (unsigned)r_offset);
+            host_log(lb);
+        }
         break;
+    }
     }
 }
 
@@ -596,6 +749,16 @@ static int load_elf32(elf_soinfo_t *si, const uint8_t *file_data, size_t file_si
         return -1;
     }
 
+    /* Record .ARM.exidx so dl_unwind_find_exidx() can serve the guest's
+       libunwind (Rust panics / C++ exceptions unwind through it). */
+    for (int i = 0; i < ehdr->e_phnum; i++) {
+        if (phdr[i].p_type == PT_ARM_EXIDX) {
+            si->exidx = si->base + (phdr[i].p_vaddr - min_vaddr);
+            si->exidx_count = phdr[i].p_memsz / 8;
+            break;
+        }
+    }
+
     /* Parse dynamic section */
     Elf32_Addr base_off = (Elf32_Addr)(uintptr_t)si->base - min_vaddr;
     size_t relsz = 0, pltrelsz = 0;
@@ -713,6 +876,18 @@ static int load_elf32(elf_soinfo_t *si, const uint8_t *file_data, size_t file_si
             return -1;
         }
         host_log("[elf32] ANDROID_REL done");
+    }
+
+    snprintf(lb, sizeof(lb), "[elf32] symbol binding done: %u unresolved so far, %d trap stubs",
+             (unsigned)g_unresolved_count, g_trap_count);
+    host_log(lb);
+
+    /* The image was written with memcpy + relocations; make sure the CPU's
+       instruction cache sees it before we execute anything in it. */
+    if (!FlushInstructionCache(GetCurrentProcess(), si->base, si->size)) {
+        snprintf(lb, sizeof(lb), "[elf32] FlushInstructionCache failed err=%u",
+                 (unsigned)GetLastError());
+        host_log(lb);
     }
 
     snprintf(lb, sizeof(lb), "[elf32] init: func=%08x array=%u entries",
@@ -908,6 +1083,250 @@ static int load_elf64(elf_soinfo_t *si, const uint8_t *file_data, size_t file_si
  * Public API
  * ======================================================================== */
 
+/* ========================================================================
+ * Crash diagnostics
+ *
+ * Guest code has no Windows unwind data (.pdata), so a fault a few frames
+ * deep inside the .so can never be unwound to a host __except block — the
+ * process just dies and the log goes silent.  A vectored handler runs
+ * before any unwinding, so it can always record what happened.
+ * ======================================================================== */
+
+static const char *path_basename(const char *path)
+{
+    const char *a = strrchr(path, '\\');
+    const char *b = strrchr(path, '/');
+    const char *r = (a > b) ? a : b;
+    return r ? r + 1 : path;
+}
+
+int elf_describe_addr(uintptr_t addr, char *buf, size_t bufsz)
+{
+    int i;
+    for (i = 0; i < MAX_LOADED; i++) {
+        elf_soinfo_t *l = &g_loaded[i];
+        if (l->base && addr >= (uintptr_t)l->base &&
+            addr < (uintptr_t)l->base + l->size) {
+            snprintf(buf, bufsz, "%s+0x%x", path_basename(l->path),
+                     (unsigned)(addr - (uintptr_t)l->base));
+            return 1;
+        }
+    }
+    if (g_trap_pool && addr >= (uintptr_t)g_trap_pool &&
+        addr < (uintptr_t)g_trap_pool + MAX_TRAP_STUBS * TRAP_STUB_SIZE) {
+        snprintf(buf, bufsz, "trap-stub+0x%x",
+                 (unsigned)(addr - (uintptr_t)g_trap_pool));
+        return 1;
+    }
+    snprintf(buf, bufsz, "%08x", (unsigned)addr);
+    return 0;
+}
+
+void *elf_unwind_find_exidx(void *pc, int *pcount)
+{
+    uintptr_t a = (uintptr_t)pc;
+    int i;
+    for (i = 0; i < MAX_LOADED; i++) {
+        elf_soinfo_t *l = &g_loaded[i];
+        if (l->base && !l->is_64bit && a >= (uintptr_t)l->base &&
+            a < (uintptr_t)l->base + l->size) {
+            if (pcount) *pcount = (int)l->exidx_count;
+            return l->exidx;
+        }
+    }
+    if (pcount) *pcount = 0;
+    return NULL;
+}
+
+static volatile LONG g_veh_reports = 0;
+static const char *g_diag_stage = "idle";
+
+#if defined(_M_ARM)
+static LONG CALLBACK elf_vectored_handler(EXCEPTION_POINTERS *ep)
+{
+    EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    CONTEXT *c = ep->ContextRecord;
+    DWORD code = er->ExceptionCode;
+    char lb[400], d1[96], d2[96];
+    uint32_t *sp;
+    int i, found;
+    MEMORY_BASIC_INFORMATION mbi;
+
+    /* Ignore C++ / WinRT exceptions and debugger chatter; we only care
+       about hardware-style faults. */
+    if (code == 0xE06D7363 || code == 0x406D1388 || code == 0x40010006 ||
+        code == 0x4001000A || code == 0x40080201 || code == 0x80000003)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if ((code & 0xF0000000) != 0xC0000000 && (code & 0xF0000000) != 0x80000000)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (InterlockedIncrement(&g_veh_reports) > 6)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    snprintf(lb, sizeof(lb), "[crash] ===== exception %08x during '%s' (tid %u) =====",
+             (unsigned)code, g_diag_stage, (unsigned)GetCurrentThreadId());
+    host_log(lb);
+
+    elf_describe_addr((uintptr_t)c->Pc, d1, sizeof(d1));
+    elf_describe_addr((uintptr_t)c->Lr, d2, sizeof(d2));
+    snprintf(lb, sizeof(lb), "[crash] pc=%08x (%s)  lr=%08x (%s)  sp=%08x  cpsr=%08x (%s mode)",
+             (unsigned)c->Pc, d1, (unsigned)c->Lr, d2, (unsigned)c->Sp,
+             (unsigned)c->Cpsr, (c->Cpsr & 0x20) ? "Thumb" : "ARM");
+    host_log(lb);
+
+    if (code == 0xC0000005 && er->NumberParameters >= 2) {
+        ULONG_PTR kind = er->ExceptionInformation[0];
+        elf_describe_addr((uintptr_t)er->ExceptionInformation[1], d1, sizeof(d1));
+        snprintf(lb, sizeof(lb), "[crash] access violation: %s address %08x (%s)",
+                 kind == 0 ? "READ of" : (kind == 1 ? "WRITE to" :
+                 (kind == 8 ? "EXECUTE at" : "?")),
+                 (unsigned)er->ExceptionInformation[1], d1);
+        host_log(lb);
+    }
+
+    snprintf(lb, sizeof(lb), "[crash] r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x r5=%08x r6=%08x",
+             (unsigned)c->R0, (unsigned)c->R1, (unsigned)c->R2, (unsigned)c->R3,
+             (unsigned)c->R4, (unsigned)c->R5, (unsigned)c->R6);
+    host_log(lb);
+    snprintf(lb, sizeof(lb), "[crash] r7=%08x r8=%08x r9=%08x r10=%08x r11=%08x r12=%08x",
+             (unsigned)c->R7, (unsigned)c->R8, (unsigned)c->R9, (unsigned)c->R10,
+             (unsigned)c->R11, (unsigned)c->R12);
+    host_log(lb);
+
+    /* Protection of the page we were executing */
+    if (VirtualQuery((void*)(uintptr_t)c->Pc, &mbi, sizeof(mbi))) {
+        snprintf(lb, sizeof(lb), "[crash] pc page: state=%x protect=%x type=%x",
+                 (unsigned)mbi.State, (unsigned)mbi.Protect, (unsigned)mbi.Type);
+        host_log(lb);
+    }
+
+    /* Poor man's backtrace: stack words that point into guest code. */
+    sp = (uint32_t*)(uintptr_t)(c->Sp & ~3u);
+    found = 0;
+    if (VirtualQuery(sp, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT) {
+        uint32_t *end = (uint32_t*)((uint8_t*)mbi.BaseAddress + mbi.RegionSize);
+        for (i = 0; i < 512 && sp + i < end && found < 24; i++) {
+            if (elf_describe_addr((uintptr_t)sp[i], d1, sizeof(d1))) {
+                snprintf(lb, sizeof(lb), "[crash]   stack[sp+0x%03x] = %08x  %s",
+                         i * 4, (unsigned)sp[i], d1);
+                host_log(lb);
+                found++;
+            }
+        }
+    }
+    host_log("[crash] ===== end of report =====");
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
+static void install_crash_handler(void)
+{
+#if defined(_M_ARM)
+    static int s_installed = 0;
+    if (!s_installed) {
+        s_installed = 1;
+        if (AddVectoredExceptionHandler(1, elf_vectored_handler))
+            host_log("[elf] vectored crash handler installed");
+        else
+            host_log("[elf] AddVectoredExceptionHandler FAILED");
+    }
+#endif
+}
+
+/* Can this process execute code it wrote into memory itself?  The whole
+ * loader depends on it, and a locked-down WP8.1 process may refuse.  Run a
+ * two-instruction Thumb function from (a) an RWX page and (b) a page that
+ * was written RW and then flipped to RX, and report what happens.
+ * Returns 1 if RWX execution works, 2 if only RW->RX works, 0 if neither. */
+static int exec_probe_page(DWORD alloc_protect, DWORD final_protect, const char *label)
+{
+#if defined(_M_ARM)
+    typedef int (*probe_fn)(void);
+    char lb[200];
+    uint16_t *code;
+    int result = -1, ok = 0;
+    DWORD oldp = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+
+    code = (uint16_t*)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, alloc_protect);
+    if (!code) {
+        snprintf(lb, sizeof(lb), "[elf] exec probe (%s): VirtualAlloc(protect=%x) failed err=%u",
+                 label, (unsigned)alloc_protect, (unsigned)GetLastError());
+        host_log(lb);
+        return 0;
+    }
+    code[0] = 0x202A;   /* movs r0, #42 */
+    code[1] = 0x4770;   /* bx   lr      */
+    if (final_protect != alloc_protect) {
+        if (!VirtualProtect(code, 4096, final_protect, &oldp)) {
+            snprintf(lb, sizeof(lb), "[elf] exec probe (%s): VirtualProtect(%x) failed err=%u",
+                     label, (unsigned)final_protect, (unsigned)GetLastError());
+            host_log(lb);
+            VirtualFree(code, 0, MEM_RELEASE);
+            return 0;
+        }
+    }
+    FlushInstructionCache(GetCurrentProcess(), code, 4096);
+    memset(&mbi, 0, sizeof(mbi));
+    VirtualQuery(code, &mbi, sizeof(mbi));
+    snprintf(lb, sizeof(lb), "[elf] exec probe (%s): page %p protect=%x, calling...",
+             label, (void*)code, (unsigned)mbi.Protect);
+    host_log(lb);
+
+    __try {
+        result = ((probe_fn)((uintptr_t)code | 1))();
+        ok = (result == 42);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        snprintf(lb, sizeof(lb), "[elf] exec probe (%s): FAULTED with exception %08x",
+                 label, (unsigned)GetExceptionCode());
+        host_log(lb);
+        ok = 0;
+    }
+    snprintf(lb, sizeof(lb), "[elf] exec probe (%s): %s (returned %d)",
+             label, ok ? "OK" : "FAILED", result);
+    host_log(lb);
+    VirtualFree(code, 0, MEM_RELEASE);
+    return ok;
+#else
+    (void)alloc_protect; (void)final_protect; (void)label;
+    return 1;
+#endif
+}
+
+static int g_exec_mode = -1;   /* -1 unknown, 0 none, 1 RWX ok, 2 RW->RX only */
+
+static int exec_probe(void)
+{
+    if (g_exec_mode >= 0) return g_exec_mode;
+    g_diag_stage = "exec probe";
+    if (exec_probe_page(PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_READWRITE, "RWX"))
+        g_exec_mode = 1;
+    else if (exec_probe_page(PAGE_READWRITE, PAGE_EXECUTE_READ, "RW->RX"))
+        g_exec_mode = 2;
+    else
+        g_exec_mode = 0;
+    g_diag_stage = "idle";
+    return g_exec_mode;
+}
+
+/* Call one guest constructor, with the exception (if any) reported. */
+static int call_guest_init(uintptr_t fn, const char *what)
+{
+    typedef void (*init_fn)(void);
+    int ok = 1;
+    g_diag_stage = what;
+    __try {
+        ((init_fn)fn)();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        char lb[160];
+        snprintf(lb, sizeof(lb), "[elf] %s raised exception %08x (see [crash] report above)",
+                 what, (unsigned)GetExceptionCode());
+        host_log(lb);
+        ok = 0;
+    }
+    g_diag_stage = "idle";
+    return ok;
+}
+
 elf_soinfo_t *elf_dlopen(const char *path, int flags)
 {
     (void)flags;
@@ -991,26 +1410,69 @@ elf_soinfo_t *elf_dlopen(const char *path, int flags)
 
     /* Call init functions */
     host_log("[elf] calling init functions");
+    install_crash_handler();
     if (!si->is_64bit) {
+        int mode = exec_probe();
+        char lb2[200];
+        MEMORY_BASIC_INFORMATION mbi;
+
+        if (VirtualQuery(si->base, &mbi, sizeof(mbi))) {
+            snprintf(lb2, sizeof(lb2), "[elf] image %p: state=%x protect=%x type=%x region=%u",
+                     (void*)si->base, (unsigned)mbi.State, (unsigned)mbi.Protect,
+                     (unsigned)mbi.Type, (unsigned)mbi.RegionSize);
+            host_log(lb2);
+        }
+        if (mode == 0) {
+            host_log("[elf] FATAL: this process cannot execute dynamically written code "
+                     "(neither RWX nor RW->RX pages run). The guest .so cannot be started.");
+            set_error("executable memory not permitted on this device");
+            return NULL;
+        }
+        if (mode == 2) {
+            /* RWX is refused but W^X works: flip the whole image to RX is not
+               possible (data must stay writable), so protect per page run
+               using the ELF header still present at the image base. */
+            const Elf32_Ehdr *eh = (const Elf32_Ehdr*)si->base;
+            const Elf32_Phdr *ph = (const Elf32_Phdr*)(si->base + eh->e_phoff);
+            int k;
+            for (k = 0; k < eh->e_phnum; k++) {
+                DWORD oldp;
+                uintptr_t a, e;
+                if (ph[k].p_type != PT_LOAD) continue;
+                a = (uintptr_t)si->base + (ph[k].p_vaddr & ~0xFFFu);
+                e = (uintptr_t)si->base + ((ph[k].p_vaddr + ph[k].p_memsz + 0xFFF) & ~0xFFFu);
+                if (!VirtualProtect((void*)a, e - a,
+                                    (ph[k].p_flags & PF_X) ? PAGE_EXECUTE_READ : PAGE_READWRITE,
+                                    &oldp)) {
+                    snprintf(lb2, sizeof(lb2), "[elf] VirtualProtect seg %d failed err=%u",
+                             k, (unsigned)GetLastError());
+                    host_log(lb2);
+                }
+            }
+            FlushInstructionCache(GetCurrentProcess(), si->base, si->size);
+            host_log("[elf] image re-protected W^X (RX text / RW data)");
+        }
+
         if (si->init_func) {
-            typedef void (*init_fn)(void);
             host_log("[elf] calling DT_INIT");
-            ((init_fn)(uintptr_t)si->init_func)();
+            if (!call_guest_init((uintptr_t)si->init_func, "DT_INIT"))
+                return NULL;
             host_log("[elf] DT_INIT returned");
         }
         if (si->init_array) {
-            char lb2[128];
             snprintf(lb2, sizeof(lb2), "[elf] calling %u init_array entries",
                      (unsigned)si->init_array_count);
             host_log(lb2);
             for (size_t i = 0; i < si->init_array_count; i++) {
                 if (si->init_array[i] && si->init_array[i] != (Elf32_Addr)-1) {
-                    typedef void (*init_fn)(void);
-                    char lb3[128];
-                    snprintf(lb3, sizeof(lb3), "[elf] init_array[%u] = %08x",
-                             (unsigned)i, (unsigned)si->init_array[i]);
+                    char lb3[160], what[48], where[96];
+                    elf_describe_addr((uintptr_t)si->init_array[i], where, sizeof(where));
+                    snprintf(what, sizeof(what), "init_array[%u]", (unsigned)i);
+                    snprintf(lb3, sizeof(lb3), "[elf] init_array[%u] = %08x (%s) calling...",
+                             (unsigned)i, (unsigned)si->init_array[i], where);
                     host_log(lb3);
-                    ((init_fn)(uintptr_t)si->init_array[i])();
+                    if (!call_guest_init((uintptr_t)si->init_array[i], what))
+                        return NULL;
                     snprintf(lb3, sizeof(lb3), "[elf] init_array[%u] returned", (unsigned)i);
                     host_log(lb3);
                 }
