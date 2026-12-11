@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * bionic_pthread.c — Bionic pthread → Windows threading shim.
  *
@@ -81,7 +82,7 @@ static void free_mutex_slot(int idx)
 
 static int get_mutex_index(bionic_pthread_mutex_t *m)
 {
-    int32_t val = m[0];
+    int32_t val = (*m)[0];
     if ((val & SLOT_MASK) == SLOT_MAGIC)
         return val & INDEX_MASK;
     return -1;
@@ -89,7 +90,7 @@ static int get_mutex_index(bionic_pthread_mutex_t *m)
 
 static int lazy_init_mutex(bionic_pthread_mutex_t *m)
 {
-    int type = (m[0] & BIONIC_MUTEX_TYPE_MASK) >> BIONIC_MUTEX_TYPE_SHIFT;
+    int type = ((*m)[0] & BIONIC_MUTEX_TYPE_MASK) >> BIONIC_MUTEX_TYPE_SHIFT;
     int idx = alloc_mutex_slot();
     if (idx < 0) return BIONIC_ENOMEM;
 
@@ -98,7 +99,7 @@ static int lazy_init_mutex(bionic_pthread_mutex_t *m)
     g_mutexes[idx].owner_tid = 0;
     g_mutexes[idx].lock_count = 0;
 
-    m[0] = SLOT_MAGIC | (int32_t)idx;
+    (*m)[0] = SLOT_MAGIC | (int32_t)idx;
     return 0;
 }
 
@@ -232,7 +233,7 @@ int bionic_pthread_mutex_init(bionic_pthread_mutex_t *mutex,
     g_mutexes[idx].owner_tid = 0;
     g_mutexes[idx].lock_count = 0;
 
-    mutex[0] = SLOT_MAGIC | (int32_t)idx;
+    (*mutex)[0] = SLOT_MAGIC | (int32_t)idx;
     return 0;
 }
 
@@ -243,7 +244,7 @@ int bionic_pthread_mutex_destroy(bionic_pthread_mutex_t *mutex)
 
     DeleteCriticalSection(&g_mutexes[idx].cs);
     free_mutex_slot(idx);
-    mutex[0] = 0;
+    (*mutex)[0] = 0;
     return 0;
 }
 
@@ -345,20 +346,20 @@ int bionic_pthread_cond_init(bionic_pthread_cond_t *cond,
     if (idx < 0) return BIONIC_ENOMEM;
 
     InitializeConditionVariable(&g_conds[idx].cv);
-    cond[0] = SLOT_MAGIC | (int32_t)idx;
+    (*cond)[0] = SLOT_MAGIC | (int32_t)idx;
     return 0;
 }
 
 int bionic_pthread_cond_destroy(bionic_pthread_cond_t *cond)
 {
-    int32_t val = cond[0];
+    int32_t val = (*cond)[0];
     if ((val & SLOT_MASK) == SLOT_MAGIC) {
         int idx = val & INDEX_MASK;
         EnterCriticalSection(&g_cond_table_lock);
         g_conds[idx].in_use = 0;
         LeaveCriticalSection(&g_cond_table_lock);
     }
-    cond[0] = 0;
+    (*cond)[0] = 0;
     return 0;
 }
 
@@ -366,12 +367,12 @@ int bionic_pthread_cond_wait(bionic_pthread_cond_t *cond,
                              bionic_pthread_mutex_t *mutex)
 {
     int cidx, midx;
-    int32_t val = cond[0];
+    int32_t val = (*cond)[0];
 
     if ((val & SLOT_MASK) != SLOT_MAGIC) {
         int err = bionic_pthread_cond_init(cond, NULL);
         if (err) return err;
-        val = cond[0];
+        val = (*cond)[0];
     }
 
     cidx = val & INDEX_MASK;
@@ -394,14 +395,14 @@ int bionic_pthread_cond_timedwait(bionic_pthread_cond_t *cond,
                                   const struct bionic_timespec *abstime)
 {
     int cidx, midx;
-    int32_t val = cond[0];
+    int32_t val = (*cond)[0];
     DWORD ms;
     BOOL ok;
 
     if ((val & SLOT_MASK) != SLOT_MAGIC) {
         int err = bionic_pthread_cond_init(cond, NULL);
         if (err) return err;
-        val = cond[0];
+        val = (*cond)[0];
     }
 
     cidx = val & INDEX_MASK;
@@ -442,7 +443,7 @@ int bionic_pthread_cond_timedwait(bionic_pthread_cond_t *cond,
 
 int bionic_pthread_cond_signal(bionic_pthread_cond_t *cond)
 {
-    int32_t val = cond[0];
+    int32_t val = (*cond)[0];
     if ((val & SLOT_MASK) != SLOT_MAGIC) return 0;
     WakeConditionVariable(&g_conds[val & INDEX_MASK].cv);
     return 0;
@@ -450,7 +451,7 @@ int bionic_pthread_cond_signal(bionic_pthread_cond_t *cond)
 
 int bionic_pthread_cond_broadcast(bionic_pthread_cond_t *cond)
 {
-    int32_t val = cond[0];
+    int32_t val = (*cond)[0];
     if ((val & SLOT_MASK) != SLOT_MAGIC) return 0;
     WakeAllConditionVariable(&g_conds[val & INDEX_MASK].cv);
     return 0;
@@ -481,30 +482,30 @@ int bionic_pthread_rwlock_init(bionic_pthread_rwlock_t *rwlock, const void *attr
     if (idx < 0) return BIONIC_ENOMEM;
 
     InitializeSRWLock(&g_rwlocks[idx].lock);
-    rwlock[0] = SLOT_MAGIC | (int32_t)idx;
+    (*rwlock)[0] = SLOT_MAGIC | (int32_t)idx;
     return 0;
 }
 
 int bionic_pthread_rwlock_destroy(bionic_pthread_rwlock_t *rwlock)
 {
-    int32_t val = rwlock[0];
+    int32_t val = (*rwlock)[0];
     if ((val & SLOT_MASK) == SLOT_MAGIC) {
         int idx = val & INDEX_MASK;
         EnterCriticalSection(&g_rwlock_table_lock);
         g_rwlocks[idx].in_use = 0;
         LeaveCriticalSection(&g_rwlock_table_lock);
     }
-    rwlock[0] = 0;
+    (*rwlock)[0] = 0;
     return 0;
 }
 
 static int get_or_init_rwlock(bionic_pthread_rwlock_t *rwlock)
 {
-    int32_t val = rwlock[0];
+    int32_t val = (*rwlock)[0];
     if ((val & SLOT_MASK) != SLOT_MAGIC) {
         int err = bionic_pthread_rwlock_init(rwlock, NULL);
         if (err) return -1;
-        val = rwlock[0];
+        val = (*rwlock)[0];
     }
     return val & INDEX_MASK;
 }
@@ -542,7 +543,7 @@ int bionic_pthread_rwlock_trywrlock(bionic_pthread_rwlock_t *rwlock)
 int bionic_pthread_rwlock_unlock(bionic_pthread_rwlock_t *rwlock)
 {
     int idx;
-    int32_t val = rwlock[0];
+    int32_t val = (*rwlock)[0];
     if ((val & SLOT_MASK) != SLOT_MAGIC) return BIONIC_EINVAL;
     idx = val & INDEX_MASK;
 

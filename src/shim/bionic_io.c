@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * bionic_io.c — File I/O, mmap, directory ops → Win32 shim.
  *
@@ -12,7 +13,18 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <memoryapi.h>
 #include <stdlib.h>
+
+#ifndef PAGE_EXECUTE_READWRITE
+#define PAGE_EXECUTE_READWRITE 0x40
+#endif
+#ifndef PAGE_EXECUTE_READ
+#define PAGE_EXECUTE_READ 0x20
+#endif
+#ifndef FILE_MAP_EXECUTE
+#define FILE_MAP_EXECUTE 0x0020
+#endif
 #include <string.h>
 #include <stdarg.h>
 

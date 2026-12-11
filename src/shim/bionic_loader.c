@@ -1,3 +1,4 @@
+#include "msvc_compat.h"
 /*
  * bionic_loader.c — ARM/ARM64 ELF loader for Windows.
  * Loads .so files, applies relocations, resolves symbols against shim tables.
@@ -10,6 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+
+#ifndef PAGE_EXECUTE_READWRITE
+#define PAGE_EXECUTE_READWRITE 0x40
+#endif
 
 /* ========================================================================
  * ARM64 ELF structures (for aarch64 .so support)

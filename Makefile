@@ -2,7 +2,7 @@
 # Builds the host layer for testing. The ARM .so is not loaded on x86/arm64 dev hosts.
 
 CC = cc
-CFLAGS = -Wall -Wextra -std=c99 -g -Isrc/bridge -Isrc/host -Isrc/renderer -Isrc/platform -Isrc/test -D_POSIX_C_SOURCE=200809L
+CFLAGS = -Wall -Wextra -std=c99 -g -Isrc/bridge -Isrc/host -Isrc/renderer -Isrc/platform -Isrc/test -Isrc/shim -D_POSIX_C_SOURCE=200809L
 LDFLAGS = -ldl -lpthread -lcurl
 
 BRIDGE_SRC = \
