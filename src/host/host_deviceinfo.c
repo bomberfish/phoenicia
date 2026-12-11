@@ -38,65 +38,41 @@ static jobject handle_constants(JNIEnv *env, const FrameHdr *hdr)
     WireWriter w;
     uint8_t *args;
     size_t args_len;
-    uint8_t *reply;
-    size_t reply_len;
+    jobject result;
     size_t i;
 
     ww_init(&w);
 
-    /* Object with 7 fields: platform, variant, capabilities, viewport x4 */
     ww_object(&w, 7);
 
-    /* key 640: platform */
-    ww_u16(&w, 640);
+    ww_u16(&w, 640); /* platform */
     ww_string_c(&w, "windows");
 
-    /* key 641: variant */
-    ww_u16(&w, 641);
+    ww_u16(&w, 641); /* variant */
     ww_string_c(&w, "native");
 
-    /* key 565: capabilities array */
-    ww_u16(&w, 565);
-    ww_u8(&w, 7); /* tag 7 = array */
+    ww_u16(&w, 565); /* capabilities array */
+    ww_u8(&w, 7);
     ww_i32(&w, (int32_t)NUM_CAPS);
     for (i = 0; i < NUM_CAPS; i++)
         ww_string_c(&w, g_capabilities[i]);
 
-    /* key 649: smallestScreenWidth */
-    ww_u16(&w, 649);
+    ww_u16(&w, 649); /* smallestScreenWidth */
     ww_f64(&w, SCREEN_W < SCREEN_H ? SCREEN_W : SCREEN_H);
 
-    /* key 671: density */
-    ww_u16(&w, 671);
+    ww_u16(&w, 671); /* density */
     ww_f64(&w, DENSITY);
 
-    /* key 674: screenWidth */
-    ww_u16(&w, 674);
+    ww_u16(&w, 674); /* screenWidth */
     ww_f64(&w, SCREEN_W);
 
-    /* key 675: screenHeight */
-    ww_u16(&w, 675);
+    ww_u16(&w, 675); /* screenHeight */
     ww_f64(&w, SCREEN_H);
 
     args = ww_take(&w, &args_len);
-
-    /* Build kind-2 reply frame */
-    wire_build_reply(&reply, &reply_len,
-                     hdr->module, hdr->method, hdr->req,
-                     args, args_len, NULL, 0);
+    result = bridge_make_reply(env, hdr, args, args_len, NULL, 0);
     free(args);
-
-    if (!reply) return NULL;
-
-    /* Wrap in a JNI byte array */
-    {
-        jbyteArray ba = (*env)->NewByteArray(env, (jsize)reply_len);
-        if (ba)
-            (*env)->SetByteArrayRegion(env, ba, 0, (jsize)reply_len,
-                                       (const jbyte *)reply);
-        free(reply);
-        return (jobject)ba;
-    }
+    return result;
 }
 
 static jobject deviceinfo_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
