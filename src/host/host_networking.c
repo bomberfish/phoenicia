@@ -1,385 +1,533 @@
 /*
- * Host module: Networking (43)
- * HTTP requests via WinHTTP for WP8.1.
+ * Host module: Networking (43) — Binary wire protocol
+ *
+ * Methods:
+ *   167 = cancel (Id)
+ *   168 = request (Id, Method, Url, Headers, FollowRedirects, ResponseHeaders + body)
+ *
+ * Response delivered as host event 321 with wire args:
+ *   Id(417), Status(430), Headers(423 as map tag 10), Error(403)
+ *   body = HTTP response body
+ *
+ * Wire keys: Id=417, Method=421, Url=422, Headers=423,
+ *            ResponseHeaders=424, FollowRedirects=425, Status=430, Error=403
  */
-#include "host_common.h"
-#include "host_registry.h"
-#include <stdarg.h>
+#include "bridge.h"
+#include "bridge_modules.h"
+#include "wire.h"
 
-#ifdef _WIN32
-#include <winhttp.h>
-#pragma comment(lib, "winhttp.lib")
-#endif
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
 
-/* Method IDs */
-#define NET_CANCEL  167
-#define NET_REQUEST 168
-#define NET_UPLOAD  169
+extern void host_send_event(uint16_t event_id,
+                            const uint8_t *args, size_t args_len,
+                            const uint8_t *body, size_t body_len);
 
-#define MAX_PENDING_REQUESTS 64
+#define MAX_PENDING 64
+#define MAX_HDRS    64
+#define MAX_URL_LEN 4096
 
 typedef struct {
-    int request_id;
+    int32_t id;
     int active;
-#ifdef _WIN32
-    HINTERNET h_request;
-    HINTERNET h_connect;
-#endif
-} pending_request_t;
+    int cancelled;
+} PendingReq;
 
-static pending_request_t s_requests[MAX_PENDING_REQUESTS];
-#ifdef _WIN32
-static HINTERNET s_session = NULL;
-#endif
-static CRITICAL_SECTION s_net_lock;
-static int s_next_request_id = 1;
-
-void host_networking_init(void)
-{
-    InitializeCriticalSection(&s_net_lock);
-    memset(s_requests, 0, sizeof(s_requests));
+static PendingReq g_pending[MAX_PENDING];
 
 #ifdef _WIN32
-    s_session = WinHttpOpen(
-        L"Discord/356207 (Windows Phone 8.1)",
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-        WINHTTP_NO_PROXY_NAME,
-        WINHTTP_NO_PROXY_BYPASS,
-        WINHTTP_FLAG_ASYNC);
-
-    if (s_session) {
-        DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-        WinHttpSetOption(s_session, WINHTTP_OPTION_SECURE_PROTOCOLS,
-                         &protocols, sizeof(protocols));
-    }
-#endif
-}
-
-void host_networking_shutdown(void)
-{
-#ifdef _WIN32
-    int i;
-    EnterCriticalSection(&s_net_lock);
-    for (i = 0; i < MAX_PENDING_REQUESTS; i++) {
-        if (s_requests[i].active) {
-            if (s_requests[i].h_request)
-                WinHttpCloseHandle(s_requests[i].h_request);
-            if (s_requests[i].h_connect)
-                WinHttpCloseHandle(s_requests[i].h_connect);
-            s_requests[i].active = 0;
-        }
-    }
-    if (s_session) {
-        WinHttpCloseHandle(s_session);
-        s_session = NULL;
-    }
-    LeaveCriticalSection(&s_net_lock);
-#endif
-    DeleteCriticalSection(&s_net_lock);
-}
-
-static pending_request_t *alloc_request(void)
-{
-    int i;
-    for (i = 0; i < MAX_PENDING_REQUESTS; i++) {
-        if (!s_requests[i].active) {
-            memset(&s_requests[i], 0, sizeof(s_requests[i]));
-            s_requests[i].active = 1;
-            s_requests[i].request_id = s_next_request_id++;
-            return &s_requests[i];
-        }
-    }
-    return NULL;
-}
-
-static pending_request_t *find_request(int request_id)
-{
-    int i;
-    for (i = 0; i < MAX_PENDING_REQUESTS; i++) {
-        if (s_requests[i].active && s_requests[i].request_id == request_id)
-            return &s_requests[i];
-    }
-    return NULL;
-}
-
-/* Convert UTF-8 to wide string. Caller frees. */
-static wchar_t *utf8_to_wide(const char *utf8)
-{
-#ifdef _WIN32
-    int len;
-    wchar_t *wide;
-    if (!utf8) return NULL;
-    len = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
-    if (len <= 0) return NULL;
-    wide = (wchar_t *)malloc(len * sizeof(wchar_t));
-    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wide, len);
-    return wide;
+#include <windows.h>
+static CRITICAL_SECTION g_net_lock;
+static int g_lock_init = 0;
+#define NET_LOCK()   do { if (!g_lock_init) { InitializeCriticalSection(&g_net_lock); g_lock_init = 1; } EnterCriticalSection(&g_net_lock); } while(0)
+#define NET_UNLOCK() LeaveCriticalSection(&g_net_lock)
 #else
-    (void)utf8;
-    return NULL;
+#include <pthread.h>
+static pthread_mutex_t g_net_lock = PTHREAD_MUTEX_INITIALIZER;
+#define NET_LOCK()   pthread_mutex_lock(&g_net_lock)
+#define NET_UNLOCK() pthread_mutex_unlock(&g_net_lock)
 #endif
+
+#ifndef _WIN32
+#include <curl/curl.h>
+#endif
+
+static PendingReq *find_pending(int32_t id)
+{
+    int i;
+    for (i = 0; i < MAX_PENDING; i++) {
+        if (g_pending[i].active && g_pending[i].id == id)
+            return &g_pending[i];
+    }
+    return NULL;
 }
 
-/* HTTP request worker thread */
-#ifdef _WIN32
+static PendingReq *alloc_pending(int32_t id)
+{
+    int i;
+    for (i = 0; i < MAX_PENDING; i++) {
+        if (!g_pending[i].active) {
+            g_pending[i].id = id;
+            g_pending[i].active = 1;
+            g_pending[i].cancelled = 0;
+            return &g_pending[i];
+        }
+    }
+    return NULL;
+}
+
+static void fire_response(int32_t id, int status,
+                          const char **hdr_names, const char **hdr_vals,
+                          int nhdr,
+                          const uint8_t *body, size_t body_len,
+                          const char *error)
+{
+    WireWriter w;
+    uint8_t *args;
+    size_t args_len;
+    int nfields;
+    int i;
+
+    nfields = 2; /* Id + Status always */
+    if (nhdr > 0) nfields++;
+    if (error) nfields++;
+
+    ww_init(&w);
+    ww_object(&w, nfields);
+
+    /* Id */
+    ww_u16(&w, 417);
+    ww_integer(&w, id);
+
+    /* Status */
+    ww_u16(&w, 430);
+    ww_integer(&w, status);
+
+    /* Headers (map tag 10) */
+    if (nhdr > 0) {
+        ww_u16(&w, 423);
+        ww_u8(&w, 10); /* tag MAP */
+        ww_i32(&w, nhdr);
+        for (i = 0; i < nhdr; i++) {
+            ww_sized_bytes(&w, hdr_names[i], strlen(hdr_names[i]));
+            ww_string_c(&w, hdr_vals[i]);
+        }
+    }
+
+    /* Error */
+    if (error) {
+        ww_u16(&w, 403);
+        ww_string_c(&w, error);
+    }
+
+    args = ww_take(&w, &args_len);
+    host_send_event(321, args, args_len, body, body_len);
+    free(args);
+}
+
+/* ---- curl-based HTTP (dev/non-WP8.1) ---- */
+
+#ifndef _WIN32
+
 typedef struct {
-    int request_id;
-    char *url;
-    char *method;
-    char *headers;
-    uint8_t *body;
-    size_t body_len;
-} request_work_t;
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} Buffer;
 
-static DWORD WINAPI http_request_thread(LPVOID param)
+static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
 {
-    request_work_t *work = (request_work_t *)param;
-    URL_COMPONENTS url_comp;
-    wchar_t host_name[256] = {0};
-    wchar_t url_path[2048] = {0};
-    wchar_t *wide_url = NULL;
-    wchar_t *wide_method = NULL;
-    HINTERNET h_connect = NULL;
-    HINTERNET h_request = NULL;
-    DWORD status_code = 0;
-    DWORD status_size = sizeof(status_code);
-    char *response_buf = NULL;
-    DWORD response_len = 0;
-    DWORD bytes_read = 0;
-    DWORD total_read = 0;
-    DWORD buf_size = 0;
-    char event_json[4096];
-    int is_https;
-
-    wide_url = utf8_to_wide(work->url);
-    wide_method = utf8_to_wide(work->method ? work->method : "GET");
-
-    memset(&url_comp, 0, sizeof(url_comp));
-    url_comp.dwStructSize = sizeof(url_comp);
-    url_comp.lpszHostName = host_name;
-    url_comp.dwHostNameLength = 256;
-    url_comp.lpszUrlPath = url_path;
-    url_comp.dwUrlPathLength = 2048;
-
-    if (!wide_url || !WinHttpCrackUrl(wide_url, 0, 0, &url_comp)) {
-        snprintf(event_json, sizeof(event_json),
-            "{\"requestId\":%d,\"error\":\"invalid_url\",\"url\":\"%s\"}",
-            work->request_id, work->url ? work->url : "");
-        host_fire_event(EVENT_HTTP, event_json, NULL, 0);
-        goto cleanup;
+    Buffer *buf = (Buffer *)userdata;
+    size_t total = size * nmemb;
+    size_t need;
+    if (buf->len + total > buf->cap) {
+        need = (buf->cap == 0) ? 16384 : buf->cap;
+        while (need < buf->len + total) need *= 2;
+        buf->data = (uint8_t *)realloc(buf->data, need);
+        if (!buf->data) return 0;
+        buf->cap = need;
     }
-
-    is_https = (url_comp.nScheme == INTERNET_SCHEME_HTTPS);
-
-    h_connect = WinHttpConnect(s_session, host_name, url_comp.nPort, 0);
-    if (!h_connect) {
-        snprintf(event_json, sizeof(event_json),
-            "{\"requestId\":%d,\"error\":\"connect_failed\",\"code\":%lu}",
-            work->request_id, GetLastError());
-        host_fire_event(EVENT_HTTP, event_json, NULL, 0);
-        goto cleanup;
-    }
-
-    h_request = WinHttpOpenRequest(h_connect, wide_method, url_path,
-        NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-        is_https ? WINHTTP_FLAG_SECURE : 0);
-    if (!h_request) {
-        snprintf(event_json, sizeof(event_json),
-            "{\"requestId\":%d,\"error\":\"request_failed\",\"code\":%lu}",
-            work->request_id, GetLastError());
-        host_fire_event(EVENT_HTTP, event_json, NULL, 0);
-        goto cleanup;
-    }
-
-    /* Add custom headers */
-    if (work->headers && work->headers[0]) {
-        wchar_t *wide_headers = utf8_to_wide(work->headers);
-        if (wide_headers) {
-            WinHttpAddRequestHeaders(h_request, wide_headers, (DWORD)-1,
-                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-            free(wide_headers);
-        }
-    }
-
-    /* Track in pending requests */
-    EnterCriticalSection(&s_net_lock);
-    {
-        pending_request_t *pr = find_request(work->request_id);
-        if (pr) {
-            pr->h_connect = h_connect;
-            pr->h_request = h_request;
-        }
-    }
-    LeaveCriticalSection(&s_net_lock);
-
-    if (!WinHttpSendRequest(h_request,
-            WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-            work->body, (DWORD)work->body_len,
-            (DWORD)work->body_len, 0)) {
-        snprintf(event_json, sizeof(event_json),
-            "{\"requestId\":%d,\"error\":\"send_failed\",\"code\":%lu}",
-            work->request_id, GetLastError());
-        host_fire_event(EVENT_HTTP, event_json, NULL, 0);
-        goto cleanup;
-    }
-
-    if (!WinHttpReceiveResponse(h_request, NULL)) {
-        snprintf(event_json, sizeof(event_json),
-            "{\"requestId\":%d,\"error\":\"receive_failed\",\"code\":%lu}",
-            work->request_id, GetLastError());
-        host_fire_event(EVENT_HTTP, event_json, NULL, 0);
-        goto cleanup;
-    }
-
-    WinHttpQueryHeaders(h_request,
-        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_size, NULL);
-
-    /* Read response body */
-    buf_size = 16384;
-    response_buf = (char *)malloc(buf_size);
-    total_read = 0;
-
-    for (;;) {
-        DWORD available = 0;
-        if (!WinHttpQueryDataAvailable(h_request, &available) || available == 0)
-            break;
-        if (total_read + available > buf_size) {
-            buf_size = (total_read + available) * 2;
-            response_buf = (char *)realloc(response_buf, buf_size);
-        }
-        if (!WinHttpReadData(h_request, response_buf + total_read,
-                             available, &bytes_read))
-            break;
-        total_read += bytes_read;
-    }
-
-    response_len = total_read;
-
-    /* Fire @http event with result */
-    snprintf(event_json, sizeof(event_json),
-        "{\"requestId\":%d,\"status\":%lu,\"ok\":true,\"bodyLength\":%lu}",
-        work->request_id, status_code, response_len);
-    host_fire_event(EVENT_HTTP, event_json,
-                    (const uint8_t *)response_buf, response_len);
-
-cleanup:
-    /* Remove from pending */
-    EnterCriticalSection(&s_net_lock);
-    {
-        pending_request_t *pr = find_request(work->request_id);
-        if (pr) {
-            pr->active = 0;
-            pr->h_request = NULL;
-            pr->h_connect = NULL;
-        }
-    }
-    LeaveCriticalSection(&s_net_lock);
-
-    if (h_request) WinHttpCloseHandle(h_request);
-    if (h_connect) WinHttpCloseHandle(h_connect);
-    free(response_buf);
-    free(wide_url);
-    free(wide_method);
-    free(work->url);
-    free(work->method);
-    free(work->headers);
-    free(work->body);
-    free(work);
-    return 0;
+    memcpy(buf->data + buf->len, ptr, total);
+    buf->len += total;
+    return total;
 }
-#endif /* _WIN32 */
 
-int host_networking_handler(int method_id, const char *args_json,
-                            const uint8_t *body, size_t body_len,
-                            char **result_json, uint8_t **result_body,
-                            size_t *result_body_len)
+typedef struct {
+    char **names;
+    char **values;
+    int count;
+    int cap;
+    /* Which headers the guest wants */
+    char **wanted;
+    int nwanted;
+} HeaderCollector;
+
+static size_t header_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
 {
-    *result_body = NULL;
-    *result_body_len = 0;
+    HeaderCollector *hc = (HeaderCollector *)userdata;
+    size_t total = size * nmemb;
+    char *colon;
+    size_t nlen;
+    int i;
+    int match;
 
-    switch (method_id) {
-    case NET_REQUEST: {
-#ifdef _WIN32
-        pending_request_t *pr;
-        request_work_t *work;
-        HANDLE thread;
+    colon = memchr(ptr, ':', total);
+    if (!colon) return total;
 
-        char *url = json_get_string(args_json, "url");
-        char *method = json_get_string(args_json, "method");
-        char *headers = json_get_string(args_json, "headers");
-
-        HOST_LOG("Networking.request %s %s", method ? method : "GET",
-                 url ? url : "(null)");
-
-        if (!s_session || !url) {
-            free(url);
-            free(method);
-            free(headers);
-            *result_json = json_result("{\"error\":\"no_session\"}");
-            return -1;
+    nlen = (size_t)(colon - ptr);
+    match = 0;
+    for (i = 0; i < hc->nwanted; i++) {
+        size_t wlen = strlen(hc->wanted[i]);
+        if (wlen == nlen) {
+            size_t j;
+            int eq = 1;
+            for (j = 0; j < nlen; j++) {
+                char a = ptr[j];
+                char b = hc->wanted[i][j];
+                if (a >= 'A' && a <= 'Z') a += 32;
+                if (b >= 'A' && b <= 'Z') b += 32;
+                if (a != b) { eq = 0; break; }
+            }
+            if (eq) { match = 1; break; }
         }
-
-        EnterCriticalSection(&s_net_lock);
-        pr = alloc_request();
-        LeaveCriticalSection(&s_net_lock);
-
-        if (!pr) {
-            free(url);
-            free(method);
-            free(headers);
-            *result_json = json_result("{\"error\":\"too_many_requests\"}");
-            return -1;
-        }
-
-        work = (request_work_t *)calloc(1, sizeof(request_work_t));
-        work->request_id = pr->request_id;
-        work->url = url;
-        work->method = method;
-        work->headers = headers;
-        if (body && body_len > 0) {
-            work->body = (uint8_t *)malloc(body_len);
-            memcpy(work->body, body, body_len);
-            work->body_len = body_len;
-        }
-
-        thread = CreateThread(NULL, 0, http_request_thread, work, 0, NULL);
-        if (thread) CloseHandle(thread);
-
-        *result_json = json_result("{\"requestId\":%d}", pr->request_id);
-#else
-        HOST_LOG("Networking.request (no-op on non-Windows)");
-        *result_json = json_result("{\"error\":\"not_available\"}");
-#endif
-        return 0;
     }
-    case NET_CANCEL: {
-        int req_id = json_get_int(args_json, "requestId", -1);
-        HOST_LOG("Networking.cancel %d", req_id);
-#ifdef _WIN32
-        EnterCriticalSection(&s_net_lock);
+    if (!match) return total;
+
+    if (hc->count >= hc->cap) {
+        hc->cap = hc->cap ? hc->cap * 2 : 16;
+        hc->names = (char **)realloc(hc->names, (size_t)hc->cap * sizeof(char *));
+        hc->values = (char **)realloc(hc->values, (size_t)hc->cap * sizeof(char *));
+    }
+
+    {
+        char *name = (char *)malloc(nlen + 1);
+        char *vstart;
+        size_t vlen;
+        char *val;
+
+        memcpy(name, ptr, nlen);
+        name[nlen] = '\0';
+
+        vstart = colon + 1;
+        while (vstart < ptr + total && *vstart == ' ') vstart++;
+        vlen = (size_t)(ptr + total - vstart);
+        while (vlen > 0 && (vstart[vlen - 1] == '\r' || vstart[vlen - 1] == '\n'))
+            vlen--;
+
+        val = (char *)malloc(vlen + 1);
+        memcpy(val, vstart, vlen);
+        val[vlen] = '\0';
+
+        hc->names[hc->count] = name;
+        hc->values[hc->count] = val;
+        hc->count++;
+    }
+
+    return total;
+}
+
+typedef struct {
+    int32_t id;
+    char url[MAX_URL_LEN];
+    char method[16];
+    struct curl_slist *headers;
+    uint8_t *req_body;
+    size_t req_body_len;
+    char **wanted_hdrs;
+    int nwanted;
+    int follow_redirects;
+} CurlWork;
+
+static void *curl_thread(void *arg)
+{
+    CurlWork *work = (CurlWork *)arg;
+    CURL *curl;
+    CURLcode res;
+    long status = 0;
+    Buffer resp_buf;
+    HeaderCollector hc;
+    PendingReq *pr;
+    int was_cancelled;
+    int i;
+
+    memset(&resp_buf, 0, sizeof(resp_buf));
+    memset(&hc, 0, sizeof(hc));
+    hc.wanted = work->wanted_hdrs;
+    hc.nwanted = work->nwanted;
+
+    curl = curl_easy_init();
+    if (!curl) {
+        fire_response(work->id, 0, NULL, NULL, 0, NULL, 0,
+                      "curl init failed");
+        goto done;
+    }
+
+    curl_easy_setopt(curl, CURLOPT_URL, work->url);
+    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, work->method);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp_buf);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hc);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+    if (work->follow_redirects)
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+
+    if (work->headers)
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, work->headers);
+
+    if (work->req_body && work->req_body_len > 0) {
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, work->req_body);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)work->req_body_len);
+    }
+
+    res = curl_easy_perform(curl);
+
+    NET_LOCK();
+    pr = find_pending(work->id);
+    was_cancelled = (!pr || pr->cancelled);
+    if (pr) pr->active = 0;
+    NET_UNLOCK();
+
+    if (was_cancelled) goto done;
+
+    if (res != CURLE_OK) {
+        fire_response(work->id, 0, NULL, NULL, 0, NULL, 0,
+                      "HTTP transport failed");
+    } else {
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        fire_response(work->id, (int)status,
+                      (const char **)hc.names, (const char **)hc.values,
+                      hc.count,
+                      resp_buf.data, resp_buf.len, NULL);
+    }
+
+done:
+    if (curl) curl_easy_cleanup(curl);
+    if (work->headers) curl_slist_free_all(work->headers);
+    free(work->req_body);
+    for (i = 0; i < work->nwanted; i++)
+        free(work->wanted_hdrs[i]);
+    free(work->wanted_hdrs);
+    for (i = 0; i < hc.count; i++) {
+        free(hc.names[i]);
+        free(hc.values[i]);
+    }
+    free(hc.names);
+    free(hc.values);
+    free(resp_buf.data);
+    free(work);
+    return NULL;
+}
+
+#endif /* !_WIN32 */
+
+/* Extract a NUL-terminated copy from a Wv string. Caller frees. */
+static char *wv_strdup(const Wv *v)
+{
+    char *s;
+    if (!v || v->tag != WV_STR) return NULL;
+    s = (char *)malloc((size_t)v->v.str.len + 1);
+    if (!s) return NULL;
+    memcpy(s, v->v.str.data, (size_t)v->v.str.len);
+    s[v->v.str.len] = '\0';
+    return s;
+}
+
+static void handle_request(const FrameHdr *hdr)
+{
+    WireArena arena;
+    Wv decoded;
+    const Wv *id_val, *method_val, *url_val, *headers_val;
+    const Wv *follow_val, *resp_hdrs_val;
+    int32_t id;
+    PendingReq *pr;
+
+    wire_arena_init(&arena, 8192);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) != 0) {
+        wire_arena_free(&arena);
+        return;
+    }
+
+    id_val = wv_obj_get(&decoded, 417);
+    if (!id_val || id_val->tag != WV_I32) {
+        wire_arena_free(&arena);
+        return;
+    }
+    id = id_val->i32;
+
+    method_val = wv_obj_get(&decoded, 421);
+    url_val = wv_obj_get(&decoded, 422);
+    headers_val = wv_obj_get(&decoded, 423);
+    follow_val = wv_obj_get(&decoded, 425);
+    resp_hdrs_val = wv_obj_get(&decoded, 424);
+
+    if (!url_val || url_val->tag != WV_STR) {
+        fire_response(id, 0, NULL, NULL, 0, NULL, 0, "Invalid HTTP request");
+        wire_arena_free(&arena);
+        return;
+    }
+
+    NET_LOCK();
+    pr = alloc_pending(id);
+    NET_UNLOCK();
+
+    if (!pr) {
+        fire_response(id, 0, NULL, NULL, 0, NULL, 0, "Too many pending requests");
+        wire_arena_free(&arena);
+        return;
+    }
+
+#ifndef _WIN32
+    {
+        CurlWork *work;
+        char *mstr;
+        int32_t i;
+        pthread_t th;
+        pthread_attr_t attr;
+
+        work = (CurlWork *)calloc(1, sizeof(CurlWork));
+        work->id = id;
+
+        /* URL */
         {
-            pending_request_t *pr = find_request(req_id);
-            if (pr && pr->h_request) {
-                WinHttpCloseHandle(pr->h_request);
-                pr->h_request = NULL;
-                pr->active = 0;
+            size_t ulen = (size_t)url_val->v.str.len;
+            if (ulen >= MAX_URL_LEN) ulen = MAX_URL_LEN - 1;
+            memcpy(work->url, url_val->v.str.data, ulen);
+            work->url[ulen] = '\0';
+        }
+
+        /* Method */
+        mstr = wv_strdup(method_val);
+        if (mstr) {
+            size_t mlen = strlen(mstr);
+            if (mlen >= sizeof(work->method)) mlen = sizeof(work->method) - 1;
+            memcpy(work->method, mstr, mlen);
+            work->method[mlen] = '\0';
+            free(mstr);
+        } else {
+            memcpy(work->method, "GET", 4);
+        }
+
+        /* FollowRedirects (default true) */
+        work->follow_redirects = 1;
+        if (follow_val && follow_val->tag == WV_BOOL && !follow_val->v.boolean)
+            work->follow_redirects = 0;
+
+        /* Request headers: array of [name, value] pairs */
+        work->headers = NULL;
+        if (headers_val && headers_val->tag == WV_ARR) {
+            for (i = 0; i < headers_val->v.arr.n; i++) {
+                const Wv *pair = &headers_val->v.arr.items[i];
+                char *hname, *hval;
+                char *line;
+                size_t line_len;
+                if (pair->tag != WV_ARR || pair->v.arr.n != 2) continue;
+                hname = wv_strdup(&pair->v.arr.items[0]);
+                hval = wv_strdup(&pair->v.arr.items[1]);
+                if (hname && hval) {
+                    line_len = strlen(hname) + 2 + strlen(hval) + 1;
+                    line = (char *)malloc(line_len);
+                    sprintf(line, "%s: %s", hname, hval);
+                    work->headers = curl_slist_append(work->headers, line);
+                    free(line);
+                }
+                free(hname);
+                free(hval);
             }
         }
-        LeaveCriticalSection(&s_net_lock);
+
+        /* Wanted response headers */
+        work->wanted_hdrs = NULL;
+        work->nwanted = 0;
+        if (resp_hdrs_val && resp_hdrs_val->tag == WV_ARR &&
+            resp_hdrs_val->v.arr.n > 0) {
+            work->nwanted = resp_hdrs_val->v.arr.n;
+            work->wanted_hdrs = (char **)calloc((size_t)work->nwanted,
+                                                 sizeof(char *));
+            for (i = 0; i < resp_hdrs_val->v.arr.n; i++) {
+                char *s = wv_strdup(&resp_hdrs_val->v.arr.items[i]);
+                if (s) {
+                    /* lowercase for comparison */
+                    char *p;
+                    for (p = s; *p; p++) {
+                        if (*p >= 'A' && *p <= 'Z') *p += 32;
+                    }
+                }
+                work->wanted_hdrs[i] = s;
+            }
+        }
+
+        /* Request body */
+        if (hdr->body && hdr->body_len > 0) {
+            work->req_body = (uint8_t *)malloc(hdr->body_len);
+            if (work->req_body) {
+                memcpy(work->req_body, hdr->body, hdr->body_len);
+                work->req_body_len = hdr->body_len;
+            }
+        }
+
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_create(&th, &attr, curl_thread, work);
+        pthread_attr_destroy(&attr);
+    }
+#else
+    /* WP8.1: WinHTTP implementation deferred — fire immediate error for now */
+    fire_response(id, 0, NULL, NULL, 0, NULL, 0, "HTTP not yet implemented");
+    NET_LOCK();
+    pr->active = 0;
+    NET_UNLOCK();
 #endif
-        *result_json = json_result("{\"ok\":true}");
-        return 0;
+
+    wire_arena_free(&arena);
+}
+
+static void handle_cancel(const FrameHdr *hdr)
+{
+    WireArena arena;
+    Wv decoded;
+    const Wv *id_val;
+    PendingReq *pr;
+
+    wire_arena_init(&arena, 4096);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) != 0) {
+        wire_arena_free(&arena);
+        return;
     }
-    case NET_UPLOAD: {
-        HOST_LOG("Networking.upload (stub)");
-        *result_json = json_result("{\"error\":\"not_implemented\"}");
-        return 0;
+
+    id_val = wv_obj_get(&decoded, 417);
+    if (id_val && id_val->tag == WV_I32) {
+        NET_LOCK();
+        pr = find_pending(id_val->i32);
+        if (pr) {
+            pr->cancelled = 1;
+            pr->active = 0;
+        }
+        NET_UNLOCK();
     }
-    default:
-        *result_json = json_result(
-            "{\"error\":\"unknown_method\",\"module\":43,\"method\":%d}",
-            method_id);
-        return -1;
+    wire_arena_free(&arena);
+}
+
+static jobject networking_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
+{
+    (void)env;
+    (void)ctx;
+
+    switch (hdr->method) {
+    case 167: handle_cancel(hdr); break;
+    case 168: handle_request(hdr); break;
+    default: break;
     }
+    return NULL;
+}
+
+void host_networking_register(void)
+{
+#ifndef _WIN32
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+#endif
+    bridge_register_module(43, networking_handler, NULL);
 }
