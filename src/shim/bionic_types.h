@@ -14,6 +14,15 @@
 #pragma warning(disable: 4201) /* nameless struct/union */
 #endif
 
+/* ---------- ssize_t (not in MSVC CRT) ---------- */
+
+#ifdef _MSC_VER
+#ifndef _SSIZE_T_DEFINED
+typedef intptr_t ssize_t;
+#define _SSIZE_T_DEFINED
+#endif
+#endif
+
 /* ---------- basic POSIX-like types Bionic uses ---------- */
 
 typedef int32_t  bionic_pid_t;

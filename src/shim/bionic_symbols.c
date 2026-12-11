@@ -6,6 +6,7 @@
 
 #include "bionic_symbols.h"
 #include "bionic_libc.h"
+#include "bionic_libc_ext.h"
 #include "bionic_pthread.h"
 #include "bionic_io.h"
 #include "bionic_net.h"
@@ -469,6 +470,7 @@ static int stub_register_atfork(void (*prepare)(void),
 }
 
 static FILE g_sF[3];
+static FILE *g_bionic_stderr = NULL;  /* set to real stderr in init */
 
 static const elf_symbol_entry_t cxx_symbols[] = {
     SYM("__cxa_atexit",        stub_cxa_atexit),
@@ -615,6 +617,165 @@ static const elf_symbol_entry_t android_symbols[] = {
 };
 
 /* ======================================================================
+ * Fortified libc wrappers (__*_chk, stack guard)
+ * ====================================================================== */
+
+static const elf_symbol_entry_t fortify_symbols[] = {
+    SYM("__memcpy_chk",      bionic___memcpy_chk),
+    SYM("__memset_chk",      bionic___memset_chk),
+    SYM("__strlen_chk",      bionic___strlen_chk),
+    SYM("__open_2",           bionic___open_2),
+    SYM("__read_chk",         bionic___read_chk),
+    SYM("__write_chk",        bionic___write_chk),
+    SYM("__vsnprintf_chk",    bionic___vsnprintf_chk),
+    SYM("__stack_chk_fail",   bionic___stack_chk_fail),
+    SYM("__stack_chk_guard",  &__stack_chk_guard),
+};
+
+/* ======================================================================
+ * OpenSSL / BoringSSL memory allocator hooks
+ * ====================================================================== */
+
+static const elf_symbol_entry_t openssl_symbols[] = {
+    SYM("OPENSSL_memory_alloc",                       OPENSSL_memory_alloc),
+    SYM("OPENSSL_memory_free",                        OPENSSL_memory_free),
+    SYM("OPENSSL_memory_realloc",                     OPENSSL_memory_realloc),
+    SYM("OPENSSL_memory_get_size",                    OPENSSL_memory_get_size),
+    SYM("DISCORD_DAVE_BSSL_OPENSSL_memory_alloc",     DISCORD_DAVE_BSSL_OPENSSL_memory_alloc),
+    SYM("DISCORD_DAVE_BSSL_OPENSSL_memory_free",      DISCORD_DAVE_BSSL_OPENSSL_memory_free),
+    SYM("DISCORD_DAVE_BSSL_OPENSSL_memory_get_size",  DISCORD_DAVE_BSSL_OPENSSL_memory_get_size),
+};
+
+/* ======================================================================
+ * Additional math symbols
+ * ====================================================================== */
+
+static const elf_symbol_entry_t math_ext_symbols[] = {
+    SYM("acos",     bionic_acos),
+    SYM("atan2",    bionic_atan2),
+    SYM("atan2f",   bionic_atan2f),
+    SYM("atanf",    bionic_atanf),
+    SYM("cos",      bionic_cos),
+    SYM("cosf",     bionic_cosf),
+    SYM("exp2",     bionic_exp2),
+    SYM("exp2f",    bionic_exp2f),
+    SYM("expm1",    bionic_expm1),
+    SYM("hypot",    bionic_hypot),
+    SYM("hypotf",   bionic_hypotf),
+    SYM("log10",    bionic_log10),
+    SYM("log10f",   bionic_log10f),
+    SYM("log2f",    bionic_log2f),
+    SYM("powf",     bionic_powf),
+    SYM("sin",      bionic_sin),
+    SYM("sinf",     bionic_sinf),
+    SYM("tanf",     bionic_tanf),
+    SYM("tanhf",    bionic_tanhf),
+    SYM("sincos",   bionic_sincos),
+    SYM("sincosf",  bionic_sincosf),
+};
+
+/* ======================================================================
+ * FILE* stdio extensions
+ * ====================================================================== */
+
+static const elf_symbol_entry_t stdio_ext_symbols[] = {
+    SYM("fopen",    bionic_fopen),
+    SYM("fclose",   bionic_fclose),
+    SYM("fread",    bionic_fread),
+    SYM("fwrite",   bionic_fwrite),
+    SYM("fseek",    bionic_fseek),
+    SYM("fseeko",   bionic_fseeko),
+    SYM("ftello",   bionic_ftello),
+    SYM("fflush",   bionic_fflush),
+    SYM("fputc",    bionic_fputc),
+    SYM("getc",     bionic_getc),
+    SYM("ungetc",   bionic_ungetc),
+    SYM("fputwc",   bionic_fputwc),
+    SYM("flock",    bionic_flock),
+};
+
+/* ======================================================================
+ * Wide char + locale
+ * ====================================================================== */
+
+static const elf_symbol_entry_t wchar_symbols[] = {
+    SYM("mbrlen",     bionic_mbrlen),
+    SYM("mbrtowc",    bionic_mbrtowc),
+    SYM("mbsrtowcs",  bionic_mbsrtowcs),
+    SYM("mbtowc",     bionic_mbtowc),
+    SYM("wcrtomb",    bionic_wcrtomb),
+    SYM("wcslen",     bionic_wcslen),
+    SYM("wmemchr",    bionic_wmemchr),
+    SYM("newlocale",  bionic_newlocale),
+    SYM("freelocale", bionic_freelocale),
+};
+
+/* ======================================================================
+ * Misc extended symbols (entropy, stubs, stdio extras)
+ * ====================================================================== */
+
+static const elf_symbol_entry_t misc_ext_symbols[] = {
+    /* entropy */
+    SYM("getrandom",                bionic_getrandom),
+
+    /* assert */
+    SYM("__assert2",                bionic___assert2),
+
+    /* memchr */
+    SYM("memchr",                   bionic_memchr),
+
+    /* stderr data symbol */
+    SYM("stderr",                   &g_bionic_stderr),
+
+    /* jemalloc sized dealloc */
+    SYM("sdallocx",                 bionic_sdallocx),
+
+    /* aux vector / ELF iteration */
+    SYM("getauxval",                bionic_getauxval),
+    SYM("dl_iterate_phdr",          bionic_dl_iterate_phdr),
+
+    /* android abort message */
+    SYM("android_set_abort_message", bionic_android_set_abort_message),
+
+    /* time */
+    SYM("clock_nanosleep",          bionic_clock_nanosleep),
+
+    /* memory advice */
+    SYM("madvise",                  bionic_madvise),
+
+    /* scheduler */
+    SYM("sched_yield",              bionic_sched_yield),
+
+    /* C++ thread-local atexit */
+    SYM("__cxa_thread_atexit_impl", bionic___cxa_thread_atexit_impl),
+
+    /* syslog */
+    SYM("openlog",                  bionic_openlog),
+    SYM("closelog",                 bionic_closelog),
+    SYM("syslog",                   bionic_syslog),
+
+    /* stdio extras */
+    SYM("vasprintf",                bionic_vasprintf),
+    SYM("perror",                   bionic_perror),
+    SYM("strerror_r",               bionic_strerror_r),
+    SYM("vfprintf",                 bionic_vfprintf),
+    SYM("vsscanf",                  bionic_vsscanf),
+    SYM("strtof",                   bionic_strtof),
+
+    /* priority / resource */
+    SYM("getpriority",              bionic_getpriority),
+    SYM("setpriority",              bionic_setpriority),
+    SYM("getrusage",                bionic_getrusage),
+
+    /* stat with dirfd */
+    SYM("fstatat",                  bionic_fstatat),
+    SYM("fstatat64",                bionic_fstatat),
+
+    /* strftime with locale */
+    SYM("strftime_l",               bionic_strftime_l),
+};
+
+/* ======================================================================
  * Registration & initialization
  * ====================================================================== */
 
@@ -635,10 +796,21 @@ void bionic_register_all_symbols(void)
     REGISTER_TABLE(cxx_symbols);
     REGISTER_TABLE(posix_extra_symbols);
     REGISTER_TABLE(android_symbols);
+
+    /* Extended symbol tables (bionic_libc_ext.c) */
+    REGISTER_TABLE(fortify_symbols);
+    REGISTER_TABLE(openssl_symbols);
+    REGISTER_TABLE(math_ext_symbols);
+    REGISTER_TABLE(stdio_ext_symbols);
+    REGISTER_TABLE(wchar_symbols);
+    REGISTER_TABLE(misc_ext_symbols);
 }
 
 void bionic_shim_init(void)
 {
+    /* Point stderr data symbol at the real CRT stderr */
+    g_bionic_stderr = stderr;
+
     /* Initialize all subsystems */
     bionic_libc_init();
     bionic_time_init();
