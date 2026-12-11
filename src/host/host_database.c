@@ -71,11 +71,11 @@ static char s_db_base_path[PATH_MAX_LEN] = {0};
 #ifdef _WIN32
 static CRITICAL_SECTION s_db_lock;
 static int s_lock_init = 0;
-#define DB_GLOCK()   do { if (!s_lock_init) { InitializeCriticalSection(&s_db_lock); s_lock_init = 1; } EnterCriticalSection(&s_db_lock); } while(0)
+#define DB_GLOCK()   do { if (!s_lock_init) { InitializeCriticalSectionEx(&s_db_lock, 0, 0); s_lock_init = 1; } EnterCriticalSection(&s_db_lock); } while(0)
 #define DB_GUNLOCK() LeaveCriticalSection(&s_db_lock)
 #define DB_LOCK(d)   EnterCriticalSection(&(d)->lock)
 #define DB_UNLOCK(d) LeaveCriticalSection(&(d)->lock)
-#define DB_LOCK_INIT(d) InitializeCriticalSection(&(d)->lock)
+#define DB_LOCK_INIT(d) InitializeCriticalSectionEx(&(d)->lock, 0, 0)
 #define DB_LOCK_DESTROY(d) DeleteCriticalSection(&(d)->lock)
 #else
 static pthread_mutex_t s_db_lock = PTHREAD_MUTEX_INITIALIZER;

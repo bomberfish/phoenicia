@@ -252,7 +252,7 @@ void bridge_init(void)
 {
 #ifdef _WIN32
     if (!g_cs_init) {
-        InitializeCriticalSection(&g_cs);
+        InitializeCriticalSectionEx(&g_cs, 0, 0);
         g_cs_init = 1;
     }
 #endif

@@ -21,7 +21,7 @@
 #include <windows.h>
 static CRITICAL_SECTION g_eq_cs;
 static int g_eq_cs_init = 0;
-#define EQ_LOCK()   do { if (!g_eq_cs_init) { InitializeCriticalSection(&g_eq_cs); g_eq_cs_init = 1; } EnterCriticalSection(&g_eq_cs); } while(0)
+#define EQ_LOCK()   do { if (!g_eq_cs_init) { InitializeCriticalSectionEx(&g_eq_cs, 0, 0); g_eq_cs_init = 1; } EnterCriticalSection(&g_eq_cs); } while(0)
 #define EQ_UNLOCK() LeaveCriticalSection(&g_eq_cs)
 #else
 #include <pthread.h>

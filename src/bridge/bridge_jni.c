@@ -919,7 +919,7 @@ void jni_shim_init(void)
 
 #ifdef _WIN32
     if (!g_jni_cs_init) {
-        InitializeCriticalSection(&g_jni_cs);
+        InitializeCriticalSectionEx(&g_jni_cs, 0, 0);
         g_jni_cs_init = 1;
     }
 #endif

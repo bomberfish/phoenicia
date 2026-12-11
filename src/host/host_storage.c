@@ -36,7 +36,7 @@ static const char *g_storage_path = NULL;
 #include <windows.h>
 static CRITICAL_SECTION g_storage_lock;
 static int g_lock_init = 0;
-#define STORAGE_LOCK()   do { if (!g_lock_init) { InitializeCriticalSection(&g_storage_lock); g_lock_init = 1; } EnterCriticalSection(&g_storage_lock); } while(0)
+#define STORAGE_LOCK()   do { if (!g_lock_init) { InitializeCriticalSectionEx(&g_storage_lock, 0, 0); g_lock_init = 1; } EnterCriticalSection(&g_storage_lock); } while(0)
 #define STORAGE_UNLOCK() LeaveCriticalSection(&g_storage_lock)
 #else
 #include <pthread.h>

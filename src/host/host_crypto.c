@@ -29,7 +29,7 @@ static int s_next_key_id = 1;
 #include <windows.h>
 static CRITICAL_SECTION s_crypto_lock;
 static int s_lock_init = 0;
-#define CRYPTO_LOCK()   do { if (!s_lock_init) { InitializeCriticalSection(&s_crypto_lock); s_lock_init = 1; } EnterCriticalSection(&s_crypto_lock); } while(0)
+#define CRYPTO_LOCK()   do { if (!s_lock_init) { InitializeCriticalSectionEx(&s_crypto_lock, 0, 0); s_lock_init = 1; } EnterCriticalSection(&s_crypto_lock); } while(0)
 #define CRYPTO_UNLOCK() LeaveCriticalSection(&s_crypto_lock)
 #else
 #include <pthread.h>
@@ -217,7 +217,7 @@ void host_crypto_init(void)
 {
 #ifdef _WIN32
     if (!s_lock_init) {
-        InitializeCriticalSection(&s_crypto_lock);
+        InitializeCriticalSectionEx(&s_crypto_lock, 0, 0);
         s_lock_init = 1;
     }
 #endif
