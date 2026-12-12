@@ -70,7 +70,9 @@ ls -lh "$LOCAL_OUT/$APPX_NAME"
 # /update fails with 0x81030137, so the app data is snapshotted before the
 # install and restored after it. The snapshot stays on the VM in
 # $STATE_DIR; it holds the auth token, so it is never copied to the Mac.
-# The IP-over-USB link drops often, so phone commands are retried.
+# The IP-over-USB link drops often, so phone commands are retried. ISETool
+# also fails on files the running app has open, so the app must not keep
+# files open between writes.
 ISETOOL='"C:\Program Files (x86)\Microsoft SDKs\Windows Phone\v8.1\Tools\IsolatedStorageExplorerTool\ISETool.exe"'
 PRODUCT_ID="a1b2c3d4-e5f6-7890-abcd-ef1234567890"
 STATE_DIR='C:\phoenicia_state'
@@ -80,7 +82,9 @@ phone() {
     local out i
     for i in 1 2 3 4 5 6 7 8; do
         out=$(ssh "$VM_HOST" "$1" 2>&1 | tr -d '\r')
-        if echo "$out" | grep -q '^Done'; then return 0; fi
+        # ISETool can print Done after a file error (e.g. a file the running
+        # app holds open), having skipped the rest of the copy.
+        if echo "$out" | grep -q '^Done' && ! echo "$out" | grep -q 'Error:'; then return 0; fi
         echo "    (attempt $i: $(echo "$out" | grep -m1 Error))" >&2
         sleep 8
     done
@@ -98,8 +102,9 @@ if [ "$DEPLOY" -eq 1 ]; then
     else
         echo "    nothing saved (app not installed or no data); keeping previous $STATE_DIR"
     fi
-    # Logs are regenerated each run; don't push stale ones back.
-    ssh "$VM_HOST" "del /q $STATE_DIR\\IsolatedStore\\*.txt 2>NUL" >/dev/null || true
+    # Logs and diagnostic dumps are regenerated each run; don't push them back
+    # (megabytes of them make the restore fail over the flaky link).
+    ssh "$VM_HOST" "del /q $STATE_DIR\\IsolatedStore\\*.txt $STATE_DIR\\IsolatedStore\\*.bmp 2>NUL" >/dev/null || true
 
     echo "==> Installing on phone..."
     phone "$APPDEPLOY /install \"C:\\phoenicia\\AppPackages\\WPDiscord\\WPDiscord_1.0.0.0_ARM_Debug_Test\\$APPX_NAME\" /targetdevice:de"
