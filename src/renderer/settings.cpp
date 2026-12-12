@@ -24,6 +24,7 @@ extern "C" void host_log(const char *msg);
 static volatile LONG s_discord_font = 0;
 static volatile LONG s_phone_accent = 1;
 static volatile LONG s_rounding = 3;
+static volatile LONG s_system_emoji = 1;
 static uint32_t      s_accent_argb = 0xFF5865F2;
 
 /* Where the choices are kept.  (Earlier builds used "discordFont" and
@@ -33,6 +34,7 @@ static uint32_t      s_accent_argb = 0xFF5865F2;
 #define KEY_SYSTEM_FONT  "typeface.system"      /* as asked now: "System font" */
 #define KEY_PHONE_ACCENT "accent.phone"
 #define KEY_ROUNDING     "corners.rounding"
+#define KEY_SYSTEM_EMOJI "emoji.system"
 
 static Panel^     s_overlay;
 static UIElement^ s_view;       /* the settings page while it is open */
@@ -40,6 +42,7 @@ static UIElement^ s_view;       /* the settings page while it is open */
 extern "C" int phx_setting_discord_font(void) { return s_discord_font != 0; }
 extern "C" int phx_setting_phone_accent(void) { return s_phone_accent != 0; }
 extern "C" int phx_setting_rounding(void)     { return (int)s_rounding; }
+extern "C" int phx_setting_system_emoji(void) { return s_system_emoji != 0; }
 extern "C" uint32_t phx_accent_argb(void)     { return s_accent_argb; }
 
 static bool read_flag(String^ key, bool fallback)
@@ -185,6 +188,13 @@ static void set_rounding(int choice)
     azimuth_restyle();
 }
 
+static void set_system_emoji(bool on)
+{
+    InterlockedExchange(&s_system_emoji, on ? 1 : 0);
+    write_flag(KEY_SYSTEM_EMOJI, on);
+    azimuth_restyle();
+}
+
 static void set_system_font(bool on)
 {
     InterlockedExchange(&s_discord_font, on ? 0 : 1);
@@ -239,6 +249,9 @@ static void open_view(void)
     add_toggle(list, "Phone accent colour",
                "On, your phone's accent colour takes the place of Discord's blurple on buttons, badges and highlights.",
                s_phone_accent != 0, set_phone_accent);
+    add_toggle(list, "Phone emoji",
+               "On, emoji are drawn in the phone's own style where it has them, and as Discord's (Twemoji) where it does not. Off, always as Discord's.",
+               s_system_emoji != 0, set_system_emoji);
     static const wchar_t *const rounding[] = { L"none", L"less", L"as Discord draws them", L"more" };
     int chosen = 0;
     for (int i = 0; i < 4; i++)
@@ -302,6 +315,7 @@ extern "C" void phx_settings_attach(void *page, void *overlay)
     InterlockedExchange(&s_discord_font,
                         read_flag(KEY_SYSTEM_FONT, !read_flag(KEY_DISCORD_FONT, false)) ? 0 : 1);
     InterlockedExchange(&s_phone_accent, read_flag(KEY_PHONE_ACCENT, true) ? 1 : 0);
+    InterlockedExchange(&s_system_emoji, read_flag(KEY_SYSTEM_EMOJI, true) ? 1 : 0);
     {
         int mode = read_int(KEY_ROUNDING, 3);
         InterlockedExchange(&s_rounding, mode >= 0 && mode <= 3 ? mode : 3);

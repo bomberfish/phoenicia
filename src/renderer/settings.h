@@ -22,6 +22,11 @@ int phx_setting_discord_font(void);
  * default); 0: blurple. */
 int phx_setting_phone_accent(void);
 
+/* 1: an emoji the guest draws as a picture is drawn with the phone's own
+ * emoji font where that has it (the default), Discord's Twemoji picture
+ * otherwise; 0: always the Twemoji picture. */
+int phx_setting_system_emoji(void);
+
 /* How round corners are: 0 less than Discord draws them, 1 as Discord
  * draws them, 2 more, 3 not at all (the default). */
 int phx_setting_rounding(void);

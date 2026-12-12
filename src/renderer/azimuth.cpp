@@ -692,6 +692,95 @@ static double view_scale(void)
     return s_scale;
 }
 
+static bool res_into(Border^ box, const char *src, bool has_tint, uint32_t tint,
+                     bool nat_w, bool nat_h);
+
+/* ---- The phone's own emoji (a setting) ----
+ * An emoji the guest draws as a picture (emoji://<codepoints>) can be a
+ * glyph of the phone's emoji font instead of Discord's Twemoji picture.
+ * The phone's font is from 2014 and has a fraction of today's emoji, so
+ * the font itself is asked, through DirectWrite, whether it has the
+ * glyph; sequences (flags, skin tones, joined people) are left to
+ * Twemoji, which draws them as one picture. */
+#pragma comment(lib, "dwrite.lib")
+
+static Microsoft::WRL::ComPtr<IDWriteFontFace> s_face;     /* the phone's emoji font */
+static const wchar_t *s_family = L"Segoe UI Emoji";
+
+static bool phone_font_has(uint32_t codepoint)
+{
+    static bool s_tried;
+    if (!s_tried) {
+        s_tried = true;
+        Microsoft::WRL::ComPtr<IDWriteFactory> factory;
+        Microsoft::WRL::ComPtr<IDWriteFontCollection> fonts;
+        HRESULT hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                         reinterpret_cast<IUnknown **>(factory.GetAddressOf()));
+        if (SUCCEEDED(hr)) hr = factory->GetSystemFontCollection(&fonts, FALSE);
+        /* the emoji font by its name on the phone, then by the desktop's,
+           then the symbol font, which has the older emoji in one colour */
+        static const wchar_t *const names[] = { L"Segoe WP Emoji", L"Segoe UI Emoji", L"Segoe UI Symbol" };
+        for (int i = 0; SUCCEEDED(hr) && !s_face && i < 3; i++) {
+            Microsoft::WRL::ComPtr<IDWriteFontFamily> family;
+            Microsoft::WRL::ComPtr<IDWriteFont> font;
+            UINT32 index = 0;
+            BOOL exists = FALSE;
+            if (SUCCEEDED(fonts->FindFamilyName(names[i], &index, &exists)) && exists &&
+                SUCCEEDED(fonts->GetFontFamily(index, &family)) &&
+                SUCCEEDED(family->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                       DWRITE_FONT_STYLE_NORMAL, &font)) &&
+                SUCCEEDED(font->CreateFontFace(&s_face)))
+                s_family = names[i];
+        }
+        char lb[200];
+        _snprintf(lb, sizeof(lb), s_face ? "[azimuth] emoji glyphs come from %ls" :
+                  "[azimuth] no emoji font found (hr=%08x, %u font families): Twemoji throughout",
+                  s_face ? (const void *)s_family : (const void *)(uintptr_t)(unsigned)hr,
+                  fonts ? fonts->GetFontFamilyCount() : 0);
+        lb[sizeof(lb) - 1] = 0;
+        host_log(lb);
+    }
+    if (!s_face) return false;
+    UINT16 glyph = 0;
+    return SUCCEEDED(s_face->GetGlyphIndices(&codepoint, 1, &glyph)) && glyph != 0;
+}
+
+/* The text of emoji://<name> if the phone can draw it: one code point,
+   with or without the emoji variation selector. */
+static bool phone_emoji(const char *name, std::wstring *text)
+{
+    char *end = NULL;
+    unsigned long cp = strtoul(name, &end, 16);
+    if (end == name || cp == 0 || cp > 0x10FFFF) return false;
+    if (*end && _stricmp(end, "-fe0f") != 0) return false;
+    if (!phone_font_has((uint32_t)cp)) return false;
+    text->clear();
+    if (cp >= 0x10000) {
+        cp -= 0x10000;
+        text->push_back((wchar_t)(0xD800 + (cp >> 10)));
+        text->push_back((wchar_t)(0xDC00 + (cp & 0x3FF)));
+    } else {
+        text->push_back((wchar_t)cp);
+    }
+    return true;
+}
+
+/* A node's res:// or emoji:// source, in the node's tint. */
+static bool apply_res_image(Border^ box, const ViewNode *node, const char *src,
+                            bool nat_w, bool nat_h)
+{
+    bool has_tint = false;
+    uint32_t tint = 0;
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        const VtProp *p = &node->props[i];
+        if (p->key != RK_TINT) continue;
+        if (p->tag == WV_I32) { tint = (uint32_t)p->v.i32; has_tint = true; }
+        else if (p->tag == WV_I64) { tint = (uint32_t)p->v.i64; has_tint = true; }
+        break;
+    }
+    return res_into(box, src, has_tint, tint, nat_w, nat_h);
+}
+
 /* The phone has no WebP decoder, and Discord asks its CDN for WebP.  The
    CDN serves the same picture as PNG under the other extension, and its
    media proxy takes a format parameter. */
@@ -917,6 +1006,32 @@ static void apply_image(Border^ box, const ViewNode *node)
     const char *src = view_tree_node_str(node, PROP_SRC);
     if (!src)
         src = view_tree_node_str(node, PROP_URI);
+    /* an emoji as the phone's own glyph, in the picture's box */
+    std::wstring glyph;
+    if (src && strncmp(src, "emoji://", 8) == 0 && phx_setting_system_emoji() &&
+        phone_emoji(src + 8, &glyph)) {
+        double size = has_h && h > 0 ? h : has_w && w > 0 ? w : 20;
+        char key[120];
+        _snprintf(key, sizeof(key), "glyph|%.80s|%.1f", src, size);
+        key[sizeof(key) - 1] = 0;
+        String^ tag = to_pstr(key);
+        if (String::CompareOrdinal(dynamic_cast<String^>(box->Tag), tag) == 0) return;
+        box->Tag = tag;
+        brush->ImageSource = nullptr;
+        if (!has_w && !fill_w) box->Width = size;
+        if (!has_h && !fill_h) box->Height = size;
+        auto tb = ref new TextBlock();
+        tb->Text = ref new String(glyph.c_str());
+        tb->FontFamily = ref new FontFamily(ref new String(s_family));
+        tb->FontSize = size * 0.8;            /* the glyph about fills its line: this fits it in the box */
+        tb->Foreground = ref new SolidColorBrush(s_dark ? Windows::UI::Colors::White : Windows::UI::Colors::Black);
+        tb->HorizontalAlignment = HorizontalAlignment::Center;
+        tb->VerticalAlignment = VerticalAlignment::Center;
+        tb->IsHitTestVisible = false;
+        box->Child = tb;
+        return;
+    }
+    if (box->Child != nullptr) box->Child = nullptr;
     if (src && apply_res_image(box, node, src, !has_w && !fill_w, !has_h && !fill_h))
         return;
     if (src && strncmp(src, "picked://", 9) == 0) {
