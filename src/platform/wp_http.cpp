@@ -163,6 +163,32 @@ static char *strdup_safe(const char *s)
     return d;
 }
 
+static void send_attempt(wp_http_request_t *req, int attempt);
+
+/* A request that never got as far as a connection (the phone answers a
+   POST on a pooled connection the server has since closed with
+   ERROR_INTERNET_CANNOT_CONNECT, where it would quietly reconnect for a
+   GET) is safe to send again: nothing of it reached the server.  Requests
+   that change nothing are sent again after a dropped connection too.
+   Says what failed, by header names only: values carry credentials. */
+static bool try_again(wp_http_request_t *req, int attempt, Exception^ ex)
+{
+    unsigned hr = (unsigned)ex->HResult;
+    bool reads = _stricmp(req->method, "GET") == 0 || _stricmp(req->method, "HEAD") == 0;
+    bool again = attempt < 2 &&
+                 (hr == 0x80072EFD ||                       /* cannot connect */
+                  (reads && (hr == 0x80072EFE ||            /* connection aborted */
+                             hr == 0x80072EE2)));           /* timed out */
+    char lb[600];
+    int n = _snprintf(lb, sizeof(lb) - 1, "[net] #%d %s failed (hr=0x%08x, attempt %d)%s; headers:",
+                      (int)req->id, req->method, hr, attempt + 1, again ? ", sending it again" : "");
+    for (int i = 0; n > 0 && i < req->hdr_count && n < (int)sizeof(lb) - 80; i++)
+        n += _snprintf(lb + n, sizeof(lb) - 1 - n, " %.60s", req->hdr_names[i] ? req->hdr_names[i] : "?");
+    lb[sizeof(lb) - 1] = 0;
+    host_log(lb);
+    return again;
+}
+
 void wp_http_send(wp_http_request_t *req_in)
 {
     /* Deep-copy the request so we own it on the async path */
@@ -196,6 +222,12 @@ void wp_http_send(wp_http_request_t *req_in)
             req->wanted_resp_hdrs[i] = strdup_safe(req_in->wanted_resp_hdrs[i]);
     }
 
+    send_attempt(req, 0);
+}
+
+/* Sends req, which it owns, and answers the callback once. */
+static void send_attempt(wp_http_request_t *req, int attempt)
+{
     try {
         auto client = ref new HttpClient();
         auto uri = ref new Uri(to_pstring_c(req->url));
@@ -240,11 +272,16 @@ void wp_http_send(wp_http_request_t *req_in)
 
         create_task(client->SendRequestAsync(message,
                     HttpCompletionOption::ResponseContentRead))
-        .then([req, req_id](task<HttpResponseMessage^> sendTask) {
+        .then([req, req_id, attempt](task<HttpResponseMessage^> sendTask) {
             HttpResponseMessage^ response;
             try {
                 response = sendTask.get();
             } catch (Exception^ ex) {
+                if (try_again(req, attempt, ex)) {
+                    Sleep(250 * (attempt + 1));
+                    send_attempt(req, attempt + 1);
+                    return;
+                }
                 char *msg = describe_exception(ex);
                 if (s_callback)
                     s_callback(req_id, 0, NULL, NULL, 0, NULL, 0, msg, s_callback_ctx);
