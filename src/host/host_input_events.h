@@ -64,6 +64,10 @@ void host_row_press(int32_t list_id, int32_t index);
  * guest keeps room at the top for an Android status bar. */
 void host_send_insets(float top, float bottom, float left, float right, float keyboard);
 
+/* The scrim around a sheet was tapped: dismiss it, if it may be.
+ * Returns 1 if the guest was told. */
+int host_overlay_dismiss(int32_t node_id);
+
 /* A finger held down on a view that listens for longPress, or on a list
  * row with nothing of its own to hold (rowLongPress {index, epoch}): how a
  * message's context menu is asked for. */

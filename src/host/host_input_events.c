@@ -517,6 +517,31 @@ static void back_walk(int32_t id, int depth, BackTarget *t)
  * then the guest's own back handler.  Returns 0 when nobody wants it
  * and the app should exit.
  */
+/* Leyline's overlays are dismissible unless they say they are not. */
+static int overlay_dismissible(const ViewNode *o)
+{
+    int32_t i;
+    for (i = 0; i < o->prop_count; i++)
+        if (o->props[i].key == KEY_DISMISSIBLE)
+            return view_tree_node_bool(o, KEY_DISMISSIBLE);
+    return 1;
+}
+
+int host_overlay_dismiss(int32_t node_id)
+{
+    const ViewNode *o;
+    int told = 0;
+    view_tree_lock();
+    o = view_tree_get(node_id);
+    if (o && overlay_dismissible(o) && view_tree_node_has_event(o, "dismiss")) {
+        send_empty_view_event(node_id, KEY_DISMISS);
+        told = 1;
+    }
+    view_tree_unlock();
+    fprintf(stderr, "[input] scrim of overlay %d tapped%s\n", (int)node_id, told ? ": dismiss" : "");
+    return told;
+}
+
 int host_back_pressed(void)
 {
     BackTarget t;
@@ -533,7 +558,7 @@ int host_back_pressed(void)
     if (t.overlay) {
         const ViewNode *o = view_tree_get(t.overlay);
         if (o && !view_tree_node_bool(o, KEY_PASS_BACK)) {
-            if (view_tree_node_bool(o, KEY_DISMISSIBLE) &&
+            if (overlay_dismissible(o) &&
                 !view_tree_node_bool(o, KEY_BLOCKS_BACK)) {
                 send_empty_view_event(t.overlay, KEY_DISMISS);
                 fprintf(stderr, "[back] dismiss overlay %d\n", (int)t.overlay);

@@ -285,12 +285,14 @@ extern "C" void host_log(const char *msg);
 
 static bool is_flow_kind(viewkind_t vk)
 {
-    return vk == PVK_VIEW || vk == PVK_SHEET || vk == PVK_MODAL || vk == PVK_BANNER;
+    return vk == PVK_VIEW || vk == PVK_MODAL || vk == PVK_BANNER;
 }
 
 static bool is_layer_kind(viewkind_t vk)
 {
-    return vk == PVK_STACK || vk == PVK_FLOW;
+    /* a sheet too: what is in it (a scroll, as a rule) fills it, and so
+       has a height to scroll within */
+    return vk == PVK_STACK || vk == PVK_FLOW || vk == PVK_SHEET;
 }
 
 static bool is_scroll_kind(viewkind_t vk)
@@ -2742,6 +2744,96 @@ static void phx_row_kid(std::vector<Kid> &kids)
 /* Bring the element of node `id` (and everything under it) up to date.
  * Returns the element; *changed says whether the node itself was made or
  * had its props re-applied, which means its parent must place it again. */
+/* ---- Sheets ----
+ * A sheet is the child of whichever view asked for it, but is not laid out
+ * there.  Leyline shows it in a window of its own over everything: risen
+ * from the bottom edge, as tall as what is in it up to most of the
+ * screen, over a scrim that dismisses it when tapped.  (A message's
+ * context menu is one.)  Here: a layer above the tree, with a Grid per
+ * sheet holding its scrim and, at the bottom, its element. */
+#define RK_SCRIM_COLOR 433
+#define RK_HIDDEN      236
+
+struct SheetHost {
+    Grid^ host;
+    Windows::UI::Xaml::Shapes::Rectangle^ scrim;
+    bool  seen;             /* met in the tree on this pass */
+};
+static std::map<int32_t, SheetHost> s_sheets;
+static Grid^ s_sheet_layer = nullptr;
+
+/* The sheet's element goes into its host rather than into its parent. */
+static void sheet_place(int32_t id, const ViewNode *node, Realized &r)
+{
+    auto it = s_sheets.find(id);
+    if (it == s_sheets.end()) {
+        SheetHost H;
+        H.host = ref new Grid();
+        H.scrim = ref new Windows::UI::Xaml::Shapes::Rectangle();
+        H.scrim->Tapped += ref new TappedEventHandler(
+            [id](Object^, TappedRoutedEventArgs^ e) {
+                host_overlay_dismiss(id);
+                e->Handled = true;
+            });
+        H.host->Children->Append(H.scrim);
+        H.seen = false;
+        it = s_sheets.insert(std::make_pair(id, H)).first;
+    }
+    SheetHost &H = it->second;
+    H.seen = true;
+    auto scrim = prop_brush(node, RK_SCRIM_COLOR);
+    H.scrim->Fill = scrim ? scrim : brush_argb(0x99000000);
+    if (r.parent != H.host) {
+        if (r.parent) remove_from_panel(r.parent, r.el);
+        H.host->Children->Append(r.el);
+        r.parent = H.host;
+    }
+    auto fe = dynamic_cast<FrameworkElement^>(r.el);
+    if (fe) {
+        fe->HorizontalAlignment = HorizontalAlignment::Stretch;
+        fe->VerticalAlignment = VerticalAlignment::Bottom;
+        double room = s_root_panel ? s_root_panel->ActualHeight : 0;
+        if (room > 100) fe->MaxHeight = room - 56;      /* the screen under it still shows at the top */
+    }
+    H.host->Visibility = view_tree_node_bool(node, RK_HIDDEN) ? Windows::UI::Xaml::Visibility::Collapsed
+                                                             : Windows::UI::Xaml::Visibility::Visible;
+}
+
+/* After a pass over the tree: the sheets met are on the layer, the others
+   are gone from it. */
+static void sheets_settle(void)
+{
+    std::vector<int32_t> closed;
+    for (auto it = s_sheets.begin(); it != s_sheets.end(); ++it) {
+        SheetHost &H = it->second;
+        unsigned int idx = 0;
+        if (!H.seen) {
+            auto n = s_nodes.find(it->first);
+            if (n != s_nodes.end() && n->second.parent == H.host) {
+                remove_from_panel(H.host, n->second.el);
+                n->second.parent = nullptr;
+            }
+            if (s_sheet_layer && s_sheet_layer->Children->IndexOf(H.host, &idx))
+                s_sheet_layer->Children->RemoveAt(idx);
+            closed.push_back(it->first);
+            continue;
+        }
+        H.seen = false;
+        if (!s_sheet_layer) s_sheet_layer = ref new Grid();
+        if (!s_sheet_layer->Children->IndexOf(H.host, &idx))
+            s_sheet_layer->Children->Append(H.host);
+    }
+    for (size_t i = 0; i < closed.size(); i++) s_sheets.erase(closed[i]);
+    /* the layer sits over the tree, under the press feedback */
+    if (s_sheet_layer && s_root_panel) {
+        unsigned int idx = 0;
+        if (!s_root_panel->Children->IndexOf(s_sheet_layer, &idx)) {
+            if (s_root_panel->Children->Size >= 1) s_root_panel->Children->InsertAt(1, s_sheet_layer);
+            else s_root_panel->Children->Append(s_sheet_layer);
+        }
+    }
+}
+
 static UIElement^ sync_node(int32_t id, bool *changed, int depth)
 {
     *changed = false;
@@ -2816,6 +2908,10 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
             kid.el = cel;
             kid.vk = s_nodes[cid].vk;
             if (!kid.node) continue;
+            if (kid.vk == PVK_SHEET) {      /* shown over everything, not here */
+                sheet_place(cid, kid.node, s_nodes[cid]);
+                continue;
+            }
             if (cid == s_settings_section) phx_row_kid(kids);     /* Phoenicia's row goes first */
             kids.push_back(kid);
             if (child_changed) relay = true;
@@ -2836,6 +2932,8 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
 static void reset_all(void)
 {
     try { s_root_panel->Children->Clear(); } catch (...) { }
+    s_sheets.clear();
+    s_sheet_layer = nullptr;
     s_nodes.clear();
     s_lists.clear();
     s_pans.clear();
@@ -2906,6 +3004,7 @@ static void do_render_inner(void)
                 if (changed)
                     base_slot(root_el, root, rr.vk, Thickness(0));
             }
+            sheets_settle();
 
             /* DELETE: forget the elements of nodes that are gone */
             std::vector<int32_t> gone;
@@ -3159,6 +3258,8 @@ extern "C" void azimuth_init(void *root_panel)
     s_root_id = 0;
     s_press_layer = nullptr;
     s_press_rect = nullptr;
+    s_sheets.clear();
+    s_sheet_layer = nullptr;
 }
 
 /* Diagnostic: sizes and positions of the realized elements after layout. */
@@ -3388,6 +3489,8 @@ extern "C" void azimuth_shutdown(void)
     s_root_id = 0;
     s_press_layer = nullptr;
     s_press_rect = nullptr;
+    s_sheets.clear();
+    s_sheet_layer = nullptr;
 }
 
 #else /* !_WIN32 — dev build stubs */
