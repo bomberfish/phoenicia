@@ -12,6 +12,7 @@
 #include "wire.h"
 #include "guest_runtime.h"
 #include "host_events.h"
+#include "host_motion.h"
 #include "view_tree.h"
 
 #ifdef _WIN32
@@ -293,6 +294,7 @@ static void run_tick_loop(GuestRuntime *rt)
             static unsigned s_tick = 0;
             host_events_drain();
             guest_runtime_tick(g_tick_runtime);
+            host_motion_frame();
             ++s_tick;
             InterlockedIncrement(&g_tick_count);
             autotest_step(s_tick);
@@ -334,6 +336,7 @@ static void run_tick_loop(GuestRuntime *rt)
     while (g_running) {
         host_events_drain();
         guest_runtime_tick(rt);
+        host_motion_frame();
 #ifdef _WIN32
         Sleep(16);
 #else
@@ -566,11 +569,15 @@ int phoenix_host_main(const char *so_path)
 
     /* 7. Load .so, run JNI_OnLoad, nativeCreateLinked, nativeStart */
     host_log("[host] calling guest_runtime_start");
+    host_motion_install();
     if (guest_runtime_start(rt, so_path, apply_ops_sink, NULL) != 0) {
         host_log("[host] ERROR: guest_runtime_start failed");
+        host_motion_stop();
         guest_runtime_destroy(rt);
         return -1;
     }
+    if (host_motion_start(guest_runtime_host_lib(rt)) != 0)
+        host_log("[host] no motion engine: the guest's animations will not run");
     fprintf(stderr, "[host] guest started, handle=%ld\n",
             (long)guest_runtime_handle(rt));
 
@@ -587,6 +594,7 @@ int phoenix_host_main(const char *so_path)
     fprintf(stderr, "[host] shutting down...\n");
     view_tree_dump(stderr);
     host_events_set_runtime(NULL);
+    host_motion_stop();
     guest_runtime_destroy(rt);
     view_tree_destroy();
     fprintf(stderr, "[host] --- Phoenix host stopped ---\n");

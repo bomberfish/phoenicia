@@ -119,6 +119,10 @@ typedef struct {
     uint32_t    gen;
     uint32_t    props_rev;
     uint32_t    children_rev;
+    /* What the motion engine last wrote to this view (see Motion below). */
+    struct VtMotion_ *motion;
+    uint32_t    motion_rev;
+    uint8_t     motion_dirty;
 } ViewNode;
 
 void view_tree_init(void);
@@ -167,32 +171,53 @@ const ForceValue *view_tree_node_force_value(const ViewNode *node);
 int view_tree_node_count(void);
 
 /* ---- Motion ----
- * The guest animates views natively: a view's worklet prop binds some of its
- * properties to numbered slots, and MOTION ops set the slots (or spring them
- * to a target).  This is the state of the slots as it affects one view. */
-enum {
-    VT_MOTION_TX    = 1 << 0,
-    VT_MOTION_TY    = 1 << 1,
-    VT_MOTION_SCALE = 1 << 2,
-    VT_MOTION_ROT   = 1 << 3,
-    VT_MOTION_ALPHA = 1 << 4,
-    VT_MOTION_BG    = 1 << 5
-};
+ * The guest animates views natively.  A view's worklet props (worklet,
+ * panWorklet, pinchWorklet, viewMotion) are programs for the guest's own
+ * motion engine, and MOTION ops are commands to it; the tree only passes
+ * them on (see host_motion.c).  Each frame the engine answers with writes,
+ * (view, channel, value), which are kept here for the renderer.
+ *
+ * Channels, as Leyline's (oh/k0.java):
+ *    1 translateX dp    2 translateY dp   3 scale       4 scaleX
+ *    5 scaleY           6 rotation deg    7 alpha       8 background ARGB
+ *    9 corner radius dp 10 border ARGB    11 tint ARGB  12 text ARGB
+ *   17 paddingBottom    18 height dp      19 width dp   27 paddingTop
+ * Values are f32 bits, colours are the ARGB itself. */
+#define VT_MOTION_CHANNELS 32
 
-typedef struct {
-    unsigned has;         /* VT_MOTION_* for the channels the slots drive */
-    float    tx, ty, scale, rotation, alpha;
-    uint32_t background;  /* ARGB */
+typedef struct VtMotion_ {
+    uint32_t has;                        /* bit c: channel c has a value */
+    int32_t  bits[VT_MOTION_CHANNELS];
 } VtMotion;
 
-/* Nonzero if the node has a worklet. */
-int view_tree_node_has_worklet(const ViewNode *node);
+/* Where the tree sends what the motion engine needs to know.  Called on
+ * the thread that applies ops, with the tree locked. */
+typedef struct {
+    void (*apply)(const int32_t *words, int32_t n);            /* MOTION op */
+    /* kind: 0 worklet, 1 panWorklet, 2 pinchWorklet; n == 0 takes it away */
+    void (*worklet)(int32_t view, int kind, const int32_t *words, int32_t n);
+    void (*view_motion)(int32_t view, const int32_t *words, int32_t n);   /* n < 0: none */
+    /* prop: 1 translateX, 2 translateY, 3 scaleFactor, 4 scaleX, 5 scaleY,
+       6 rotation, 7 opacity; NaN when the prop is taken away */
+    void (*declare)(int32_t view, int prop, float value);
+    void (*drop_view)(int32_t view);
+} VtMotionSink;
 
-/* Evaluates the node's worklet against the current slots. */
-void view_tree_node_motion(const ViewNode *node, VtMotion *out);
+void view_tree_set_motion_sink(const VtMotionSink *sink);
 
-/* Grows whenever a MOTION op changes a slot. */
-uint32_t view_tree_motion_rev(void);
+/* A write from the engine.  Tree locked by the caller; unknown views are
+ * ignored. */
+void view_tree_motion_write(int32_t view, int32_t channel, int32_t bits);
+
+/* The node's channel values, or NULL if the engine never wrote to it. */
+const VtMotion *view_tree_node_motion(const ViewNode *node);
+
+/* Changes whenever one of the node's channels does (0: never written). */
+uint32_t view_tree_node_motion_rev(const ViewNode *node);
+
+/* The views written to since the last call (each once).  Returns how many
+ * ids were stored; call again while it returns cap. */
+int32_t view_tree_motion_take_dirty(int32_t *ids, int32_t cap);
 
 #ifdef __cplusplus
 }

@@ -27,6 +27,7 @@ HOST_SRC = \
 	src/host/host_strings.c \
 	src/host/host_uimanager.c \
 	src/host/host_input_events.c \
+	src/host/host_motion.c \
 	src/host/host_stubs.c \
 	src/host/host_main.c \
 	src/host/experiment_rewrite.c

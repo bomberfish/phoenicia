@@ -285,3 +285,8 @@ jlong guest_runtime_handle(const GuestRuntime *rt)
 {
     return rt ? rt->handle : 0;
 }
+
+void *guest_runtime_host_lib(const GuestRuntime *rt)
+{
+    return rt ? rt->host_lib : NULL;
+}

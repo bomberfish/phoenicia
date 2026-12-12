@@ -159,6 +159,11 @@
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
+    <ClCompile Include="src\host\host_motion.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
     <ClCompile Include="src\host\host_main.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
@@ -244,6 +249,7 @@
     <ClInclude Include="src\host\host_events.h" />
     <ClInclude Include="src\host\host_input_events.h" />
     <ClInclude Include="src\host\host_main.h" />
+    <ClInclude Include="src\host\host_motion.h" />
     <ClInclude Include="src\host\host_websocket.h" />
     <ClInclude Include="src\host\ws_inflate.h" />
     <ClInclude Include="src\host\experiment_patch.h" />

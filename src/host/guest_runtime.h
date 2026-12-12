@@ -43,6 +43,9 @@ void guest_runtime_destroy(GuestRuntime *rt);
 /* Get the raw jlong handle (for debug). Returns 0 if not started. */
 jlong guest_runtime_handle(const GuestRuntime *rt);
 
+/* The loaded liblibdiscord_wasm_host.so (for its other JNI exports). */
+void *guest_runtime_host_lib(const GuestRuntime *rt);
+
 #ifdef __cplusplus
 }
 #endif

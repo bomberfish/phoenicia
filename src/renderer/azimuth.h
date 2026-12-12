@@ -32,6 +32,12 @@ void azimuth_init(void *root_panel);
 void azimuth_update(void);
 
 /*
+ * The motion engine wrote to some views (view_tree_motion_write): apply
+ * just those values to their elements, without a render pass. Any thread.
+ */
+void azimuth_motion_update(void);
+
+/*
  * Tear down Azimuth and release all elements.
  */
 void azimuth_shutdown(void);

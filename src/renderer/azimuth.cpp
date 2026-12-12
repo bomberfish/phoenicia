@@ -17,6 +17,7 @@
 #include "view_tree.h"
 #include "wire.h"
 #include "host_input_events.h"
+#include "host_motion.h"
 #include "viewkind_map.h"
 
 #include <collection.h>
@@ -180,7 +181,8 @@ struct Realized {
     uint32_t   gen;
     uint32_t   props_rev;
     uint32_t   children_rev;
-    uint32_t   motion_rev;  /* view_tree_motion_rev() the motion was applied at */
+    uint32_t   motion_rev;  /* the node's motion_rev its motion was applied at */
+    float      msize_w, msize_h;   /* the size last told to the motion engine */
     Windows::Foundation::EventRegistrationToken clip_token;   /* SizeChanged, while clipped */
     std::vector<int32_t> placed;   /* ids of the children in container, in order */
 };
@@ -869,38 +871,134 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
     if (!fresh) s_stat_updated++;
 }
 
-/* The guest's native animations (see view_tree.h, Motion): what the slots
-   say now overrides the view's own opacity, background and transform. */
+/* ---- Motion ----
+ * What the guest's motion engine last wrote to a view (view_tree.h, Motion)
+ * overrides the view's own opacity, colours, size and transform. */
+
+static bool m_has(const VtMotion *m, int ch) { return ((m->has >> ch) & 1) != 0; }
+
+static double m_val(const VtMotion *m, int ch)
+{
+    float f;
+    memcpy(&f, &m->bits[ch], 4);
+    return f;
+}
+
 static void apply_motion(const ViewNode *node, Realized &r)
 {
-    VtMotion m;
-    view_tree_node_motion(node, &m);
-    if (!m.has) return;
-    if (m.has & VT_MOTION_ALPHA) {
-        double a = m.alpha;
-        r.el->Opacity = a < 0 ? 0 : a > 1 ? 1 : a;
+    const VtMotion *m = view_tree_node_motion(node);
+    if (!m) return;
+    auto fe = dynamic_cast<FrameworkElement^>(r.el);
+    auto border = dynamic_cast<Border^>(r.el);
+
+    if (m_has(m, 7)) {
+        double a = m_val(m, 7);
+        r.el->Opacity = !(a > 0) ? 0 : a > 1 ? 1 : a;
     }
-    if (m.has & VT_MOTION_BG) {
-        if (auto border = dynamic_cast<Border^>(r.el)) {
-            if (is_flow_kind(r.vk)) border->Background = brush_argb(m.background);
+    if (m_has(m, 8)) {
+        if (border) {
+            if (is_flow_kind(r.vk)) border->Background = brush_argb((uint32_t)m->bits[8]);
         } else if (auto panel = dynamic_cast<Panel^>(r.el)) {
-            panel->Background = brush_argb(m.background);
+            panel->Background = brush_argb((uint32_t)m->bits[8]);
         }
     }
-    if (m.has & (VT_MOTION_TX | VT_MOTION_TY | VT_MOTION_SCALE | VT_MOTION_ROT)) {
+    if (m_has(m, 9) && border) {
+        double rad = m_val(m, 9);
+        CornerRadius cr;
+        cr.TopLeft = cr.TopRight = cr.BottomLeft = cr.BottomRight = rad > 0 ? rad : 0;
+        border->CornerRadius = cr;
+    }
+    if (m_has(m, 12)) {
+        if (auto tb = dynamic_cast<TextBlock^>(r.el))
+            tb->Foreground = brush_argb((uint32_t)m->bits[12]);
+    }
+    if ((m_has(m, 17) || m_has(m, 27)) && border && is_flow_kind(r.vk)) {
+        Thickness pad = get_thickness(node, PROP_PADDING);
+        double v;
+        if (m_has(m, 27) && (v = m_val(m, 27)) == v) pad.Top = v > 0 ? v : 0;
+        if (m_has(m, 17) && (v = m_val(m, 17)) == v) pad.Bottom = v > 0 ? v : 0;
+        border->Padding = pad;
+    }
+    /* width and height: NaN hands the size back to the view's own props */
+    for (int ch = 18; ch <= 19 && fe; ch++) {
+        if (!m_has(m, ch)) continue;
+        double v = m_val(m, ch), own;
+        auto dp = ch == 19 ? FrameworkElement::WidthProperty : FrameworkElement::HeightProperty;
+        if (!(v == v)) {
+            if (prop_number(node, ch == 19 ? PROP_WIDTH : PROP_HEIGHT, &own) && own > 0) v = own;
+            else { fe->ClearValue(dp); continue; }
+        }
+        if (v < 0) v = 0;
+        if (ch == 19) fe->Width = v; else fe->Height = v;
+    }
+    if (m->has & 0x7e) {            /* channels 1..6 */
+        /* the engine's value where it drives the channel, else the view's own */
+        double tx = 0, ty = 0, rot = 0, sx = 1, sy = 1, sf = 1;
+        prop_number(node, RK_TRANSLATE_X, &tx);
+        prop_number(node, RK_TRANSLATE_Y, &ty);
+        prop_number(node, RK_ROTATION, &rot);
+        prop_number(node, RK_SCALE_X, &sx);
+        prop_number(node, RK_SCALE_Y, &sy);
+        prop_number(node, RK_SCALE_FACTOR, &sf);
+        sx *= sf;
+        sy *= sf;
+        if (m_has(m, 1)) tx = m_val(m, 1);
+        if (m_has(m, 2)) ty = m_val(m, 2);
+        if (m_has(m, 3)) sx = sy = m_val(m, 3);
+        if (m_has(m, 4)) sx = m_val(m, 4);
+        if (m_has(m, 5)) sy = m_val(m, 5);
+        if (m_has(m, 6)) rot = m_val(m, 6);
         auto ct = dynamic_cast<CompositeTransform^>(r.el->RenderTransform);
         if (!ct) {
             ct = ref new CompositeTransform();
             r.el->RenderTransform = ct;
             r.el->RenderTransformOrigin = Windows::Foundation::Point(0.5f, 0.5f);
         }
-        ct->TranslateX = (m.has & VT_MOTION_TX) ? m.tx : 0;
-        ct->TranslateY = (m.has & VT_MOTION_TY) ? m.ty : 0;
-        double sc = (m.has & VT_MOTION_SCALE) ? m.scale : 1;
-        ct->ScaleX = sc;
-        ct->ScaleY = sc;
-        ct->Rotation = (m.has & VT_MOTION_ROT) ? m.rotation : 0;
+        ct->TranslateX = tx == tx ? tx : 0;
+        ct->TranslateY = ty == ty ? ty : 0;
+        ct->ScaleX = sx == sx ? sx : 1;
+        ct->ScaleY = sy == sy ? sy : 1;
+        ct->Rotation = rot == rot ? rot : 0;
+        /* the engine scales about a view's centre and asks for its size (Leyline b0.p()) */
+        if ((m->has & 0x38) && fe && fe->ActualWidth > 0 && fe->ActualHeight > 0 &&
+            ((float)fe->ActualWidth != r.msize_w || (float)fe->ActualHeight != r.msize_h)) {
+            r.msize_w = (float)fe->ActualWidth;
+            r.msize_h = (float)fe->ActualHeight;
+            host_motion_size(node->id, r.msize_w, r.msize_h);
+        }
     }
+}
+
+/* The views the engine wrote to since the last time, and nothing else:
+   an animation frame must not cost a render pass. */
+static volatile LONG s_motion_pending;
+
+static void do_motion(void)
+{
+    InterlockedExchange(&s_motion_pending, 0);
+    if (!s_root_panel) return;
+    view_tree_lock();
+    try {
+        int32_t ids[256], n;
+        do {
+            n = view_tree_motion_take_dirty(ids, 256);
+            for (int32_t i = 0; i < n; i++) {
+                auto it = s_nodes.find(ids[i]);
+                const ViewNode *node = view_tree_get(ids[i]);
+                if (it == s_nodes.end() || !node) continue;
+                Realized &r = it->second;
+                /* an element the next render is going to remake or re-prop
+                   gets its motion there */
+                if (r.gen != node->gen || r.props_rev != node->props_rev) continue;
+                if (view_tree_node_motion(node)) apply_motion(node, r);
+                else apply_props(node, r, false);     /* its worklet is gone */
+                r.motion_rev = view_tree_node_motion_rev(node);
+            }
+        } while (n == 256);
+    } catch (...) {
+        host_log("[azimuth] motion update threw");
+    }
+    view_tree_unlock();
 }
 
 /* ---- Placing children: existing elements are moved, never remade ---- */
@@ -1247,6 +1345,7 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
         made.props_rev = 0;
         made.children_rev = 0;
         made.motion_rev = 0;
+        made.msize_w = made.msize_h = 0;
         it = s_nodes.insert(std::make_pair(id, made)).first;
         fresh = true;
     }
@@ -1259,9 +1358,9 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
         *changed = true;
         r.motion_rev = 0;
     }
-    if (r.motion_rev != view_tree_motion_rev() && view_tree_node_has_worklet(node)) {
+    if (r.motion_rev != view_tree_node_motion_rev(node)) {
         apply_motion(node, r);
-        r.motion_rev = view_tree_motion_rev();
+        r.motion_rev = view_tree_node_motion_rev(node);
     }
 
     if (r.container) {
@@ -1789,6 +1888,18 @@ extern "C" void azimuth_update(void)
     }
 }
 
+extern "C" void azimuth_motion_update(void)
+{
+    if (!s_root_panel) return;
+    /* one pass takes every write there is: no need to queue a second */
+    if (InterlockedCompareExchange(&s_motion_pending, 1, 0) != 0) return;
+    s_root_panel->Dispatcher->RunAsync(
+        Windows::UI::Core::CoreDispatcherPriority::Normal,
+        ref new Windows::UI::Core::DispatchedHandler([]() {
+            do_motion();
+        }));
+}
+
 extern "C" void azimuth_shutdown(void)
 {
     if (s_root_panel) {
@@ -1808,6 +1919,7 @@ extern "C" void azimuth_shutdown(void)
 
 void azimuth_init(void *root_panel)   { (void)root_panel; }
 void azimuth_update(void)             { }
+void azimuth_motion_update(void)      { }
 void azimuth_shutdown(void)           { }
 
 #endif /* _WIN32 */
