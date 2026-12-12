@@ -13,12 +13,12 @@
 extern "C" {
 #endif
 
-/* 1: text is set in Discord's typeface, gg sans (the default);
- * 0: in the phone's own, Segoe WP. */
+/* 1: text is set in Discord's typeface, gg sans;
+ * 0: in the phone's own, Segoe WP (the default). */
 int phx_setting_discord_font(void);
 
-/* 1: the phone's accent colour stands in for Discord's blurple;
- * 0: blurple (the default). */
+/* 1: the phone's accent colour stands in for Discord's blurple (the
+ * default); 0: blurple. */
 int phx_setting_phone_accent(void);
 
 /* The phone's accent colour, ARGB. */

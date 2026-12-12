@@ -20,9 +20,15 @@ using namespace Windows::UI::Xaml::Media;
 
 extern "C" void host_log(const char *msg);
 
-static volatile LONG s_discord_font = 1;
-static volatile LONG s_phone_accent = 0;
+static volatile LONG s_discord_font = 0;
+static volatile LONG s_phone_accent = 1;
 static uint32_t      s_accent_argb = 0xFF5865F2;
+
+/* Where the choices are kept.  (Earlier builds used "discordFont" and
+   "phoneAccent", with the opposite defaults; those are left unread, so a
+   phone that only ever ran them starts from the defaults below.) */
+#define KEY_DISCORD_FONT "typeface.discord"
+#define KEY_PHONE_ACCENT "accent.phone"
 
 static Page^      s_page;
 static Panel^     s_overlay;
@@ -97,14 +103,14 @@ static void add_toggle(StackPanel^ list, String^ header, String^ detail, bool on
 static void set_discord_font(bool on)
 {
     InterlockedExchange(&s_discord_font, on ? 1 : 0);
-    write_flag("discordFont", on);
+    write_flag(KEY_DISCORD_FONT, on);
     azimuth_restyle();
 }
 
 static void set_phone_accent(bool on)
 {
     InterlockedExchange(&s_phone_accent, on ? 1 : 0);
-    write_flag("phoneAccent", on);
+    write_flag(KEY_PHONE_ACCENT, on);
     azimuth_restyle();
 }
 
@@ -171,8 +177,8 @@ extern "C" void phx_settings_set(int discord_font, int phone_accent)
         ref new Windows::UI::Core::DispatchedHandler([discord_font, phone_accent]() {
             InterlockedExchange(&s_discord_font, discord_font ? 1 : 0);
             InterlockedExchange(&s_phone_accent, phone_accent ? 1 : 0);
-            write_flag("discordFont", discord_font != 0);
-            write_flag("phoneAccent", phone_accent != 0);
+            write_flag(KEY_DISCORD_FONT, discord_font != 0);
+            write_flag(KEY_PHONE_ACCENT, phone_accent != 0);
             azimuth_restyle();
         }));
 }
@@ -207,8 +213,8 @@ extern "C" void phx_settings_attach(void *page, void *overlay)
     s_page = reinterpret_cast<Page^>(page);
     s_overlay = reinterpret_cast<Panel^>(overlay);
 
-    InterlockedExchange(&s_discord_font, read_flag("discordFont", true) ? 1 : 0);
-    InterlockedExchange(&s_phone_accent, read_flag("phoneAccent", false) ? 1 : 0);
+    InterlockedExchange(&s_discord_font, read_flag(KEY_DISCORD_FONT, false) ? 1 : 0);
+    InterlockedExchange(&s_phone_accent, read_flag(KEY_PHONE_ACCENT, true) ? 1 : 0);
     if (auto accent = dynamic_cast<SolidColorBrush^>(theme_brush("PhoneAccentBrush"))) {
         Color c = accent->Color;
         s_accent_argb = 0xFF000000u | ((uint32_t)c.R << 16) | ((uint32_t)c.G << 8) | c.B;
