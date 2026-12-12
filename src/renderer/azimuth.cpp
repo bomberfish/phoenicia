@@ -110,8 +110,27 @@ static SolidColorBrush^ color_from_prop(const VtProp *p)
 #define RK_MAX_WIDTH      296
 #define RK_MIN_HEIGHT     299
 #define RK_RADIUS         388
+#define RK_RADIUS_BL      389
+#define RK_RADIUS_BR      390
+#define RK_RADIUS_TL      391
+#define RK_RADIUS_TR      392
+#define RK_MAX_HEIGHT     292
+#define RK_SCALE          428
 #define RK_TEXT_ALIGN     500
 #define RK_TEXT_TRANSFORM 508
+#define RK_SPANS          468
+#define RK_PRESS_FEEDBACK 376
+#define RK_CLIP           123
+#define RK_TRANSLATE_X    535
+#define RK_TRANSLATE_Y    536
+#define RK_ROTATION       417
+#define RK_SCALE_X        430
+#define RK_SCALE_Y        431
+#define RK_SCALE_FACTOR   429
+#define RK_ELLIPSIZE      174
+#define RK_LINE_HEIGHT    278
+#define RK_LETTER_SPACING 277
+#define RK_ITALIC         257
 
 static bool prop_number(const ViewNode *node, uint16_t key, double *out)
 {
@@ -161,6 +180,7 @@ struct Realized {
     uint32_t   props_rev;
     uint32_t   children_rev;
     uint32_t   motion_rev;  /* view_tree_motion_rev() the motion was applied at */
+    Windows::Foundation::EventRegistrationToken clip_token;   /* SizeChanged, while clipped */
     std::vector<int32_t> placed;   /* ids of the children in container, in order */
 };
 
@@ -282,36 +302,125 @@ static bool flow_is_horizontal(const ViewNode *node)
 
 /* ---- Applying a node's own props to its element (idempotent) ---- */
 
+static String^ upper(String^ s)
+{
+    std::wstring up(s->Data());
+    for (size_t ci = 0; ci < up.size(); ci++) up[ci] = towupper(up[ci]);
+    return ref new String(up.c_str());
+}
+
+static const VtProp *find_prop(const ViewNode *node, uint16_t key)
+{
+    for (int32_t i = 0; i < node->prop_count; i++)
+        if (node->props[i].key == key) return &node->props[i];
+    return nullptr;
+}
+
+/* A hash of the spans, to rebuild the Inlines only when they change. */
+static uint32_t spans_hash(const VtProp *p, bool caps)
+{
+    uint32_t h = caps ? 7u : 3u;
+    for (int32_t i = 0; i < p->v.arr.nspans; i++) {
+        const VtSpan *sp = &p->v.arr.spans[i];
+        for (const char *c = sp->text; c && *c; c++) h = h * 31u + (uint8_t)*c;
+        for (const char *c = sp->link; c && *c; c++) h = h * 37u + (uint8_t)*c;
+        h = h * 41u + sp->flags;
+        h = h * 43u + sp->color;
+        h = h * 47u + 1u;
+    }
+    return h;
+}
+
+/* "spans": runs of styled text that replace "text".  Links are drawn as
+   Hyperlinks that send linkPress {url}. */
+static void apply_spans(TextBlock^ tb, const VtProp *p, int32_t nid, bool caps)
+{
+    uint32_t h = spans_hash(p, caps);
+    auto tag = dynamic_cast<Windows::Foundation::IPropertyValue^>(tb->Tag);
+    if (tag && tag->Type == Windows::Foundation::PropertyType::UInt32 && tag->GetUInt32() == h)
+        return;
+    tb->Tag = Windows::Foundation::PropertyValue::CreateUInt32(h);
+    tb->Inlines->Clear();
+    using namespace Windows::UI::Xaml::Documents;
+    for (int32_t i = 0; i < p->v.arr.nspans; i++) {
+        const VtSpan *sp = &p->v.arr.spans[i];
+        if (!sp->text || !*sp->text) continue;
+        auto run = ref new Run();
+        String^ t = to_pstr(sp->text);
+        run->Text = caps ? upper(t) : t;
+        if (sp->flags & VT_SPAN_BOLD) run->FontWeight = Windows::UI::Text::FontWeights::Bold;
+        if (sp->flags & VT_SPAN_ITALIC) run->FontStyle = Windows::UI::Text::FontStyle::Italic;
+        if (sp->flags & VT_SPAN_CODE) run->FontFamily = ref new FontFamily(L"Consolas");
+        if (sp->flags & VT_SPAN_HAS_COLOR) run->Foreground = brush_argb(sp->color);
+        Inline^ in = run;
+        if (sp->flags & VT_SPAN_UNDERLINE) {
+            auto u = ref new Underline();
+            u->Inlines->Append(in);
+            in = u;
+        }
+        if (sp->link) {
+            auto link = ref new Hyperlink();
+            link->Inlines->Append(in);
+            std::string url(sp->link);
+            link->Click += ref new Windows::Foundation::TypedEventHandler<Hyperlink^, HyperlinkClickEventArgs^>(
+                [nid, url](Hyperlink^, HyperlinkClickEventArgs^) {
+                    host_link_press(nid, url.c_str());
+                });
+            in = link;
+        }
+        tb->Inlines->Append(in);
+    }
+}
+
+/* Leyline's text defaults: white, 14, weight 400, no line limit. */
 static void apply_text(TextBlock^ tb, const ViewNode *node)
 {
-    String^ s = to_pstr(view_tree_node_str(node, PROP_TEXT));
-    if (prop_is(node, RK_TEXT_TRANSFORM, "uppercase")) {
-        std::wstring up(s->Data());
-        for (size_t ci = 0; ci < up.size(); ci++) up[ci] = towupper(up[ci]);
-        s = ref new String(up.c_str());
+    bool caps = prop_is(node, RK_TEXT_TRANSFORM, "uppercase");
+    const VtProp *spans = find_prop(node, RK_SPANS);
+    if (spans && spans->tag == WV_ARR && spans->v.arr.nspans > 0) {
+        apply_spans(tb, spans, node->id, caps);
+    } else {
+        String^ s = to_pstr(view_tree_node_str(node, PROP_TEXT));
+        if (caps) s = upper(s);
+        if (tb->Tag != nullptr) { tb->Tag = nullptr; tb->Inlines->Clear(); }
+        if (String::CompareOrdinal(tb->Text, s) != 0) tb->Text = s;
     }
-    if (String::CompareOrdinal(tb->Text, s) != 0) tb->Text = s;
 
     SolidColorBrush^ fg = prop_brush(node, PROP_COLOR);
-    if (fg) tb->Foreground = fg;
-    else tb->ClearValue(TextBlock::ForegroundProperty);
+    tb->Foreground = fg ? fg : ref new SolidColorBrush(Windows::UI::Colors::White);
 
     tb->TextWrapping = TextWrapping::Wrap;
-    tb->TextAlignment = prop_is(node, RK_TEXT_ALIGN, "center")
-        ? TextAlignment::Center : TextAlignment::Left;
+    if (prop_is(node, RK_TEXT_ALIGN, "center")) tb->TextAlignment = TextAlignment::Center;
+    else if (prop_is(node, RK_TEXT_ALIGN, "end") || prop_is(node, RK_TEXT_ALIGN, "right"))
+        tb->TextAlignment = TextAlignment::Right;
+    else tb->TextAlignment = TextAlignment::Left;
 
     double v;
-    if (prop_number(node, PROP_FONT_SIZE, &v) && v > 0) tb->FontSize = v;
-    else tb->ClearValue(TextBlock::FontSizeProperty);
+    tb->FontSize = (prop_number(node, PROP_FONT_SIZE, &v) && v > 0) ? v : 14;
     if (prop_number(node, RK_MAX_WIDTH, &v) && v > 0) tb->MaxWidth = v;
     else tb->ClearValue(FrameworkElement::MaxWidthProperty);
     tb->MaxLines = (prop_number(node, PROP_MAX_LINES, &v) && v > 0) ? (int)v : 0;
-    if (prop_number(node, PROP_FONT_WEIGHT, &v) && v >= 700)
-        tb->FontWeight = Windows::UI::Text::FontWeights::Bold;
-    else if (prop_number(node, PROP_FONT_WEIGHT, &v) && v >= 500)
-        tb->FontWeight = Windows::UI::Text::FontWeights::SemiBold;
-    else
-        tb->FontWeight = Windows::UI::Text::FontWeights::Normal;
+    tb->TextTrimming = prop_is(node, RK_ELLIPSIZE, "clip") ? TextTrimming::Clip
+                                                          : TextTrimming::CharacterEllipsis;
+    if (prop_number(node, RK_LINE_HEIGHT, &v) && v > 0) {
+        tb->LineHeight = v;
+        tb->LineStackingStrategy = LineStackingStrategy::BlockLineHeight;
+    } else {
+        tb->ClearValue(TextBlock::LineHeightProperty);
+        tb->ClearValue(TextBlock::LineStackingStrategyProperty);
+    }
+    /* em, as Android's setLetterSpacing; XAML counts 1/1000 em */
+    tb->CharacterSpacing = prop_number(node, RK_LETTER_SPACING, &v) ? (int)(v * 1000) : 0;
+    tb->FontStyle = view_tree_node_bool(node, RK_ITALIC) ? Windows::UI::Text::FontStyle::Italic
+                                                         : Windows::UI::Text::FontStyle::Normal;
+
+    double wt = 400;
+    prop_number(node, PROP_FONT_WEIGHT, &wt);
+    if (wt >= 800) tb->FontWeight = Windows::UI::Text::FontWeights::ExtraBold;
+    else if (wt >= 700) tb->FontWeight = Windows::UI::Text::FontWeights::Bold;
+    else if (wt >= 600) tb->FontWeight = Windows::UI::Text::FontWeights::SemiBold;
+    else if (wt >= 500) tb->FontWeight = Windows::UI::Text::FontWeights::Medium;
+    else tb->FontWeight = Windows::UI::Text::FontWeights::Normal;
     tb->Opacity = prop_number(node, PROP_OPACITY, &v) ? v : 1.0;
 }
 
@@ -346,24 +455,104 @@ static void apply_panel_bg(Panel^ panel, const ViewNode *node)
     panel->Background = bg;
 }
 
-static void apply_image(Image^ img, const ViewNode *node)
+/* Screen pixels per dp (2.0 on a 768x1280 phone). */
+static double view_scale(void)
 {
+    static double s_scale = 0;
+    if (s_scale <= 0) {
+        try {
+            s_scale = Windows::Graphics::Display::DisplayInformation::GetForCurrentView()
+                          ->RawPixelsPerViewPixel;
+        } catch (...) { }
+        if (s_scale <= 0) s_scale = 1;
+    }
+    return s_scale;
+}
+
+/* An image is a Border painted with an ImageBrush: the brush gives the
+   fit modes, and the border's corner radius rounds it (avatars are
+   radius 9999), which a bare Image cannot do on 8.1.
+   Leyline: "fit" is FIT_CENTER, "stretch" FIT_XY, anything else (also
+   absent) CENTER_CROP.  An absent width/height is the bitmap's own size,
+   1 bitmap px = 1 screen px, and 0 until it has loaded. */
+static void apply_image(Border^ box, const ViewNode *node)
+{
+    double v;
+    bool has_w = prop_number(node, PROP_WIDTH, &v) && v >= 0;
+    double w = has_w ? v : 0;
+    bool has_h = prop_number(node, PROP_HEIGHT, &v) && v >= 0;
+    double h = has_h ? v : 0;
+    bool fill_w = prop_is(node, PROP_WIDTH, "fill");
+    bool fill_h = prop_is(node, PROP_HEIGHT, "fill");
+
+    if (has_w) box->Width = w; else box->ClearValue(FrameworkElement::WidthProperty);
+    if (has_h) box->Height = h; else box->ClearValue(FrameworkElement::HeightProperty);
+    if (prop_number(node, RK_MAX_WIDTH, &v) && v > 0) box->MaxWidth = v;
+    else box->ClearValue(FrameworkElement::MaxWidthProperty);
+    if (prop_number(node, RK_MAX_HEIGHT, &v) && v > 0) box->MaxHeight = v;
+    else box->ClearValue(FrameworkElement::MaxHeightProperty);
+
+    CornerRadius cr;
+    double all = (prop_number(node, RK_RADIUS, &v) && v > 0) ? v : 0;
+    cr.TopLeft     = (prop_number(node, RK_RADIUS_TL, &v) && v > 0) ? v : all;
+    cr.TopRight    = (prop_number(node, RK_RADIUS_TR, &v) && v > 0) ? v : all;
+    cr.BottomRight = (prop_number(node, RK_RADIUS_BR, &v) && v > 0) ? v : all;
+    cr.BottomLeft  = (prop_number(node, RK_RADIUS_BL, &v) && v > 0) ? v : all;
+    box->CornerRadius = cr;
+    box->Opacity = prop_number(node, PROP_OPACITY, &v) ? v : 1.0;
+
+    auto brush = dynamic_cast<ImageBrush^>(box->Background);
+    if (!brush) {
+        brush = ref new ImageBrush();
+        box->Background = brush;
+    }
+    Stretch st = Stretch::UniformToFill;
+    if (prop_is(node, RK_SCALE, "fit")) st = Stretch::Uniform;
+    else if (prop_is(node, RK_SCALE, "stretch")) st = Stretch::Fill;
+    brush->Stretch = st;
+    brush->AlignmentX = AlignmentX::Center;
+    brush->AlignmentY = AlignmentY::Center;
+
     const char *src = view_tree_node_str(node, PROP_SRC);
     if (!src)
         src = view_tree_node_str(node, PROP_URI);
     String^ want = to_pstr(src);
-    String^ have = dynamic_cast<String^>(img->Tag);
+    String^ have = dynamic_cast<String^>(box->Tag);
     if (have != nullptr && String::CompareOrdinal(have, want) == 0)
         return;
-    img->Tag = want;
-    img->Source = nullptr;
-    if (src && *src) {
-        try {
-            auto uri = ref new Windows::Foundation::Uri(want);
-            img->Source = ref new Imaging::BitmapImage(uri);
-        } catch (...) {
-            /* not an absolute URI (a bundled asset name): nothing to show */
+    box->Tag = want;
+    brush->ImageSource = nullptr;
+    if (!src || !*src)
+        return;
+    if (strncmp(src, "http://", 7) != 0 && strncmp(src, "https://", 8) != 0 &&
+        strncmp(src, "ms-appx:", 8) != 0 && strncmp(src, "ms-appdata:", 11) != 0)
+        return;     /* res://, data:, emoji://: not loadable yet */
+
+    try {
+        auto bmp = ref new Imaging::BitmapImage();
+        /* decode no larger than shown: the 1020 has little memory to spare */
+        double scale = view_scale();
+        if (has_w && has_h && w > 0 && h > 0 && !fill_w && !fill_h) {
+            if (w >= h) bmp->DecodePixelWidth = (int)(w * scale + 0.5);
+            else bmp->DecodePixelHeight = (int)(h * scale + 0.5);
         }
+        if (!has_w || !has_h) {
+            /* natural size, in dp, once the bitmap is known */
+            bool nat_w = !has_w && !fill_w, nat_h = !has_h && !fill_h;
+            Platform::WeakReference wb(box);
+            bmp->ImageOpened += ref new RoutedEventHandler(
+                [wb, bmp, nat_w, nat_h, scale](Object^, RoutedEventArgs^) {
+                    auto b = wb.Resolve<Border>();
+                    if (!b) return;
+                    if (nat_w) b->Width = bmp->PixelWidth / scale;
+                    if (nat_h) b->Height = bmp->PixelHeight / scale;
+                });
+            if (nat_w) box->Width = 0;
+            if (nat_h) box->Height = 0;
+        }
+        bmp->UriSource = ref new Windows::Foundation::Uri(want);
+        brush->ImageSource = bmp;
+    } catch (...) {
     }
 }
 
@@ -460,6 +649,62 @@ static Control^ create_input(int32_t nid, bool secure)
     return ctl;
 }
 
+/* ---- Press feedback ----
+ * Leyline gives a pressable view a ripple of 0x3397979F unless its
+ * pressFeedback is "none".  Here: one shared rectangle on a click-through
+ * canvas above the tree, laid over the deepest pressable element under the
+ * finger while it is down. */
+static Canvas^ s_press_layer = nullptr;
+static Windows::UI::Xaml::Shapes::Rectangle^ s_press_rect = nullptr;
+static unsigned int s_press_pointer = 0xFFFFFFFF;
+
+static void press_hide(void)
+{
+    s_press_pointer = 0xFFFFFFFF;
+    if (s_press_rect) s_press_rect->Visibility = Windows::UI::Xaml::Visibility::Collapsed;
+}
+
+static void press_show(FrameworkElement^ fe)
+{
+    if (!s_press_layer || !fe) return;
+    if (!s_press_rect) {
+        s_press_rect = ref new Windows::UI::Xaml::Shapes::Rectangle();
+        s_press_rect->Fill = brush_argb(0x3397979F);
+        s_press_rect->IsHitTestVisible = false;
+        s_press_layer->Children->Append(s_press_rect);
+    }
+    try {
+        auto pt = fe->TransformToVisual(s_press_layer)->TransformPoint(Windows::Foundation::Point(0, 0));
+        Canvas::SetLeft(s_press_rect, pt.X);
+        Canvas::SetTop(s_press_rect, pt.Y);
+    } catch (...) { return; }
+    s_press_rect->Width = fe->ActualWidth;
+    s_press_rect->Height = fe->ActualHeight;
+    double r = 0;
+    if (auto b = dynamic_cast<Border^>(fe)) r = b->CornerRadius.TopLeft;
+    if (r > fe->ActualWidth / 2) r = fe->ActualWidth / 2;
+    if (r > fe->ActualHeight / 2) r = fe->ActualHeight / 2;
+    s_press_rect->RadiusX = r;
+    s_press_rect->RadiusY = r;
+    s_press_rect->Visibility = Windows::UI::Xaml::Visibility::Visible;
+}
+
+static void press_layer_attach(void)
+{
+    if (!s_press_layer) {
+        s_press_layer = ref new Canvas();
+        s_press_layer->IsHitTestVisible = false;
+        auto hide = ref new PointerEventHandler([](Object^, PointerRoutedEventArgs^) { press_hide(); });
+        s_root_panel->AddHandler(UIElement::PointerReleasedEvent, hide, true);
+        s_root_panel->AddHandler(UIElement::PointerCanceledEvent, hide, true);
+        s_root_panel->AddHandler(UIElement::PointerCaptureLostEvent, hide, true);
+        s_root_panel->AddHandler(UIElement::PointerExitedEvent, hide, true);
+    }
+    unsigned int idx;
+    if (!s_root_panel->Children->IndexOf(s_press_layer, &idx))
+        s_root_panel->Children->Append(s_press_layer);
+}
+
 /* ---- Creating the element for a node (once per CREATE) ---- */
 
 static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
@@ -471,6 +716,7 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
     r.input = nullptr;
     r.vk = vk;
     r.secure = false;
+    r.clip_token.Value = 0;
     r.placed.clear();
 
     if (is_flow_kind(vk)) {
@@ -493,7 +739,7 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
         r.el = sv;
         r.container = sp;
     } else if (vk == PVK_IMAGE) {
-        r.el = ref new Image();
+        r.el = ref new Border();
     } else if (vk == PVK_INPUT) {
         /* The control sits in a Border of its own for good, so that it
            keeps the margins of its phone style whatever the parent does
@@ -529,12 +775,78 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
                 pressable = n && node_pressable(n);
                 view_tree_unlock();
                 if (pressable) {
+                    press_hide();
                     host_press(nid);
                     e->Handled = true;
                 }
             });
+        /* the deepest pressable element sees the press first */
+        r.el->PointerPressed += ref new PointerEventHandler(
+            [nid](Object^ sender, PointerRoutedEventArgs^ e) {
+                if (s_press_pointer == e->Pointer->PointerId) return;
+                bool pressable, quiet;
+                view_tree_lock();
+                const ViewNode *n = view_tree_get(nid);
+                pressable = n && (node_pressable(n) || view_tree_node_has_event(n, "longPress"));
+                quiet = n && prop_is(n, RK_PRESS_FEEDBACK, "none");
+                view_tree_unlock();
+                if (!pressable) return;
+                s_press_pointer = e->Pointer->PointerId;
+                if (!quiet) press_show(dynamic_cast<FrameworkElement^>(sender));
+            });
     }
     s_stat_created++;
+}
+
+/* translateX/Y (dp), rotation (degrees), scaleX/Y times scaleFactor, all
+   about the centre and render-only, as Android's View transforms. */
+static void apply_transform(const ViewNode *node, Realized &r)
+{
+    double tx = 0, ty = 0, rot = 0, sx = 1, sy = 1, sf = 1;
+    prop_number(node, RK_TRANSLATE_X, &tx);
+    prop_number(node, RK_TRANSLATE_Y, &ty);
+    prop_number(node, RK_ROTATION, &rot);
+    prop_number(node, RK_SCALE_X, &sx);
+    prop_number(node, RK_SCALE_Y, &sy);
+    prop_number(node, RK_SCALE_FACTOR, &sf);
+    sx *= sf;
+    sy *= sf;
+    auto ct = dynamic_cast<CompositeTransform^>(r.el->RenderTransform);
+    if (!ct) {
+        if (tx == 0 && ty == 0 && rot == 0 && sx == 1 && sy == 1) return;
+        ct = ref new CompositeTransform();
+        r.el->RenderTransform = ct;
+        r.el->RenderTransformOrigin = Windows::Foundation::Point(0.5f, 0.5f);
+    }
+    ct->TranslateX = tx;
+    ct->TranslateY = ty;
+    ct->Rotation = rot;
+    ct->ScaleX = sx;
+    ct->ScaleY = sy;
+}
+
+/* clip: children (and what they translate) are cut at the bounds.  XAML
+   only clips to a geometry, which has to follow the size. */
+static void apply_clip(const ViewNode *node, Realized &r)
+{
+    auto fe = dynamic_cast<FrameworkElement^>(r.el);
+    if (!fe) return;
+    bool want = view_tree_node_bool(node, RK_CLIP) != 0;
+    bool have = r.clip_token.Value != 0;
+    if (want == have) return;
+    if (!want) {
+        fe->SizeChanged -= r.clip_token;
+        r.clip_token.Value = 0;
+        fe->Clip = nullptr;
+        return;
+    }
+    auto geo = ref new RectangleGeometry();
+    geo->Rect = Windows::Foundation::Rect(0, 0, (float)fe->ActualWidth, (float)fe->ActualHeight);
+    fe->Clip = geo;
+    r.clip_token = fe->SizeChanged += ref new SizeChangedEventHandler(
+        [geo](Object^, SizeChangedEventArgs^ e) {
+            geo->Rect = Windows::Foundation::Rect(0, 0, e->NewSize.Width, e->NewSize.Height);
+        });
 }
 
 static void apply_props(const ViewNode *node, Realized &r, bool fresh)
@@ -547,10 +859,12 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
     } else if (is_layer_kind(vk) || vk == PVK_NAVIGATOR) {
         apply_panel_bg(safe_cast<Panel^>(r.el), node);
     } else if (vk == PVK_IMAGE) {
-        apply_image(safe_cast<Image^>(r.el), node);
+        apply_image(safe_cast<Border^>(r.el), node);
     } else if (vk == PVK_INPUT) {
         apply_input(r.input, node, fresh);
     }
+    apply_transform(node, r);
+    if (r.container) apply_clip(node, r);
     if (!fresh) s_stat_updated++;
 }
 
@@ -987,6 +1301,7 @@ static void reset_all(void)
     s_nodes.clear();
     s_known_text.clear();
     s_root_id = 0;
+    press_hide();
 }
 
 /* FOCUS op: give the keyboard to the node's control.  A control made in
@@ -1043,6 +1358,7 @@ static void do_render_inner(void)
                         remove_from_panel(rr.parent, rr.el);
                     s_root_panel->Children->Clear();
                     s_root_panel->Children->Append(root_el);
+                    press_layer_attach();
                     rr.parent = s_root_panel;
                     s_root_id = root_id;
                     changed = true;
@@ -1301,6 +1617,8 @@ extern "C" void azimuth_init(void *root_panel)
     s_nodes.clear();
     s_known_text.clear();
     s_root_id = 0;
+    s_press_layer = nullptr;
+    s_press_rect = nullptr;
 }
 
 /* Diagnostic: sizes and positions of the realized elements after layout. */
@@ -1476,6 +1794,8 @@ extern "C" void azimuth_shutdown(void)
     s_nodes.clear();
     s_known_text.clear();
     s_root_id = 0;
+    s_press_layer = nullptr;
+    s_press_rect = nullptr;
 }
 
 #else /* !_WIN32 — dev build stubs */
