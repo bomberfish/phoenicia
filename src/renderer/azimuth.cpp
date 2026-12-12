@@ -1101,14 +1101,22 @@ static void apply_image(Border^ box, const ViewNode *node)
     }
 }
 
-/* The text the guest wants shown, if it insists on one (forceValue newer
-   than the user's last edit), else NULL. */
-static const char *forced_text(const ViewNode *node)
+/* The text the guest writes into an input, if it has a write the control
+   has not had yet (see view_tree.c), else NULL.  One that was made for an
+   older text than the user has typed by now is dropped, as the user's
+   typing is never rewritten; Leyline would rebase it. */
+static std::map<int32_t, int64_t> s_forced_serial;
+
+static const ForceValue *forced_value(const ViewNode *node)
 {
     const ForceValue *fv = view_tree_node_force_value(node);
-    if (fv && fv->text && fv->event_count >= (int64_t)host_input_get_event_count(node->id))
-        return fv->text;
-    return NULL;
+    if (!fv || !fv->text) return NULL;
+    auto had = s_forced_serial.find(node->id);
+    if (had != s_forced_serial.end() && had->second == fv->serial) return NULL;
+    s_forced_serial[node->id] = fv->serial;
+    if (fv->has_event_count && fv->event_count < (int64_t)host_input_get_event_count(node->id))
+        return NULL;
+    return fv;
 }
 
 /* Never rewrites the text the user is typing: the control's content is
@@ -1164,7 +1172,8 @@ static void apply_input(Control^ ctl, const ViewNode *node, bool fresh)
         }
     }
 
-    const char *want = forced_text(node);
+    const ForceValue *fv = forced_value(node);
+    const char *want = fv ? fv->text : NULL;
     if (!want && fresh) want = view_tree_node_str(node, PROP_VALUE);
     if (!want) return;
 
@@ -1177,7 +1186,11 @@ static void apply_input(Control^ ctl, const ViewNode *node, bool fresh)
     if (pb) pb->Password = w;
     if (tb) {
         tb->Text = w;
-        tb->SelectionStart = w->Length();
+        int len = (int)w->Length();
+        int from = fv && fv->start >= 0 && fv->start <= len ? fv->start : len;
+        int to = fv && fv->end >= from && fv->end <= len ? fv->end : from;
+        tb->SelectionStart = from;
+        tb->SelectionLength = to - from;
     }
     s_setting_text = false;
 }
@@ -2770,6 +2783,7 @@ static void discard_node(int32_t id)
     } catch (...) { }
     s_nodes.erase(it);
     s_known_text.erase(id);
+    s_forced_serial.erase(id);
     s_lists.erase(id);
     s_pans.erase(id);
     s_stat_removed++;
@@ -3134,6 +3148,7 @@ static void reset_all(void)
     s_lists.clear();
     s_pans.clear();
     s_known_text.clear();
+    s_forced_serial.clear();
     s_root_id = 0;
     press_hide();
 }
@@ -3451,6 +3466,7 @@ extern "C" void azimuth_init(void *root_panel)
     s_root_panel = reinterpret_cast<Panel^>(root_panel);
     s_nodes.clear();
     s_known_text.clear();
+    s_forced_serial.clear();
     s_root_id = 0;
     s_press_layer = nullptr;
     s_press_rect = nullptr;
@@ -3682,6 +3698,7 @@ extern "C" void azimuth_shutdown(void)
     }
     s_nodes.clear();
     s_known_text.clear();
+    s_forced_serial.clear();
     s_root_id = 0;
     s_press_layer = nullptr;
     s_press_rect = nullptr;

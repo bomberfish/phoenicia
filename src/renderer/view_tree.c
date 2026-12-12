@@ -396,21 +396,33 @@ static void node_merge_props(ViewNode *n, const Wv *props)
 
 /* ---- ForceValue extraction ---- */
 
+/* A number of whatever width the guest chose for it. */
+static int fv_number(const Wv *val, int64_t *out)
+{
+    if (val->tag == WV_I32) { *out = val->v.i32; return 1; }
+    if (val->tag == WV_I64) { *out = val->v.i64; return 1; }
+    if (val->tag == WV_F64) { *out = (int64_t)val->v.f64; return 1; }
+    return 0;
+}
+
 /*
- * Extract forceValue fields from props, if PROP_FORCE_VALUE is present.
- *
- * The forceValue is a WV_OBJ. We know key 499 = text, key 811 = eventCount.
- * For seq/start/end we don't know exact u16 keys, so identify by wire type:
- *   - i64 that isn't key 811 → seq
- *   - string at key 499 → text
- *   - i32 fields → start (first), end (second)
- *   - i64 at key 811 → event_count
+ * Extract forceValue from props, if PROP_FORCE_VALUE is present: the text
+ * the guest wants in an input, as Leyline's ph/z0.java reads it.
+ *   seq (450)         a new number each time the guest writes
+ *   text (499)        the text to show
+ *   start, end        the selection to leave (474, 176); both optional
+ *   eventCount (811)  the changeText the guest had seen when it wrote.
+ *                     Left out when the write does not depend on what the
+ *                     user typed (the composer emptied after a send): such
+ *                     a write always goes through.
  */
 static void extract_force_value(ViewNode *n, const Wv *props)
 {
     const Wv *fv_wv;
+    ForceValue *fv = &n->force_value;
+    int64_t old_seq = fv->seq, num;
+    int had_valid = fv->valid;
     int32_t i;
-    int i32_idx;
 
     if (!props || props->tag != WV_OBJ)
         return;
@@ -419,70 +431,48 @@ static void extract_force_value(ViewNode *n, const Wv *props)
     if (!fv_wv || fv_wv->tag != WV_OBJ)
         return;
 
-    /* Free old text if any */
-    if (n->force_value.text) {
-        free(n->force_value.text);
-        n->force_value.text = NULL;
+    if (fv->text) {
+        free(fv->text);
+        fv->text = NULL;
     }
+    fv->seq = 0;
+    fv->start = fv->end = -1;
+    fv->event_count = 0;
+    fv->has_event_count = 0;
 
-    /* Remember old seq for change detection */
-    {
-        int64_t old_seq = n->force_value.seq;
-        int     had_valid = n->force_value.valid;
+    for (i = 0; i < fv_wv->v.obj.n; i++) {
+        uint16_t key = fv_wv->v.obj.keys[i];
+        const Wv *val = &fv_wv->v.obj.vals[i];
 
-        /* Reset to defaults */
-        n->force_value.seq = 0;
-        n->force_value.text = NULL;
-        n->force_value.start = 0;
-        n->force_value.end = 0;
-        n->force_value.event_count = 0;
-        n->force_value.valid = 0;
-
-        i32_idx = 0;
-
-        for (i = 0; i < fv_wv->v.obj.n; i++) {
-            uint16_t key = fv_wv->v.obj.keys[i];
-            const Wv *val = &fv_wv->v.obj.vals[i];
-
-            if (key == PROP_TEXT && val->tag == WV_STR) {
-                /* text field */
-                int32_t len = val->v.str.len;
-                char *copy = (char *)malloc(len + 1);
-                if (copy) {
-                    memcpy(copy, val->v.str.data, len);
-                    copy[len] = '\0';
-                }
-                n->force_value.text = copy;
-            } else if (key == 811 && val->tag == WV_I64) {
-                /* eventCount (key 811) */
-                n->force_value.event_count = val->v.i64;
-            } else if (val->tag == WV_I64) {
-                /* i64 that isn't eventCount → seq */
-                n->force_value.seq = val->v.i64;
-            } else if (val->tag == WV_I32) {
-                /* i32 fields → start (first), end (second) */
-                if (i32_idx == 0)
-                    n->force_value.start = val->v.i32;
-                else
-                    n->force_value.end = val->v.i32;
-                i32_idx++;
+        if (key == PROP_TEXT && val->tag == WV_STR) {
+            int32_t len = val->v.str.len;
+            char *copy = (char *)malloc(len + 1);
+            if (copy) {
+                memcpy(copy, val->v.str.data, len);
+                copy[len] = '\0';
             }
+            fv->text = copy;
+        } else if (key == 811 && fv_number(val, &num)) {
+            fv->event_count = num;
+            fv->has_event_count = 1;
+        } else if (key == 450 && fv_number(val, &num)) {
+            fv->seq = num;
+        } else if (key == 474 && fv_number(val, &num)) {
+            fv->start = (int32_t)num;
+        } else if (key == 176 && fv_number(val, &num)) {
+            fv->end = (int32_t)num;
         }
-
-        /* Mark valid only if seq changed (or first time) */
-        if (!had_valid || n->force_value.seq != old_seq)
-            n->force_value.valid = 1;
     }
 
-    if (n->force_value.valid) {
-        fprintf(stderr, "[view_tree] forceValue node=%d seq=%lld text=\"%.40s\" "
-                "start=%d end=%d eventCount=%lld\n",
-                (int)n->id,
-                (long long)n->force_value.seq,
-                n->force_value.text ? n->force_value.text : "(null)",
-                (int)n->force_value.start,
-                (int)n->force_value.end,
-                (long long)n->force_value.event_count);
+    fv->valid = 1;
+    if (!had_valid || fv->seq != old_seq) {
+        fv->serial++;
+        fprintf(stderr, "[view_tree] forceValue node=%d seq=%lld len=%d "
+                "start=%d end=%d eventCount=%lld%s\n",
+                (int)n->id, (long long)fv->seq,
+                fv->text ? (int)strlen(fv->text) : -1,
+                (int)fv->start, (int)fv->end, (long long)fv->event_count,
+                fv->has_event_count ? "" : " (none)");
     }
 }
 

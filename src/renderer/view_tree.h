@@ -54,18 +54,18 @@ extern "C" {
 /* Forward decl of Wv from wire.h */
 struct Wv;
 
-/* Extracted forceValue object from guest UPDATE ops.
- * The guest sends forceValue to programmatically set input field content
- * (e.g. clearing the email field during the login flow).
- * Fields are extracted by type since we only know text(499) and eventCount(811)
- * key indices; seq/start/end are identified by their wire types. */
+/* The forceValue of an input: text the guest writes into it (the composer
+ * emptied after a send, a mention completed, a field cleared at sign-in).
+ * Leyline applies one once, when its seq is new. */
 typedef struct {
-    int64_t seq;          /* i64: sequence number — only apply when changed */
-    char   *text;         /* string at key 499: replacement text */
-    int32_t start;        /* i32: selection start */
-    int32_t end;          /* i32: selection end */
-    int64_t event_count;  /* i64 at key 811: must be >= host's lastEdit */
-    int     valid;        /* nonzero if a forceValue has been extracted */
+    int64_t seq;          /* changes with every write */
+    int64_t serial;       /* counts the writes seen, for the renderer */
+    char   *text;         /* the text to show */
+    int32_t start;        /* selection to leave, or -1 */
+    int32_t end;
+    int64_t event_count;  /* the changeText the guest had seen */
+    int     has_event_count;    /* 0: the write goes through regardless */
+    int     valid;        /* nonzero once one has arrived */
 } ForceValue;
 
 /* One element of a text node's "spans": a run of text with its styles. */
