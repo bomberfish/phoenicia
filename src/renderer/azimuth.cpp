@@ -1486,6 +1486,10 @@ static void list_create(int32_t id, Realized &r)
     L.outer->Children->Append(rows);
     L.outer->Children->Append(L.trail);
     L.sv->Content = L.outer;
+    /* a sideways drag on the rows is not the list's: hand it back as a
+       manipulation, for a pan around the list (the chat's panels) */
+    L.outer->ManipulationMode = Windows::UI::Xaml::Input::ManipulationModes::TranslateX |
+                                Windows::UI::Xaml::Input::ManipulationModes::System;
     L.sv->VerticalScrollBarVisibility = ScrollBarVisibility::Auto;
     L.first = L.count = L.nrows = 0;
     L.est = 48;
@@ -1556,6 +1560,8 @@ struct PanState {
     double   off_x, off_y;          /* travel used up before the drag began */
     float    down[4];               /* down point: in the view, in the window */
     double   down_ms;
+    ULONGLONG down_tick;            /* the same moment by the tick count */
+    bool     by_manip;              /* a sideways drag, followed by manipulation events */
     int      moves, begin_moves;
     /* velocity: the last samples of (time, travel) */
     double   vt[20], vx[20], vy[20];
@@ -1627,6 +1633,18 @@ static void pan_configure(PanState &P, const ViewNode *node)
     P.decide = (along == 1 || along == 2) && dist >= 0 && dist < 1e7 ? (int)along : 0;
     P.decide_distance = dist;
     P.count_moves = cfg && pan_number(cfg, 23 + 4 * n) == 1;
+}
+
+/* A drag that only ever goes sideways.  Inside a list that scrolls up and
+   down the phone stops reporting a finger's moves as soon as it travels
+   (the list takes the touch), but hands a sideways drag back as a
+   manipulation to an element that asks for TranslateX: such pans follow
+   those events instead. */
+static bool pan_sideways(const PanState &P)
+{
+    if (P.hold_ms > 0) return false;        /* a hold-then-drag needs the first moves */
+    if (P.axis == 1 || P.decide == 1) return true;
+    return P.axis == 0 && P.active_x.present && !P.active_y.present;
 }
 
 static void pan_sample(PanState &P, double ms)
@@ -1714,12 +1732,47 @@ static int pan_decide(const PanState &P, double dx, double dy)
     return sqrt(dx * dx + dy * dy) > PAN_SLOP ? 1 : 0;
 }
 
+/* The travel is in P.tr_x/y as of ms: wait, fail, begin the drag or carry
+   it on.  True while the drag is on. */
+static bool pan_travel(int32_t id, PanState &P, double ms)
+{
+    pan_sample(P, ms);
+    double dx = P.tr_x - P.off_x, dy = P.tr_y - P.off_y;
+    if (P.active) {
+        pan_send(id, P, 2);
+        return true;
+    }
+    if (P.failed) return false;
+    if (P.hold_pending) {
+        if (ms - P.down_ms < P.hold_ms) {
+            if (dx * dx + dy * dy > PAN_SLOP * PAN_SLOP) P.failed = true;   /* moved before the hold */
+            return false;
+        }
+        P.hold_pending = false;
+    }
+    int verdict = pan_decide(P, dx, dy);
+    if (verdict < 0) { P.failed = true; return false; }
+    if (verdict == 0) return false;
+
+    /* the drag begins: the travel so far is set aside, unless it took a hold */
+    P.active = true;
+    P.begin_moves = P.moves;
+    if (P.hold_ms > 0) { P.off_x = P.off_y = 0; }
+    else { P.off_x = P.tr_x; P.off_y = P.tr_y; }
+    press_hide();
+    pan_send(id, P, 1);
+    return true;
+}
+
 static void pan_pressed(int32_t id, UIElement^ el, PointerRoutedEventArgs^ e)
 {
     auto it = s_pans.find(id);
     if (it == s_pans.end()) return;
     PanState &P = it->second;
-    if (P.tracking) return;                 /* one finger: a second one is not followed */
+    /* one finger: a second one is not followed.  (A sideways pan is not
+       told when a touch it was watching came to nothing, so a new press
+       starts it afresh.) */
+    if (P.tracking && (P.active || !P.by_manip)) return;
     auto in_view = e->GetCurrentPoint(el);
     auto in_window = e->GetCurrentPoint(nullptr);
     if (P.active) pan_send(id, P, 4);
@@ -1734,6 +1787,7 @@ static void pan_pressed(int32_t id, UIElement^ el, PointerRoutedEventArgs^ e)
     P.down[2] = in_window->Position.X;
     P.down[3] = in_window->Position.Y;
     P.down_ms = in_window->Timestamp / 1000.0;
+    P.down_tick = GetTickCount64();
     P.moves = P.begin_moves = 0;
     bool inside = P.hit.empty();
     for (size_t i = 0; !inside && i < P.hit.size(); i++) {
@@ -1752,7 +1806,7 @@ static void pan_moved(int32_t id, UIElement^ el, PointerRoutedEventArgs^ e)
     auto it = s_pans.find(id);
     if (it == s_pans.end()) return;
     PanState &P = it->second;
-    if (!P.tracking || e->Pointer->PointerId != P.pointer) return;
+    if (!P.tracking || P.by_manip || e->Pointer->PointerId != P.pointer) return;
     auto pt = e->GetCurrentPoint(nullptr);
     double ms = pt->Timestamp / 1000.0;
     P.moves++;
@@ -1760,34 +1814,36 @@ static void pan_moved(int32_t id, UIElement^ el, PointerRoutedEventArgs^ e)
     P.tr_y += pt->Position.Y - P.last_y;
     P.last_x = pt->Position.X;
     P.last_y = pt->Position.Y;
-    pan_sample(P, ms);
-    double dx = P.tr_x - P.off_x, dy = P.tr_y - P.off_y;
-    if (P.active) {
-        pan_send(id, P, 2);
-        e->Handled = true;
+    bool was_active = P.active;
+    if (!pan_travel(id, P, ms)) return;
+    if (!was_active) {
+        try { el->CapturePointer(e->Pointer); } catch (...) { }
+    }
+    e->Handled = true;
+}
+
+/* A sideways pan's drag, as the phone's manipulation reports it: the
+   travel since the manipulation began, or (ended) that it is over. */
+static void pan_manipulated(int32_t id, double tx, double ty, bool ended)
+{
+    auto it = s_pans.find(id);
+    if (it == s_pans.end()) return;
+    PanState &P = it->second;
+    if (!P.by_manip || !P.tracking) return;
+    double ms = P.down_ms + (double)(GetTickCount64() - P.down_tick);
+    if (!ended) {
+        P.moves++;
+        P.tr_x = tx;
+        P.tr_y = ty;
+        pan_travel(id, P, ms);
         return;
     }
-    if (P.failed) return;
-    if (P.hold_pending) {
-        if (ms - P.down_ms < P.hold_ms) {
-            if (dx * dx + dy * dy > PAN_SLOP * PAN_SLOP) P.failed = true;   /* moved before the hold */
-            return;
-        }
-        P.hold_pending = false;
+    if (P.active) {
+        pan_sample(P, ms);
+        pan_send(id, P, 3);
     }
-    int verdict = pan_decide(P, dx, dy);
-    if (verdict < 0) { P.failed = true; return; }
-    if (verdict == 0) return;
-
-    /* the drag begins: the travel so far is set aside, unless it took a hold */
-    P.active = true;
-    P.begin_moves = P.moves;
-    if (P.hold_ms > 0) { P.off_x = P.off_y = 0; }
-    else { P.off_x = P.tr_x; P.off_y = P.tr_y; }
-    press_hide();
-    try { el->CapturePointer(e->Pointer); } catch (...) { }
-    pan_send(id, P, 1);
-    e->Handled = true;
+    P.active = P.tracking = false;
+    P.vn = 0;
 }
 
 static void pan_released(int32_t id, UIElement^ el, PointerRoutedEventArgs^ e, bool up)
@@ -1799,6 +1855,9 @@ static void pan_released(int32_t id, UIElement^ el, PointerRoutedEventArgs^ e, b
     /* while the drag holds the pointer, a child losing its own capture
        (to us) is not the end of the touch */
     if (!up && P.active && e->OriginalSource != static_cast<Object^>(el)) return;
+    /* nor is the phone taking the touch for a manipulation: that is how a
+       sideways pan gets its drag */
+    if (!up && P.by_manip) return;
     if (P.active) {
         if (up) {
             auto pt = e->GetCurrentPoint(nullptr);
@@ -1839,11 +1898,28 @@ static void pan_update(const ViewNode *node, Realized &r)
     }
     PanState &P = it->second;
     pan_configure(P, node);
+    bool sideways = pan_sideways(P);
+    if (sideways != P.by_manip || !P.hooked) {
+        if (!P.tracking) P.by_manip = sideways;
+        using Windows::UI::Xaml::Input::ManipulationModes;
+        r.el->ManipulationMode = sideways ? (ManipulationModes::TranslateX | ManipulationModes::System)
+                                          : ManipulationModes::System;
+    }
     if (P.hooked) return;
     P.hooked = true;
     int32_t id = node->id;
     UIElement^ el = r.el;
     Platform::WeakReference weak(el);
+    /* a sideways drag; one that began on a row with a pan of its own
+       comes by here too, as the touch does on its way up */
+    el->AddHandler(UIElement::ManipulationDeltaEvent, ref new ManipulationDeltaEventHandler(
+        [id](Object^, ManipulationDeltaRoutedEventArgs^ e) {
+            try { pan_manipulated(id, e->Cumulative.Translation.X, e->Cumulative.Translation.Y, false); } catch (...) { }
+        }), true);
+    el->AddHandler(UIElement::ManipulationCompletedEvent, ref new ManipulationCompletedEventHandler(
+        [id](Object^, ManipulationCompletedRoutedEventArgs^ e) {
+            try { pan_manipulated(id, e->Cumulative.Translation.X, e->Cumulative.Translation.Y, true); } catch (...) { }
+        }), true);
     /* handled events too: a child that takes the press must not hide the
        touch from the pan around it */
     el->AddHandler(UIElement::PointerPressedEvent, ref new PointerEventHandler(
@@ -1961,6 +2037,9 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
         auto sv = ref new ScrollViewer();
         auto sp = ref new StackPanel();
         sv->Content = sp;
+        /* as a list's rows: a sideways drag goes to a pan around it */
+        sp->ManipulationMode = Windows::UI::Xaml::Input::ManipulationModes::TranslateX |
+                               Windows::UI::Xaml::Input::ManipulationModes::System;
         sv->VerticalScrollBarVisibility = ScrollBarVisibility::Auto;
         r.el = sv;
         r.container = sp;
