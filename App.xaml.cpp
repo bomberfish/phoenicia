@@ -2,6 +2,7 @@
 #include "App.xaml.h"
 #include "MainPage.xaml.h"
 #include "host_main.h"
+#include "wp_sysinfo.h"
 
 using namespace Phoenicia;
 using namespace Platform;
@@ -84,6 +85,10 @@ void App::OnLaunched(LaunchActivatedEventArgs^ e)
                     folderPath->Data(), _TRUNCATE);
         phoenix_host_set_data_path(pathBuf);
     }
+
+    /* Device details for DeviceInfo.constants (uses WinRT, so here on the
+       UI thread rather than on the host thread). */
+    wp_sysinfo_init();
 
     write_crash_log("OnLaunched: data path set, launching host thread");
 

@@ -3,18 +3,17 @@
  * Host module: DeviceInfo (24)
  * Returns device constants using binary wire protocol.
  *
- * DeviceInfo.constants (method 114):
- *   key 640: platform string ("windows")
- *   key 641: variant string ("native")
- *   key 565: capabilities array (host module names)
- *   key 649: smallestScreenWidth (f64)
- *   key 671: density (f64)
- *   key 674: screenWidth (f64)
- *   key 675: screenHeight (f64)
+ * DeviceInfo.constants (method 114) is one object of tagged values keyed by
+ * prop id, in the order the Android host writes them (a5.java).  Optional
+ * fields are left out when the phone didn't report a value, so the field
+ * count is taken from what was actually written.
  *
  * Every field value is a tagged wire value; the doubles must go out with
  * ww_real (tag 5 + 8 bytes).  Writing the bare 8 bytes made the guest
  * reject the whole reply ("the reply is malformed").
+ *
+ * The device, OS and locale details come from wp_sysinfo on the phone;
+ * the macOS dev build sends the fallbacks below.
  */
 #include "bridge.h"
 #include "bridge_modules.h"
@@ -23,12 +22,26 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include "wp_sysinfo.h"
+#endif
+
 /* Lumia 1020: 768x1280 physical pixels at scale factor 2, so the XAML
  * window is 384x640 logical units.  The guest wants logical units plus the
  * density (as phoenix-qt sends: window size and devicePixelRatio). */
 #define SCREEN_W  384.0
 #define SCREEN_H  640.0
 #define DENSITY   2.0
+
+/* The guest build these constants describe (Android 359.1, build 359201). */
+#define APP_VERSION     "359.1+g423c725"
+#define RELEASE_CHANNEL "windowsPhoneRelease"
+/* Package identity name from Package.appxmanifest. */
+#define BUNDLE_ID       "Phoenicia"
+/* There is no Android API level on the phone; send the lowest level the
+ * guest supports (the APK's minSdkVersion) so no Android-only path that
+ * checks for a newer level switches on. */
+#define API_LEVEL       24
 
 static const char *g_capabilities[] = {
     "DeviceInfo",
@@ -40,41 +53,195 @@ static const char *g_capabilities[] = {
 };
 #define NUM_CAPS (sizeof(g_capabilities) / sizeof(g_capabilities[0]))
 
+/* Fields are written to a scratch buffer and counted, then put behind the
+ * object header once the count is known. */
+typedef struct {
+    WireWriter w;
+    int32_t n;
+} Fields;
+
+static void f_key(Fields *f, uint16_t key)
+{
+    ww_u16(&f->w, key);
+    f->n++;
+}
+
+static void f_str(Fields *f, uint16_t key, const char *v)
+{
+    f_key(f, key);
+    ww_string_c(&f->w, v ? v : "");
+}
+
+/* Left out when empty. */
+static void f_opt_str(Fields *f, uint16_t key, const char *v)
+{
+    if (v && v[0]) f_str(f, key, v);
+}
+
+static void f_real(Fields *f, uint16_t key, double v)
+{
+    f_key(f, key);
+    ww_real(&f->w, v);
+}
+
+static void f_int(Fields *f, uint16_t key, int32_t v)
+{
+    f_key(f, key);
+    ww_integer(&f->w, v);
+}
+
+static void f_long(Fields *f, uint16_t key, int64_t v)
+{
+    f_key(f, key);
+    ww_long_integer(&f->w, v);
+}
+
+static void f_bool(Fields *f, uint16_t key, int v)
+{
+    f_key(f, key);
+    ww_bool(&f->w, v);
+}
+
+static const char *or_default(const char *v, const char *fallback)
+{
+    return (v && v[0]) ? v : fallback;
+}
+
 static jobject handle_constants(JNIEnv *env, const FrameHdr *hdr)
 {
+    Fields f;
     WireWriter w;
     uint8_t *args;
     size_t args_len;
     jobject result;
     size_t i;
 
-    ww_init(&w);
+    const char *manufacturer = "", *brand = "", *model = "", *product = "";
+    const char *device = "", *device_name = "", *soc = "", *ram = "", *cpu = "";
+    const char *os_version = "8.10", *timezone = "Etc/UTC", *locale = "en-US";
+    const char *format_locale = "", *short_date = "", *vendor_id = "";
+    const char *net_type = "", *provider = "", *cell_gen = "";
+    const char *const *langs = NULL;
+    const char *one_lang[1];
+    int nlangs = 0, utc_offset = 0, reduce_motion = 0;
+    double font_scale = 1.0;
+#ifdef _WIN32
+    const char *lang_ptrs[WP_SYSINFO_MAX_LANGS];
+    const wp_sysinfo_t *si = wp_sysinfo();
+    if (si) {
+        manufacturer = si->manufacturer;
+        brand = si->brand;
+        model = si->model;
+        product = si->product;
+        device = si->device;
+        device_name = si->device_name;
+        soc = si->soc;
+        ram = si->ram_gb;
+        cpu = si->cpu_ghz;
+        os_version = or_default(si->os_version, os_version);
+        timezone = or_default(si->timezone, timezone);
+        utc_offset = si->utc_offset_secs;
+        locale = or_default(si->locale, locale);
+        format_locale = si->format_locale;
+        short_date = si->short_date;
+        vendor_id = si->vendor_id;
+        net_type = si->network_type;
+        provider = si->service_provider;
+        cell_gen = si->cellular_gen;
+        reduce_motion = si->reduce_motion;
+        if (si->font_scale > 0) font_scale = si->font_scale;
+        for (i = 0; i < (size_t)si->nlanguages && i < WP_SYSINFO_MAX_LANGS; i++)
+            lang_ptrs[i] = si->languages[i];
+        nlangs = (int)i;
+        langs = lang_ptrs;
+    }
+#endif
+    if (nlangs == 0) {
+        one_lang[0] = locale;
+        langs = one_lang;
+        nlangs = 1;
+    }
 
-    ww_object(&w, 7);
+    ww_init(&f.w);
+    f.n = 0;
 
-    ww_u16(&w, 640); /* platform */
-    ww_string_c(&w, "windows");
+    f_str(&f, 638, "production");                       /* env */
+    f_str(&f, 640, "windows");                          /* os */
+    f_str(&f, 641, "native");                           /* variant */
+    f_str(&f, 642, "prod");                             /* otaChannel */
+    f_str(&f, 643, or_default(device, "WindowsPhone")); /* device */
+    f_str(&f, 644, or_default(model, "Windows Phone")); /* model */
+    f_str(&f, 646, or_default(brand, "unknown"));       /* deviceBrand */
+    f_str(&f, 647, or_default(product, "unknown"));     /* deviceProduct */
+    f_str(&f, 648, or_default(manufacturer, "unknown")); /* deviceManufacturer */
+    f_real(&f, 649, SCREEN_W < SCREEN_H ? SCREEN_W : SCREEN_H); /* smallestScreenWidth */
+    f_int(&f, 650, 0);                                  /* mediaPerformanceClass */
+    f_opt_str(&f, 651, soc);                            /* socName */
+    f_opt_str(&f, 652, ram);                            /* ramSize, GiB */
+    f_opt_str(&f, 653, cpu);                            /* maxCpuFreq, GHz */
+    f_str(&f, 654, os_version);                         /* osVersion */
+    f_int(&f, 1418, API_LEVEL);                         /* apiLevel */
 
-    ww_u16(&w, 641); /* variant */
-    ww_string_c(&w, "native");
+    f_key(&f, 656);                                     /* callPlatform */
+    ww_object(&f.w, 4);
+    ww_u16(&f.w, 633); ww_bool(&f.w, 0);
+    ww_u16(&f.w, 634); ww_bool(&f.w, 0);
+    ww_u16(&f.w, 635); ww_bool(&f.w, 0);
+    ww_u16(&f.w, 636); ww_bool(&f.w, 1);
 
-    ww_u16(&w, 565); /* capabilities array */
-    ww_u8(&w, 7);
-    ww_i32(&w, (int32_t)NUM_CAPS);
+    f_str(&f, 657, APP_VERSION);                        /* appVersion */
+    f_long(&f, 659, 1);                                 /* versionCode */
+    f_str(&f, 660, RELEASE_CHANNEL);                    /* releaseChannel */
+    f_long(&f, 661, 1);                                 /* buildNumber */
+    f_opt_str(&f, 665, vendor_id);                      /* vendorId */
+    f_str(&f, 1079, BUNDLE_ID);                         /* bundleId */
+    f_str(&f, 668, timezone);                           /* timezone */
+    f_int(&f, 669, utc_offset);                         /* utcOffsetSecs */
+    f_str(&f, 670, locale);                             /* locale */
+
+    f_key(&f, 2425);                                    /* languages */
+    ww_u8(&f.w, 7);
+    ww_i32(&f.w, nlangs);
+    for (i = 0; i < (size_t)nlangs; i++)
+        ww_string_c(&f.w, langs[i]);
+
+    f_str(&f, 1599, or_default(format_locale, locale)); /* formatLocale */
+    f_opt_str(&f, 3080, short_date);                    /* shortDatePattern */
+    f_real(&f, 671, DENSITY);                           /* density */
+    f_bool(&f, 672, 0);                                 /* headless */
+    /* The app forces the dark scheme (appearance event and AppState
+       colorScheme both say "dark"), so report that rather than the phone
+       theme. */
+    f_bool(&f, 583, 1);                                 /* dark */
+    f_real(&f, 674, SCREEN_W);                          /* screenWidth */
+    f_real(&f, 675, SCREEN_H);                          /* screenHeight */
+    f_real(&f, 676, font_scale);                        /* fontScale */
+    f_real(&f, 4545, 1.0);                              /* animatorScale */
+    f_bool(&f, 677, reduce_motion);                     /* reduceMotion */
+    f_bool(&f, 678, 0);                                 /* screenReader */
+    f_bool(&f, 679, 0);                                 /* accessibilityService */
+
+    f_key(&f, 4551);                                    /* a11yFeatures */
+    ww_object(&f.w, 2);
+    ww_u16(&f.w, 4549); ww_bool(&f.w, 0);
+    ww_u16(&f.w, 4550); ww_bool(&f.w, 0);
+
+    f_opt_str(&f, 681, net_type);                       /* networkType */
+    f_opt_str(&f, 682, provider);                       /* serviceProvider */
+    f_opt_str(&f, 683, cell_gen);                       /* cellularGeneration */
+
+    f_key(&f, 565);                                     /* capabilities */
+    ww_u8(&f.w, 7);
+    ww_i32(&f.w, (int32_t)NUM_CAPS);
     for (i = 0; i < NUM_CAPS; i++)
-        ww_string_c(&w, g_capabilities[i]);
+        ww_string_c(&f.w, g_capabilities[i]);
 
-    ww_u16(&w, 649); /* smallestScreenWidth */
-    ww_real(&w, SCREEN_W < SCREEN_H ? SCREEN_W : SCREEN_H);
+    f_opt_str(&f, 4560, device_name);                   /* deviceName */
 
-    ww_u16(&w, 671); /* density */
-    ww_real(&w, DENSITY);
-
-    ww_u16(&w, 674); /* screenWidth */
-    ww_real(&w, SCREEN_W);
-
-    ww_u16(&w, 675); /* screenHeight */
-    ww_real(&w, SCREEN_H);
+    ww_init(&w);
+    ww_object(&w, f.n);
+    ww_raw(&w, f.w.buf, f.w.len);
+    ww_free(&f.w);
 
     args = ww_take(&w, &args_len);
     result = bridge_make_reply(env, hdr, args, args_len, NULL, 0);

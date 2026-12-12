@@ -374,9 +374,11 @@
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
     <ClCompile Include="src\platform\wp_http.cpp" />
+    <ClCompile Include="src\platform\wp_sysinfo.cpp" />
     <ClCompile Include="src\platform\wp_websocket.cpp" />
     <ClInclude Include="src\platform\dev_websocket.h" />
     <ClInclude Include="src\platform\wp_http.h" />
+    <ClInclude Include="src\platform\wp_sysinfo.h" />
     <ClInclude Include="src\platform\wp_websocket.h" />
   </ItemGroup>
 
