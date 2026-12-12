@@ -119,6 +119,7 @@ static SolidColorBrush^ color_from_prop(const VtProp *p)
 #define RK_TEXT_ALIGN     500
 #define RK_TEXT_TRANSFORM 508
 #define RK_SPANS          468
+#define RK_TRANSITION     533
 #define RK_PRESS_FEEDBACK 376
 #define RK_CLIP           123
 #define RK_TRANSLATE_X    535
@@ -1177,12 +1178,15 @@ static void layout_children(const ViewNode *node, Realized &r, const std::vector
                 break;
             }
         }
+        /* "layers" (Discord's home/chat panels) shows every page, stacked in
+           order; the guest slides them with worklets. */
+        bool layers = prop_is(node, RK_TRANSITION, "layers");
         /* idx counts the node's children; kids may have skipped missing ones */
         for (size_t i = 0; i < kids.size(); i++) {
             int32_t pos = -1;
             for (int32_t k = 0; k < node->nchildren; k++)
                 if (node->children[k] == kids[i].id) { pos = k; break; }
-            bool show = (idx >= 0) ? (pos == idx) : (pos == node->nchildren - 1);
+            bool show = layers || ((idx >= 0) ? (pos == idx) : (pos == node->nchildren - 1));
             auto fe = dynamic_cast<FrameworkElement^>(kids[i].el);
             base_slot(kids[i].el, kids[i].node, kids[i].vk, Thickness(0));
             if (fe) { Grid::SetRow(fe, 0); Grid::SetColumn(fe, 0); }

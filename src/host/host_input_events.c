@@ -337,6 +337,15 @@ static void back_walk(int32_t id, int depth, BackTarget *t)
         t->overlay = id;
     if (strcmp(n->kind, "navigator") == 0) {
         int32_t idx = node_index(n);
+        const char *tr = view_tree_node_str(n, 533);    /* transition */
+        int layers = tr && strcmp(tr, "layers") == 0;
+        if (layers) {
+            /* every page is on screen and it never pops on back (Leyline
+               f8.i()); walk them all, in order, for overlays */
+            for (i = 0; i < n->nchildren; i++)
+                back_walk(n->children[i], depth + 1, t);
+            return;
+        }
         if (idx > 0 && depth >= t->nav_depth) {
             t->nav = id;
             t->nav_depth = depth;
