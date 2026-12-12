@@ -12,3 +12,7 @@ tools/patch_experiment
 HANDOFF.md
 HANDOFF2_BRIEF.md
 .claude/
+
+# deploy.sh output
+build/*
+!build/.gitkeep
