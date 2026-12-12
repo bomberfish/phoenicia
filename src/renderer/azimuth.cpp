@@ -348,7 +348,84 @@ static uint32_t spans_hash(const VtProp *p, bool caps)
 
 /* "spans": runs of styled text that replace "text".  Links are drawn as
    Hyperlinks that send linkPress {url}. */
-static void apply_spans(TextBlock^ tb, const VtProp *p, int32_t nid, bool caps)
+/* ---- Discord's typeface ----
+ * gg sans comes with the resource store (assets/fonts), one file per
+ * weight and slant.  Each FontFamily names one file, so the weight is
+ * chosen by choosing the file, and the text is then set at normal weight:
+ * asking a single-face family for bold would have it emboldened by
+ * machine.  Null when the store has no fonts (the phone's own face is
+ * used, with real weights).
+ *
+ * XAML on 8.1 loads fonts from ms-appdata:///local, /roaming and /temp
+ * only, and the store is in LocalCacheFolder, which has no such address
+ * there.  So each file is copied to the temporary folder the first time
+ * it is wanted (and again whenever the system has cleaned it away). */
+static bool copy_font(const char *from, const char *to)
+{
+    FILE *in = fopen(from, "rb");
+    if (!in) return false;
+    fseek(in, 0, SEEK_END);
+    long size = ftell(in);
+    fseek(in, 0, SEEK_SET);
+    FILE *have = fopen(to, "rb");
+    if (have) {
+        fseek(have, 0, SEEK_END);
+        long have_size = ftell(have);
+        fclose(have);
+        if (have_size == size) { fclose(in); return true; }
+    }
+    FILE *out = fopen(to, "wb");
+    bool ok = out != NULL;
+    char buf[8192];
+    size_t n;
+    while (ok && (n = fread(buf, 1, sizeof(buf), in)) > 0)
+        ok = fwrite(buf, 1, n, out) == n;
+    if (out) fclose(out);
+    fclose(in);
+    return ok;
+}
+
+static FontFamily^ gg_family(const char *file, const char *family)
+{
+    static std::map<std::string, FontFamily^> s_fonts;
+    auto hit = s_fonts.find(file);
+    if (hit != s_fonts.end()) return hit->second;
+    FontFamily^ ff = nullptr;
+    const char *root = apk_assets_root();
+    if (root[0] && apk_assets_ready()) {
+        static std::string s_temp;
+        if (s_temp.empty()) {
+            try {
+                s_temp = to_utf8(Windows::Storage::ApplicationData::Current->TemporaryFolder->Path) + "\\ggfonts";
+                CreateDirectoryW(to_pstr(s_temp.c_str())->Data(), NULL);
+            } catch (...) { }
+        }
+        char from[400], to[400], uri[200];
+        _snprintf(from, sizeof(from), "%s\\assets\\fonts\\%s", root, file);
+        from[sizeof(from) - 1] = 0;
+        _snprintf(to, sizeof(to), "%s\\%s", s_temp.c_str(), file);
+        to[sizeof(to) - 1] = 0;
+        if (!s_temp.empty() && copy_font(from, to)) {
+            _snprintf(uri, sizeof(uri), "ms-appdata:///temp/ggfonts/%s#%s", file, family);
+            uri[sizeof(uri) - 1] = 0;
+            try { ff = ref new FontFamily(to_pstr(uri)); } catch (...) { ff = nullptr; }
+        }
+    }
+    s_fonts[file] = ff;
+    return ff;
+}
+
+static FontFamily^ gg_sans(double weight, bool italic)
+{
+    char file[64];
+    const char *w = weight >= 800 ? "ExtraBold" : weight >= 700 ? "Bold" :
+                    weight >= 600 ? "Semibold" : weight >= 500 ? "Medium" : "Normal";
+    _snprintf(file, sizeof(file), "ggsans-%s%s.ttf", w, italic ? "Italic" : "");
+    file[sizeof(file) - 1] = 0;
+    return gg_family(file, "gg sans");
+}
+
+static void apply_spans(TextBlock^ tb, const VtProp *p, int32_t nid, bool caps, double base_weight)
 {
     uint32_t h = spans_hash(p, caps);
     auto tag = dynamic_cast<Windows::Foundation::IPropertyValue^>(tb->Tag);
@@ -363,9 +440,18 @@ static void apply_spans(TextBlock^ tb, const VtProp *p, int32_t nid, bool caps)
         auto run = ref new Run();
         String^ t = to_pstr(sp->text);
         run->Text = caps ? upper(t) : t;
-        if (sp->flags & VT_SPAN_BOLD) run->FontWeight = Windows::UI::Text::FontWeights::Bold;
-        if (sp->flags & VT_SPAN_ITALIC) run->FontStyle = Windows::UI::Text::FontStyle::Italic;
-        if (sp->flags & VT_SPAN_CODE) run->FontFamily = ref new FontFamily(L"Consolas");
+        bool bold = (sp->flags & VT_SPAN_BOLD) != 0, italic = (sp->flags & VT_SPAN_ITALIC) != 0;
+        FontFamily^ face = nullptr;
+        if (sp->flags & VT_SPAN_CODE) {
+            face = gg_family(bold ? "ggmono-Bold.ttf" : "ggmono-Normal.ttf", "gg sans mono");
+            if (!face) face = ref new FontFamily(L"Consolas");
+            run->FontFamily = face;
+        } else if (bold || italic) {
+            face = gg_sans(bold ? 700 : base_weight, italic);
+            if (face) run->FontFamily = face;
+        }
+        if (bold && !face) run->FontWeight = Windows::UI::Text::FontWeights::Bold;
+        if (italic) run->FontStyle = Windows::UI::Text::FontStyle::Italic;
         if (sp->flags & VT_SPAN_HAS_COLOR) run->Foreground = brush_argb(sp->color);
         Inline^ in = run;
         if (sp->flags & VT_SPAN_UNDERLINE) {
@@ -393,7 +479,9 @@ static void apply_text(TextBlock^ tb, const ViewNode *node)
     bool caps = prop_is(node, RK_TEXT_TRANSFORM, "uppercase");
     const VtProp *spans = find_prop(node, RK_SPANS);
     if (spans && spans->tag == WV_ARR && spans->v.arr.nspans > 0) {
-        apply_spans(tb, spans, node->id, caps);
+        double base_weight = 400;
+        prop_number(node, PROP_FONT_WEIGHT, &base_weight);
+        apply_spans(tb, spans, node->id, caps, base_weight);
     } else {
         String^ s = to_pstr(view_tree_node_str(node, PROP_TEXT));
         if (caps) s = upper(s);
@@ -426,16 +514,24 @@ static void apply_text(TextBlock^ tb, const ViewNode *node)
     }
     /* em, as Android's setLetterSpacing; XAML counts 1/1000 em */
     tb->CharacterSpacing = prop_number(node, RK_LETTER_SPACING, &v) ? (int)(v * 1000) : 0;
-    tb->FontStyle = view_tree_node_bool(node, RK_ITALIC) ? Windows::UI::Text::FontStyle::Italic
-                                                         : Windows::UI::Text::FontStyle::Normal;
+    bool italic = view_tree_node_bool(node, RK_ITALIC) != 0;
+    tb->FontStyle = italic ? Windows::UI::Text::FontStyle::Italic
+                           : Windows::UI::Text::FontStyle::Normal;
 
     double wt = 400;
     prop_number(node, PROP_FONT_WEIGHT, &wt);
-    if (wt >= 800) tb->FontWeight = Windows::UI::Text::FontWeights::ExtraBold;
-    else if (wt >= 700) tb->FontWeight = Windows::UI::Text::FontWeights::Bold;
-    else if (wt >= 600) tb->FontWeight = Windows::UI::Text::FontWeights::SemiBold;
-    else if (wt >= 500) tb->FontWeight = Windows::UI::Text::FontWeights::Medium;
-    else tb->FontWeight = Windows::UI::Text::FontWeights::Normal;
+    FontFamily^ face = gg_sans(wt, italic);
+    if (face) {
+        tb->FontFamily = face;
+        tb->FontWeight = Windows::UI::Text::FontWeights::Normal;
+    } else {
+        tb->ClearValue(TextBlock::FontFamilyProperty);
+        if (wt >= 800) tb->FontWeight = Windows::UI::Text::FontWeights::ExtraBold;
+        else if (wt >= 700) tb->FontWeight = Windows::UI::Text::FontWeights::Bold;
+        else if (wt >= 600) tb->FontWeight = Windows::UI::Text::FontWeights::SemiBold;
+        else if (wt >= 500) tb->FontWeight = Windows::UI::Text::FontWeights::Medium;
+        else tb->FontWeight = Windows::UI::Text::FontWeights::Normal;
+    }
     tb->Opacity = prop_number(node, PROP_OPACITY, &v) ? v : 1.0;
 }
 
@@ -807,6 +903,10 @@ static void apply_input(Control^ ctl, const ViewNode *node, bool fresh)
         if (SolidColorBrush^ fg = prop_brush(node, PROP_COLOR)) tb->Foreground = fg;
         if (SolidColorBrush^ hint = prop_brush(node, RK_PLACEHOLDER_COLOR)) tb->BorderBrush = hint;
         tb->FontSize = (prop_number(node, PROP_FONT_SIZE, &v) && v > 0) ? v : 16;
+        double weight = 400;
+        prop_number(node, PROP_FONT_WEIGHT, &weight);
+        if (FontFamily^ face = gg_sans(weight, false)) tb->FontFamily = face;
+        else tb->ClearValue(Control::FontFamilyProperty);
         tb->Padding = get_thickness(node, PROP_PADDING);
         bool multiline = view_tree_node_bool(node, PROP_MULTILINE) != 0;
         if (tb->AcceptsReturn != multiline) {
