@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "MainPage.xaml.h"
 #include "azimuth.h"
+#include "host_input_events.h"
 
 using namespace Phoenicia;
 using namespace Windows::UI::Core;
@@ -19,6 +20,14 @@ void MainPage::OnPageLoaded(Object^ sender, RoutedEventArgs^ e)
     if (m_initialized) return;
 
     azimuth_init(reinterpret_cast<void *>(RootPanel));
+
+    /* Leaving Handled false lets the system close the app. */
+    Windows::Phone::UI::Input::HardwareButtons::BackPressed +=
+        ref new Windows::Foundation::EventHandler<Windows::Phone::UI::Input::BackPressedEventArgs^>(
+            [](Object^, Windows::Phone::UI::Input::BackPressedEventArgs^ args) {
+                if (host_back_pressed())
+                    args->Handled = true;
+            });
     m_initialized = true;
 }
 

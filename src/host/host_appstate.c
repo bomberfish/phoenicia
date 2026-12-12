@@ -11,6 +11,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* setBackHandler(enabled): the guest wants the back button even when no
+   navigator can go back. */
+static volatile int s_back_handler;
+
+int host_appstate_back_handler(void)
+{
+    return s_back_handler;
+}
+
 static jobject appstate_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
     (void)env;
@@ -35,7 +44,18 @@ static jobject appstate_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
     case 78: /* exit */
     case 79: /* hide */
     case 80: /* restart */
-    case 81: /* setBackHandler */
+    case 81: { /* setBackHandler */
+        WireArena arena;
+        Wv decoded;
+        wire_arena_init(&arena, 256);
+        if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) == 0) {
+            const Wv *en = wv_obj_get(&decoded, 175); /* enabled */
+            if (en && en->tag == WV_BOOL)
+                s_back_handler = en->v.boolean ? 1 : 0;
+        }
+        wire_arena_free(&arena);
+        return NULL;
+    }
     case 82: /* setHomeIndicator */
     case 83: /* setReduceMotion */
         return NULL;

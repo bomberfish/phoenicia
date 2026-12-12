@@ -58,6 +58,13 @@ void host_press(int32_t node_id);
  */
 int host_input_get_event_count(int32_t node_id);
 
+/*
+ * Route a hardware back press: the top sheet/modal, then the deepest
+ * navigator that can go back, then the guest's setBackHandler.
+ * Returns nonzero if it was handled; 0 means let the app exit.
+ */
+int host_back_pressed(void);
+
 #ifdef __cplusplus
 }
 #endif

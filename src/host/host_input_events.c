@@ -261,3 +261,145 @@ int host_input_get_event_count(int32_t node_id)
     }
     return 0;
 }
+
+/* ---- Hardware back button ---- */
+
+#define KEY_BACK          87
+#define KEY_DISMISS       149
+#define KEY_DISMISSIBLE   152
+#define KEY_INDEX         252
+#define KEY_NAVIGATE      604
+#define KEY_BLOCKS_BACK   843
+#define KEY_PASS_BACK     881
+
+extern int host_appstate_back_handler(void);
+
+static void send_empty_view_event(int32_t node_id, uint16_t key)
+{
+    WireWriter payload;
+    uint8_t *pbuf;
+    size_t plen;
+    ww_init(&payload);
+    ww_object(&payload, 0);
+    pbuf = ww_take(&payload, &plen);
+    if (pbuf) {
+        send_view_event(node_id, key, pbuf, plen);
+        free(pbuf);
+    }
+}
+
+static int32_t node_index(const ViewNode *n)
+{
+    int32_t i;
+    for (i = 0; i < n->prop_count; i++)
+        if (n->props[i].key == KEY_INDEX && n->props[i].tag == WV_I32)
+            return n->props[i].v.i32;
+    return -1;
+}
+
+typedef struct {
+    int32_t overlay;        /* last sheet/modal in tree order */
+    int32_t nav;            /* deepest navigator that can go back */
+    int32_t nav_depth;
+    int32_t nav_index;
+} BackTarget;
+
+/* Walk only what is on screen: a navigator shows just its indexed child. */
+static void back_walk(int32_t id, int depth, BackTarget *t)
+{
+    const ViewNode *n = view_tree_get(id);
+    int32_t i;
+    if (!n || depth > 200)
+        return;
+    if (strcmp(n->kind, "sheet") == 0 || strcmp(n->kind, "modal") == 0)
+        t->overlay = id;
+    if (strcmp(n->kind, "navigator") == 0) {
+        int32_t idx = node_index(n);
+        if (idx > 0 && depth >= t->nav_depth) {
+            t->nav = id;
+            t->nav_depth = depth;
+            t->nav_index = idx;
+        }
+        if (idx < 0)
+            idx = n->nchildren - 1;
+        if (idx >= 0 && idx < n->nchildren)
+            back_walk(n->children[idx], depth + 1, t);
+        return;
+    }
+    for (i = 0; i < n->nchildren; i++)
+        back_walk(n->children[i], depth + 1, t);
+}
+
+/*
+ * Route a hardware back press the way Leyline's MainActivity does:
+ * the top overlay first, then the deepest navigator that can go back,
+ * then the guest's own back handler.  Returns 0 when nobody wants it
+ * and the app should exit.
+ */
+int host_back_pressed(void)
+{
+    BackTarget t;
+    int32_t root;
+
+    memset(&t, 0, sizeof(t));
+    t.nav_depth = -1;
+
+    view_tree_lock();
+    root = view_tree_root();
+    if (root)
+        back_walk(root, 0, &t);
+
+    if (t.overlay) {
+        const ViewNode *o = view_tree_get(t.overlay);
+        if (o && !view_tree_node_bool(o, KEY_PASS_BACK)) {
+            if (view_tree_node_bool(o, KEY_DISMISSIBLE) &&
+                !view_tree_node_bool(o, KEY_BLOCKS_BACK)) {
+                send_empty_view_event(t.overlay, KEY_DISMISS);
+                fprintf(stderr, "[back] dismiss overlay %d\n", (int)t.overlay);
+            } else if (view_tree_node_has_event(o, "back")) {
+                send_empty_view_event(t.overlay, KEY_BACK);
+                fprintf(stderr, "[back] back to overlay %d\n", (int)t.overlay);
+            } else {
+                fprintf(stderr, "[back] overlay %d swallows back\n", (int)t.overlay);
+            }
+            view_tree_unlock();
+            return 1;
+        }
+    }
+    view_tree_unlock();
+
+    if (t.nav) {
+        WireWriter payload;
+        uint8_t *pbuf;
+        size_t plen;
+        ww_init(&payload);
+        ww_object(&payload, 1);
+        ww_u16(&payload, KEY_INDEX);
+        ww_integer(&payload, t.nav_index - 1);
+        pbuf = ww_take(&payload, &plen);
+        if (pbuf) {
+            send_view_event(t.nav, KEY_NAVIGATE, pbuf, plen);
+            free(pbuf);
+        }
+        fprintf(stderr, "[back] navigator %d -> %d\n", (int)t.nav, (int)(t.nav_index - 1));
+        return 1;
+    }
+
+    if (host_appstate_back_handler()) {
+        WireWriter w;
+        uint8_t *frame;
+        size_t frame_len;
+        ww_init(&w);
+        ww_i32(&w, 0);
+        ww_u8(&w, 1);
+        ww_u8(&w, 2);
+        frame = ww_take(&w, &frame_len);
+        if (frame) {
+            host_enqueue_frame(frame, frame_len);
+            free(frame);
+        }
+        fprintf(stderr, "[back] global back\n");
+        return 1;
+    }
+    return 0;
+}
