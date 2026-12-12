@@ -21,6 +21,10 @@ int phx_setting_discord_font(void);
  * default); 0: blurple. */
 int phx_setting_phone_accent(void);
 
+/* How round corners are: 0 less than Discord draws them (the default),
+ * 1 as Discord draws them, 2 more. */
+int phx_setting_rounding(void);
+
 /* The phone's accent colour, ARGB. */
 uint32_t phx_accent_argb(void);
 

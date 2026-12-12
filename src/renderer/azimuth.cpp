@@ -600,15 +600,34 @@ static void apply_text(TextBlock^ tb, const ViewNode *node)
     tb->Opacity = prop_number(node, PROP_OPACITY, &v) ? v : 1.0;
 }
 
+/* ---- How round corners are (a setting) ----
+ * Less, as Discord draws them, or more.  A view drawn as a circle or a
+ * pill (a radius of half its size or beyond) stays one: an avatar with
+ * its corners merely clipped would be neither shape. */
+static double corner(double r, const ViewNode *node)
+{
+    int mode = phx_setting_rounding();
+    if (mode == 1 || !(r > 0)) return r;
+    if (r >= 1000) return r;
+    double w = 0, h = 0;
+    bool sized_w = prop_number(node, PROP_WIDTH, &w) && w > 0;
+    bool sized_h = prop_number(node, PROP_HEIGHT, &h) && h > 0;
+    if (sized_w || sized_h) {
+        double least = sized_w && sized_h ? (w < h ? w : h) : sized_w ? w : h;
+        if (r >= least / 2 - 0.5) return r;
+    }
+    return r * (mode == 0 ? 0.4 : 1.6);
+}
+
 static void apply_view(Border^ border, const ViewNode *node)
 {
     double v;
     CornerRadius cr;
-    double radius = (prop_number(node, RK_RADIUS, &v) && v > 0) ? v : 0;
-    cr.TopLeft     = (prop_number(node, RK_RADIUS_TL, &v) && v > 0) ? v : radius;
-    cr.TopRight    = (prop_number(node, RK_RADIUS_TR, &v) && v > 0) ? v : radius;
-    cr.BottomRight = (prop_number(node, RK_RADIUS_BR, &v) && v > 0) ? v : radius;
-    cr.BottomLeft  = (prop_number(node, RK_RADIUS_BL, &v) && v > 0) ? v : radius;
+    double radius = (prop_number(node, RK_RADIUS, &v) && v > 0) ? corner(v, node) : 0;
+    cr.TopLeft     = (prop_number(node, RK_RADIUS_TL, &v) && v > 0) ? corner(v, node) : radius;
+    cr.TopRight    = (prop_number(node, RK_RADIUS_TR, &v) && v > 0) ? corner(v, node) : radius;
+    cr.BottomRight = (prop_number(node, RK_RADIUS_BR, &v) && v > 0) ? corner(v, node) : radius;
+    cr.BottomLeft  = (prop_number(node, RK_RADIUS_BL, &v) && v > 0) ? corner(v, node) : radius;
     border->CornerRadius = cr;
     border->MinHeight = (prop_number(node, RK_MIN_HEIGHT, &v) && v > 0) ? v : 0;
     border->MinWidth = (prop_number(node, RK_MIN_WIDTH, &v) && v > 0) ? v : 0;
@@ -878,11 +897,11 @@ static void apply_image(Border^ box, const ViewNode *node)
     else box->ClearValue(FrameworkElement::MaxHeightProperty);
 
     CornerRadius cr;
-    double all = (prop_number(node, RK_RADIUS, &v) && v > 0) ? v : 0;
-    cr.TopLeft     = (prop_number(node, RK_RADIUS_TL, &v) && v > 0) ? v : all;
-    cr.TopRight    = (prop_number(node, RK_RADIUS_TR, &v) && v > 0) ? v : all;
-    cr.BottomRight = (prop_number(node, RK_RADIUS_BR, &v) && v > 0) ? v : all;
-    cr.BottomLeft  = (prop_number(node, RK_RADIUS_BL, &v) && v > 0) ? v : all;
+    double all = (prop_number(node, RK_RADIUS, &v) && v > 0) ? corner(v, node) : 0;
+    cr.TopLeft     = (prop_number(node, RK_RADIUS_TL, &v) && v > 0) ? corner(v, node) : all;
+    cr.TopRight    = (prop_number(node, RK_RADIUS_TR, &v) && v > 0) ? corner(v, node) : all;
+    cr.BottomRight = (prop_number(node, RK_RADIUS_BR, &v) && v > 0) ? corner(v, node) : all;
+    cr.BottomLeft  = (prop_number(node, RK_RADIUS_BL, &v) && v > 0) ? corner(v, node) : all;
     box->CornerRadius = cr;
     box->Opacity = prop_number(node, PROP_OPACITY, &v) ? v : 1.0;
 
@@ -1772,7 +1791,7 @@ static void apply_motion(const ViewNode *node, Realized &r)
         }
     }
     if (m_has(m, 9) && border) {
-        double rad = m_val(m, 9);
+        double rad = corner(m_val(m, 9), node);
         CornerRadius cr;
         cr.TopLeft = cr.TopRight = cr.BottomLeft = cr.BottomRight = rad > 0 ? rad : 0;
         border->CornerRadius = cr;

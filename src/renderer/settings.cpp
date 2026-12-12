@@ -22,6 +22,7 @@ extern "C" void host_log(const char *msg);
 
 static volatile LONG s_discord_font = 0;
 static volatile LONG s_phone_accent = 1;
+static volatile LONG s_rounding = 0;
 static uint32_t      s_accent_argb = 0xFF5865F2;
 
 /* Where the choices are kept.  (Earlier builds used "discordFont" and
@@ -29,6 +30,7 @@ static uint32_t      s_accent_argb = 0xFF5865F2;
    phone that only ever ran them starts from the defaults below.) */
 #define KEY_DISCORD_FONT "typeface.discord"
 #define KEY_PHONE_ACCENT "accent.phone"
+#define KEY_ROUNDING     "corners.rounding"
 
 static Page^      s_page;
 static Panel^     s_overlay;
@@ -36,6 +38,7 @@ static UIElement^ s_view;       /* the settings page while it is open */
 
 extern "C" int phx_setting_discord_font(void) { return s_discord_font != 0; }
 extern "C" int phx_setting_phone_accent(void) { return s_phone_accent != 0; }
+extern "C" int phx_setting_rounding(void)     { return (int)s_rounding; }
 extern "C" uint32_t phx_accent_argb(void)     { return s_accent_argb; }
 
 static bool read_flag(String^ key, bool fallback)
@@ -55,6 +58,27 @@ static void write_flag(String^ key, bool value)
 {
     try {
         ApplicationData::Current->LocalSettings->Values->Insert(key, PropertyValue::CreateBoolean(value));
+    } catch (Exception^) {
+    }
+}
+
+static int read_int(String^ key, int fallback)
+{
+    try {
+        auto values = ApplicationData::Current->LocalSettings->Values;
+        if (values->HasKey(key)) {
+            auto boxed = dynamic_cast<IBox<int>^>(values->Lookup(key));
+            if (boxed) return boxed->Value;
+        }
+    } catch (Exception^) {
+    }
+    return fallback;
+}
+
+static void write_int(String^ key, int value)
+{
+    try {
+        ApplicationData::Current->LocalSettings->Values->Insert(key, PropertyValue::CreateInt32(value));
     } catch (Exception^) {
     }
 }
@@ -98,6 +122,39 @@ static void add_toggle(StackPanel^ list, String^ header, String^ detail, bool on
     if (auto mid = theme_brush("PhoneMidBrush")) text->Foreground = mid;
     text->Margin = Thickness(0, -6, 0, 28);
     list->Children->Append(text);
+}
+
+/* A choice of a few, with a line of explanation under it. */
+static void add_choice(StackPanel^ list, String^ header, String^ detail,
+                       const wchar_t *const *options, int count, int chosen, void (*changed)(int))
+{
+    auto box = ref new ComboBox();
+    box->Header = header;
+    for (int i = 0; i < count; i++)
+        box->Items->Append(ref new String(options[i]));
+    box->SelectedIndex = chosen >= 0 && chosen < count ? chosen : 0;
+    box->SelectionChanged += ref new SelectionChangedEventHandler(
+        [changed](Object^ sender, SelectionChangedEventArgs^) {
+            auto b = dynamic_cast<ComboBox^>(sender);
+            if (b && b->SelectedIndex >= 0) changed(b->SelectedIndex);
+        });
+    list->Children->Append(box);
+
+    auto text = ref new TextBlock();
+    text->Text = detail;
+    text->TextWrapping = TextWrapping::Wrap;
+    if (auto st = theme_style("ControlContextualInfoTextBlockStyle")) text->Style = st;
+    if (auto mid = theme_brush("PhoneMidBrush")) text->Foreground = mid;
+    text->Margin = Thickness(0, 0, 0, 28);
+    list->Children->Append(text);
+}
+
+static void set_rounding(int mode)
+{
+    if (mode < 0 || mode > 2) return;
+    InterlockedExchange(&s_rounding, mode);
+    write_int(KEY_ROUNDING, mode);
+    azimuth_restyle();
 }
 
 static void set_discord_font(bool on)
@@ -160,6 +217,10 @@ static void open_view(void)
     add_toggle(list, "Phone accent colour",
                "On, your phone's accent colour takes the place of Discord's blurple on buttons, badges and highlights.",
                s_phone_accent != 0, set_phone_accent);
+    static const wchar_t *const rounding[] = { L"less", L"as Discord draws them", L"more" };
+    add_choice(list, "Rounded corners",
+               "How round the corners of cards, buttons and pictures are. Circles and pills stay as they are.",
+               rounding, 3, (int)s_rounding, set_rounding);
     scroll->Content = list;
     Grid::SetRow(scroll, 1);
     root->Children->Append(scroll);
@@ -215,6 +276,10 @@ extern "C" void phx_settings_attach(void *page, void *overlay)
 
     InterlockedExchange(&s_discord_font, read_flag(KEY_DISCORD_FONT, false) ? 1 : 0);
     InterlockedExchange(&s_phone_accent, read_flag(KEY_PHONE_ACCENT, true) ? 1 : 0);
+    {
+        int mode = read_int(KEY_ROUNDING, 0);
+        InterlockedExchange(&s_rounding, mode >= 0 && mode <= 2 ? mode : 0);
+    }
     if (auto accent = dynamic_cast<SolidColorBrush^>(theme_brush("PhoneAccentBrush"))) {
         Color c = accent->Color;
         s_accent_argb = 0xFF000000u | ((uint32_t)c.R << 16) | ((uint32_t)c.G << 8) | c.B;
