@@ -44,12 +44,15 @@ static jobject appstate_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
     case 78: /* exit */
     case 79: /* hide */
     case 80: /* restart */
+        return NULL;
     case 81: { /* setBackHandler */
         WireArena arena;
         Wv decoded;
         wire_arena_init(&arena, 256);
         if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) == 0) {
-            const Wv *en = wv_obj_get(&decoded, 175); /* enabled */
+            /* the field is numbered 607 in the call's own schema (Leyline
+               modules/c.java), not "enabled" among the view props */
+            const Wv *en = wv_obj_get(&decoded, 607);
             if (en && en->tag == WV_BOOL)
                 s_back_handler = en->v.boolean ? 1 : 0;
         }
