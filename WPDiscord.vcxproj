@@ -87,6 +87,9 @@
     <Image Include="Assets\SmallLogo.scale-100.png" />
     <Image Include="Assets\SmallLogo.scale-140.png" />
     <Image Include="Assets\SmallLogo.scale-240.png" />
+    <Image Include="Assets\Square71x71Logo.scale-100.png" />
+    <Image Include="Assets\Square71x71Logo.scale-140.png" />
+    <Image Include="Assets\Square71x71Logo.scale-240.png" />
     <Image Include="Assets\Logo.scale-100.png" />
     <Image Include="Assets\Logo.scale-140.png" />
     <Image Include="Assets\Logo.scale-240.png" />

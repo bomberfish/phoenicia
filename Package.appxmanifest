@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/2010/manifest"
-         xmlns:m2="http://schemas.microsoft.com/appx/2013/manifest"
+         xmlns:m3="http://schemas.microsoft.com/appx/2014/manifest"
          xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest">
 
   <Identity Name="Phoenicia" Publisher="CN=Developer" Version="1.0.0.0" />
@@ -26,15 +26,16 @@
     <Application Id="App"
                  Executable="$targetnametoken$.exe"
                  EntryPoint="Phoenicia.App">
-      <m2:VisualElements
+      <m3:VisualElements
           DisplayName="Discord"
           Square150x150Logo="Assets\Logo.png"
-          Square30x30Logo="Assets\SmallLogo.png"
+          Square44x44Logo="Assets\SmallLogo.png"
           Description="Discord for Windows Phone"
           ForegroundText="light"
-          BackgroundColor="#5865F2">
-        <m2:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#5865F2" />
-      </m2:VisualElements>
+          BackgroundColor="transparent">
+        <m3:DefaultTile Square71x71Logo="Assets\Square71x71Logo.png" />
+        <m3:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#5865F2" />
+      </m3:VisualElements>
     </Application>
   </Applications>
 
