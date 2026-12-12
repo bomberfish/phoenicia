@@ -3,7 +3,7 @@
  *
  * The page is built in code and shown over the guest's UI, in MainPage's
  * overlay panel: a standard Windows Phone settings page (title, header,
- * switches and a list picker) in the phone's theme.  It opens from the
+ * switches and a slider) in the phone's theme.  It opens from the
  * "Phoenicia Settings" row that Azimuth adds at the top of Discord's own
  * settings screen, and the back button closes it.
  */
@@ -23,7 +23,7 @@ extern "C" void host_log(const char *msg);
 
 static volatile LONG s_discord_font = 0;
 static volatile LONG s_phone_accent = 1;
-static volatile LONG s_rounding = 0;
+static volatile LONG s_rounding = 3;
 static uint32_t      s_accent_argb = 0xFF5865F2;
 
 /* Where the choices are kept.  (Earlier builds used "discordFont" and
@@ -33,7 +33,6 @@ static uint32_t      s_accent_argb = 0xFF5865F2;
 #define KEY_PHONE_ACCENT "accent.phone"
 #define KEY_ROUNDING     "corners.rounding"
 
-static Page^      s_page;
 static Panel^     s_overlay;
 static UIElement^ s_view;       /* the settings page while it is open */
 
@@ -125,34 +124,61 @@ static void add_toggle(StackPanel^ list, String^ header, String^ detail, bool on
     list->Children->Append(text);
 }
 
-/* A choice of a few, with a line of explanation under it. */
-static void add_choice(StackPanel^ list, String^ header, String^ detail,
-                       const wchar_t *const *options, int count, int chosen, void (*changed)(int))
+/* A slider with a few named stops: its header with the current stop's
+   name beside it, the slider, and a line of explanation. */
+static void add_steps(StackPanel^ list, String^ header, String^ detail,
+                      const wchar_t *const *names, int count, int chosen, void (*changed)(int))
 {
-    auto box = ref new ComboBox();
-    box->Header = header;
-    for (int i = 0; i < count; i++)
-        box->Items->Append(ref new String(options[i]));
-    box->SelectedIndex = chosen >= 0 && chosen < count ? chosen : 0;
-    box->SelectionChanged += ref new SelectionChangedEventHandler(
-        [changed](Object^ sender, SelectionChangedEventArgs^) {
-            auto b = dynamic_cast<ComboBox^>(sender);
-            if (b && b->SelectedIndex >= 0) changed(b->SelectedIndex);
+    if (chosen < 0 || chosen >= count) chosen = 0;
+
+    auto head = ref new Grid();
+    auto title = ref new TextBlock();
+    title->Text = header;
+    if (auto st = theme_style("ControlHeaderTextBlockStyle")) title->Style = st;
+    auto current = ref new TextBlock();
+    current->Text = ref new String(names[chosen]);
+    if (auto st = theme_style("ControlHeaderTextBlockStyle")) current->Style = st;
+    if (auto accent = theme_brush("PhoneAccentBrush")) current->Foreground = accent;
+    current->HorizontalAlignment = HorizontalAlignment::Right;
+    head->Children->Append(title);
+    head->Children->Append(current);
+    list->Children->Append(head);
+
+    auto slider = ref new Slider();
+    slider->Minimum = 0;
+    slider->Maximum = count - 1;
+    slider->StepFrequency = 1;
+    slider->SnapsTo = Primitives::SliderSnapsTo::StepValues;
+    slider->TickFrequency = 1;
+    slider->TickPlacement = Primitives::TickPlacement::Outside;
+    slider->IsThumbToolTipEnabled = false;
+    slider->Value = chosen;
+    slider->ValueChanged += ref new Primitives::RangeBaseValueChangedEventHandler(
+        [names, count, current, changed](Object^, Primitives::RangeBaseValueChangedEventArgs^ e) {
+            int stop = (int)(e->NewValue + 0.5);
+            if (stop < 0 || stop >= count) return;
+            current->Text = ref new String(names[stop]);
+            changed(stop);
         });
-    list->Children->Append(box);
+    list->Children->Append(slider);
 
     auto text = ref new TextBlock();
     text->Text = detail;
     text->TextWrapping = TextWrapping::Wrap;
     if (auto st = theme_style("ControlContextualInfoTextBlockStyle")) text->Style = st;
     if (auto mid = theme_brush("PhoneMidBrush")) text->Foreground = mid;
-    text->Margin = Thickness(0, 0, 0, 28);
+    text->Margin = Thickness(0, -6, 0, 28);
     list->Children->Append(text);
 }
 
-static void set_rounding(int mode)
+/* The slider goes from square to round; the stored values are older
+   than "none", which is why it is 3. */
+static const int s_rounding_order[] = { 3, 0, 1, 2 };
+
+static void set_rounding(int choice)
 {
-    if (mode < 0 || mode > 2) return;
+    if (choice < 0 || choice > 3) return;
+    int mode = s_rounding_order[choice];
     InterlockedExchange(&s_rounding, mode);
     write_int(KEY_ROUNDING, mode);
     azimuth_restyle();
@@ -212,10 +238,13 @@ static void open_view(void)
     add_toggle(list, "Phone accent colour",
                "On, your phone's accent colour takes the place of Discord's blurple on buttons, badges and highlights.",
                s_phone_accent != 0, set_phone_accent);
-    static const wchar_t *const rounding[] = { L"less", L"as Discord draws them", L"more" };
-    add_choice(list, "Rounded corners",
-               "How round the corners of cards, buttons and pictures are. Circles and pills stay as they are.",
-               rounding, 3, (int)s_rounding, set_rounding);
+    static const wchar_t *const rounding[] = { L"none", L"less", L"as Discord draws them", L"more" };
+    int chosen = 0;
+    for (int i = 0; i < 4; i++)
+        if (s_rounding_order[i] == (int)s_rounding) chosen = i;
+    add_steps(list, "Rounded corners",
+               "How round the corners of cards, buttons and pictures are. With less or more, circles and pills stay as they are; with none, everything is square.",
+               rounding, 4, chosen, set_rounding);
     scroll->Content = list;
     Grid::SetRow(scroll, 1);
     root->Children->Append(scroll);
@@ -270,8 +299,8 @@ extern "C" void phx_settings_attach(void *page, void *overlay)
     InterlockedExchange(&s_discord_font, read_flag(KEY_DISCORD_FONT, false) ? 1 : 0);
     InterlockedExchange(&s_phone_accent, read_flag(KEY_PHONE_ACCENT, true) ? 1 : 0);
     {
-        int mode = read_int(KEY_ROUNDING, 0);
-        InterlockedExchange(&s_rounding, mode >= 0 && mode <= 2 ? mode : 0);
+        int mode = read_int(KEY_ROUNDING, 3);
+        InterlockedExchange(&s_rounding, mode >= 0 && mode <= 3 ? mode : 3);
     }
     if (auto accent = dynamic_cast<SolidColorBrush^>(theme_brush("PhoneAccentBrush"))) {
         Color c = accent->Color;

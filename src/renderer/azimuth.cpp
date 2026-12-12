@@ -605,12 +605,14 @@ static void apply_text(TextBlock^ tb, const ViewNode *node)
 }
 
 /* ---- How round corners are (a setting) ----
- * Less, as Discord draws them, or more.  A view drawn as a circle or a
- * pill (a radius of half its size or beyond) stays one: an avatar with
- * its corners merely clipped would be neither shape. */
+ * None at all, less, as Discord draws them, or more.  With less or more,
+ * a view drawn as a circle or a pill (a radius of half its size or
+ * beyond) stays one: an avatar with its corners merely clipped would be
+ * neither shape.  With none, everything is square. */
 static double corner(double r, const ViewNode *node)
 {
     int mode = phx_setting_rounding();
+    if (mode == 3) return 0;                /* none: everything square */
     if (mode == 1 || !(r > 0)) return r;
     if (r >= 1000) return r;
     double w = 0, h = 0;
