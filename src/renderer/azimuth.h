@@ -38,6 +38,12 @@ void azimuth_update(void);
 void azimuth_motion_update(void);
 
 /*
+ * A setting that changes the look (typeface, accent colour) was changed:
+ * re-apply every element's props. Any thread.
+ */
+void azimuth_restyle(void);
+
+/*
  * Tear down Azimuth and release all elements.
  */
 void azimuth_shutdown(void);

@@ -20,6 +20,7 @@
 #include "host_motion.h"
 #include "viewkind_map.h"
 #include "apk_assets.h"
+#include "settings.h"
 
 #include <collection.h>
 #include <string>
@@ -64,8 +65,68 @@ static std::string to_utf8(String^ ps)
     return out;
 }
 
+/* ---- The phone's accent in place of blurple (a setting) ----
+ * Discord's brand colour comes in a family: #5865F2 itself, darker when
+ * pressed, lighter on dark surfaces.  A colour of that hue is given the
+ * accent's hue and saturation and keeps its distance in lightness from
+ * the brand colour, so the whole family follows the accent. */
+static void rgb_to_hsl(uint32_t rgb, double *h, double *s, double *l)
+{
+    double r = ((rgb >> 16) & 0xFF) / 255.0, g = ((rgb >> 8) & 0xFF) / 255.0, b = (rgb & 0xFF) / 255.0;
+    double mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    double mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    double d = mx - mn;
+    *l = (mx + mn) / 2;
+    *h = 0;
+    *s = 0;
+    if (d <= 0) return;
+    *s = *l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
+    if (mx == r) *h = (g - b) / d + (g < b ? 6 : 0);
+    else if (mx == g) *h = (b - r) / d + 2;
+    else *h = (r - g) / d + 4;
+    *h *= 60;
+}
+
+static double hue_part(double p, double q, double t)
+{
+    if (t < 0) t += 1;
+    if (t > 1) t -= 1;
+    if (t < 1.0 / 6) return p + (q - p) * 6 * t;
+    if (t < 1.0 / 2) return q;
+    if (t < 2.0 / 3) return p + (q - p) * (2.0 / 3 - t) * 6;
+    return p;
+}
+
+static uint32_t hsl_to_rgb(double h, double s, double l)
+{
+    double r = l, g = l, b = l;
+    if (s > 0) {
+        double q = l < 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
+        r = hue_part(p, q, h / 360 + 1.0 / 3);
+        g = hue_part(p, q, h / 360);
+        b = hue_part(p, q, h / 360 - 1.0 / 3);
+    }
+    return ((uint32_t)(r * 255 + 0.5) << 16) | ((uint32_t)(g * 255 + 0.5) << 8) | (uint32_t)(b * 255 + 0.5);
+}
+
+static uint32_t themed(uint32_t argb)
+{
+    if (!phx_setting_phone_accent()) return argb;
+    double h, s, l, ah, as, al;
+    rgb_to_hsl(argb, &h, &s, &l);
+    /* the brand colour is hue 235, saturation 0.86, lightness 0.65 */
+    if (h < 227 || h > 243 || s < 0.4 || l < 0.25 || l > 0.9) return argb;
+    rgb_to_hsl(phx_accent_argb(), &ah, &as, &al);
+    double ns = as * (s / 0.86), nl = al + (l - 0.65);
+    if (ns > 1) ns = 1;
+    if (nl < 0.08) nl = 0.08;
+    if (nl > 0.92) nl = 0.92;
+    return (argb & 0xFF000000u) | hsl_to_rgb(ah, ns, nl);
+}
+
 static SolidColorBrush^ brush_argb(uint32_t argb)
 {
+    argb = themed(argb);
     Color c;
     c.A = (argb >> 24) & 0xFF;
     c.R = (argb >> 16) & 0xFF;
@@ -353,8 +414,8 @@ static uint32_t spans_hash(const VtProp *p, bool caps)
  * weight and slant.  Each FontFamily names one file, so the weight is
  * chosen by choosing the file, and the text is then set at normal weight:
  * asking a single-face family for bold would have it emboldened by
- * machine.  Null when the store has no fonts (the phone's own face is
- * used, with real weights).
+ * machine.  Null when the setting is off or the store has no fonts (the
+ * phone's own face is used, with real weights).
  *
  * XAML on 8.1 loads fonts from ms-appdata:///local, /roaming and /temp
  * only, and the store is in LocalCacheFolder, which has no such address
@@ -388,6 +449,7 @@ static bool copy_font(const char *from, const char *to)
 static FontFamily^ gg_family(const char *file, const char *family)
 {
     static std::map<std::string, FontFamily^> s_fonts;
+    if (!phx_setting_discord_font()) return nullptr;
     auto hit = s_fonts.find(file);
     if (hit != s_fonts.end()) return hit->second;
     FontFamily^ ff = nullptr;
@@ -752,6 +814,7 @@ static bool apply_res_image(Border^ box, const ViewNode *node, const char *src,
         else if (p->tag == WV_I64) { tint = (uint32_t)p->v.i64; has_tint = true; }
         break;
     }
+    if (has_tint) tint = themed(tint);
 
     char tail[24];
     _snprintf(tail, sizeof(tail), has_tint ? "|%08x" : "|", (unsigned)tint);
@@ -2681,6 +2744,23 @@ extern "C" void azimuth_motion_update(void)
         }));
 }
 
+/* A setting that changes how things look was changed: every element takes
+   its props again (the elements themselves stay). */
+extern "C" void azimuth_restyle(void)
+{
+    if (!s_root_panel) return;
+    s_root_panel->Dispatcher->RunAsync(
+        Windows::UI::Core::CoreDispatcherPriority::Normal,
+        ref new Windows::UI::Core::DispatchedHandler([]() {
+            for (auto it = s_nodes.begin(); it != s_nodes.end(); ++it) {
+                it->second.props_rev = 0;
+                /* spans and drawables are skipped when unchanged: forget what they show */
+                if (auto fe = dynamic_cast<FrameworkElement^>(it->second.el)) fe->Tag = nullptr;
+            }
+            do_render();
+        }));
+}
+
 extern "C" void azimuth_shutdown(void)
 {
     if (s_root_panel) {
@@ -2701,6 +2781,7 @@ extern "C" void azimuth_shutdown(void)
 void azimuth_init(void *root_panel)   { (void)root_panel; }
 void azimuth_update(void)             { }
 void azimuth_motion_update(void)      { }
+void azimuth_restyle(void)            { }
 void azimuth_shutdown(void)           { }
 
 #endif /* _WIN32 */

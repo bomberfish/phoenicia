@@ -2,6 +2,7 @@
 #include "MainPage.xaml.h"
 #include "azimuth.h"
 #include "host_input_events.h"
+#include "settings.h"
 
 using namespace Phoenicia;
 using namespace Windows::UI::Core;
@@ -19,13 +20,15 @@ void MainPage::OnPageLoaded(Object^ sender, RoutedEventArgs^ e)
 {
     if (m_initialized) return;
 
+    phx_settings_attach(reinterpret_cast<void *>(this), reinterpret_cast<void *>(OverlayPanel));
     azimuth_init(reinterpret_cast<void *>(RootPanel));
 
     /* Leaving Handled false lets the system close the app. */
     Windows::Phone::UI::Input::HardwareButtons::BackPressed +=
         ref new Windows::Foundation::EventHandler<Windows::Phone::UI::Input::BackPressedEventArgs^>(
             [](Object^, Windows::Phone::UI::Input::BackPressedEventArgs^ args) {
-                if (host_back_pressed())
+                /* the settings page first, then whatever Discord has open */
+                if (phx_settings_back() || host_back_pressed())
                     args->Handled = true;
             });
     m_initialized = true;

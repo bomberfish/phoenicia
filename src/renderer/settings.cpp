@@ -1,0 +1,233 @@
+/*
+ * settings.cpp — Phoenicia's own settings and the page that shows them.
+ *
+ * The page is built in code and shown over the guest's UI, in MainPage's
+ * overlay panel: a standard Windows Phone settings page (title, header, a
+ * list of toggle switches) on black.  It opens from the app bar, which
+ * stays minimised to its ellipsis while Discord is on screen.
+ */
+#include "pch.h"
+#include "settings.h"
+#include "azimuth.h"
+
+using namespace Platform;
+using namespace Windows::Foundation;
+using namespace Windows::Storage;
+using namespace Windows::UI;
+using namespace Windows::UI::Xaml;
+using namespace Windows::UI::Xaml::Controls;
+using namespace Windows::UI::Xaml::Media;
+
+extern "C" void host_log(const char *msg);
+
+static volatile LONG s_discord_font = 1;
+static volatile LONG s_phone_accent = 0;
+static uint32_t      s_accent_argb = 0xFF5865F2;
+
+static Page^      s_page;
+static Panel^     s_overlay;
+static UIElement^ s_view;       /* the settings page while it is open */
+
+extern "C" int phx_setting_discord_font(void) { return s_discord_font != 0; }
+extern "C" int phx_setting_phone_accent(void) { return s_phone_accent != 0; }
+extern "C" uint32_t phx_accent_argb(void)     { return s_accent_argb; }
+
+static bool read_flag(String^ key, bool fallback)
+{
+    try {
+        auto values = ApplicationData::Current->LocalSettings->Values;
+        if (values->HasKey(key)) {
+            auto boxed = dynamic_cast<IBox<bool>^>(values->Lookup(key));
+            if (boxed) return boxed->Value;
+        }
+    } catch (Exception^) {
+    }
+    return fallback;
+}
+
+static void write_flag(String^ key, bool value)
+{
+    try {
+        ApplicationData::Current->LocalSettings->Values->Insert(key, PropertyValue::CreateBoolean(value));
+    } catch (Exception^) {
+    }
+}
+
+static Style^ theme_style(String^ key)
+{
+    try {
+        return dynamic_cast<Style^>(Application::Current->Resources->Lookup(key));
+    } catch (Exception^) {
+        return nullptr;
+    }
+}
+
+static Brush^ theme_brush(String^ key)
+{
+    try {
+        return dynamic_cast<Brush^>(Application::Current->Resources->Lookup(key));
+    } catch (Exception^) {
+        return nullptr;
+    }
+}
+
+/* A toggle switch with a line of explanation under it. */
+static void add_toggle(StackPanel^ list, String^ header, String^ detail, bool on,
+                       void (*changed)(bool))
+{
+    auto toggle = ref new ToggleSwitch();
+    toggle->Header = header;
+    toggle->IsOn = on;
+    toggle->Toggled += ref new RoutedEventHandler(
+        [changed](Object^ sender, RoutedEventArgs^) {
+            auto t = dynamic_cast<ToggleSwitch^>(sender);
+            if (t) changed(t->IsOn);
+        });
+    list->Children->Append(toggle);
+
+    auto text = ref new TextBlock();
+    text->Text = detail;
+    text->TextWrapping = TextWrapping::Wrap;
+    if (auto st = theme_style("ControlContextualInfoTextBlockStyle")) text->Style = st;
+    if (auto mid = theme_brush("PhoneMidBrush")) text->Foreground = mid;
+    text->Margin = Thickness(0, -6, 0, 28);
+    list->Children->Append(text);
+}
+
+static void set_discord_font(bool on)
+{
+    InterlockedExchange(&s_discord_font, on ? 1 : 0);
+    write_flag("discordFont", on);
+    azimuth_restyle();
+}
+
+static void set_phone_accent(bool on)
+{
+    InterlockedExchange(&s_phone_accent, on ? 1 : 0);
+    write_flag("phoneAccent", on);
+    azimuth_restyle();
+}
+
+static void show_bar(bool show)
+{
+    if (s_page && s_page->BottomAppBar)
+        s_page->BottomAppBar->Visibility = show ? Visibility::Visible : Visibility::Collapsed;
+}
+
+static void open_view(void)
+{
+    if (s_view || !s_overlay) return;
+
+    auto root = ref new Grid();
+    root->RequestedTheme = ElementTheme::Dark;
+    root->Background = ref new SolidColorBrush(Colors::Black);
+    auto r0 = ref new RowDefinition();
+    r0->Height = GridLength(1, GridUnitType::Auto);
+    auto r1 = ref new RowDefinition();
+    r1->Height = GridLength(1, GridUnitType::Star);
+    root->RowDefinitions->Append(r0);
+    root->RowDefinitions->Append(r1);
+
+    /* the standard page header */
+    auto head = ref new StackPanel();
+    head->Margin = Thickness(19, 0, 0, 0);
+    auto title = ref new TextBlock();
+    title->Text = "PHOENICIA";
+    if (auto st = theme_style("TitleTextBlockStyle")) title->Style = st;
+    title->Margin = Thickness(0, 12, 0, 0);
+    auto header = ref new TextBlock();
+    header->Text = "settings";
+    if (auto st = theme_style("HeaderTextBlockStyle")) header->Style = st;
+    header->Margin = Thickness(0, -6.5, 0, 26.5);
+    head->Children->Append(title);
+    head->Children->Append(header);
+    Grid::SetRow(head, 0);
+    root->Children->Append(head);
+
+    auto scroll = ref new ScrollViewer();
+    scroll->VerticalScrollBarVisibility = ScrollBarVisibility::Auto;
+    auto list = ref new StackPanel();
+    list->Margin = Thickness(19, 0, 19, 24);
+    add_toggle(list, "Discord typeface",
+               "On, text is set in gg sans, as in Discord's own apps. Off, in Segoe WP, like the rest of the phone.",
+               s_discord_font != 0, set_discord_font);
+    add_toggle(list, "Phone accent colour",
+               "On, your phone's accent colour takes the place of Discord's blurple on buttons, badges and highlights.",
+               s_phone_accent != 0, set_phone_accent);
+    scroll->Content = list;
+    Grid::SetRow(scroll, 1);
+    root->Children->Append(scroll);
+
+    s_overlay->Children->Append(root);
+    s_view = root;
+    show_bar(false);
+}
+
+extern "C" void phx_settings_set(int discord_font, int phone_accent)
+{
+    if (!s_overlay) return;
+    s_overlay->Dispatcher->RunAsync(
+        Windows::UI::Core::CoreDispatcherPriority::Normal,
+        ref new Windows::UI::Core::DispatchedHandler([discord_font, phone_accent]() {
+            InterlockedExchange(&s_discord_font, discord_font ? 1 : 0);
+            InterlockedExchange(&s_phone_accent, phone_accent ? 1 : 0);
+            write_flag("discordFont", discord_font != 0);
+            write_flag("phoneAccent", phone_accent != 0);
+            azimuth_restyle();
+        }));
+}
+
+extern "C" void phx_settings_open(void)
+{
+    if (!s_overlay) return;
+    if (s_overlay->Dispatcher->HasThreadAccess) {
+        open_view();
+        return;
+    }
+    s_overlay->Dispatcher->RunAsync(
+        Windows::UI::Core::CoreDispatcherPriority::Normal,
+        ref new Windows::UI::Core::DispatchedHandler([]() {
+            try { open_view(); } catch (...) { host_log("[settings] could not open"); }
+        }));
+}
+
+extern "C" int phx_settings_back(void)
+{
+    if (!s_view) return 0;
+    unsigned int idx = 0;
+    if (s_overlay && s_overlay->Children->IndexOf(s_view, &idx))
+        s_overlay->Children->RemoveAt(idx);
+    s_view = nullptr;
+    show_bar(true);
+    return 1;
+}
+
+extern "C" void phx_settings_attach(void *page, void *overlay)
+{
+    s_page = reinterpret_cast<Page^>(page);
+    s_overlay = reinterpret_cast<Panel^>(overlay);
+
+    InterlockedExchange(&s_discord_font, read_flag("discordFont", true) ? 1 : 0);
+    InterlockedExchange(&s_phone_accent, read_flag("phoneAccent", false) ? 1 : 0);
+    if (auto accent = dynamic_cast<SolidColorBrush^>(theme_brush("PhoneAccentBrush"))) {
+        Color c = accent->Color;
+        s_accent_argb = 0xFF000000u | ((uint32_t)c.R << 16) | ((uint32_t)c.G << 8) | c.B;
+    }
+
+    /* the app bar: only its ellipsis shows until it is pulled up */
+    try {
+        auto bar = ref new CommandBar();
+        bar->ClosedDisplayMode = AppBarClosedDisplayMode::Minimal;
+        bar->RequestedTheme = ElementTheme::Dark;
+        bar->Background = ref new SolidColorBrush(Colors::Black);
+        auto item = ref new AppBarButton();
+        item->Label = "settings";
+        item->Click += ref new RoutedEventHandler([](Object^, RoutedEventArgs^) {
+            try { open_view(); } catch (...) { host_log("[settings] could not open"); }
+        });
+        bar->SecondaryCommands->Append(item);
+        s_page->BottomAppBar = bar;
+    } catch (...) {
+        host_log("[settings] no app bar");
+    }
+}

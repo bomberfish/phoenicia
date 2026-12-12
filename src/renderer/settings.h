@@ -1,0 +1,44 @@
+/*
+ * settings.h — Phoenicia's own settings (not Discord's).
+ *
+ * Kept in the app's LocalSettings and shown on a page of their own, which
+ * opens from the "settings" entry of the app bar's menu.
+ */
+#ifndef PHOENICIA_SETTINGS_H
+#define PHOENICIA_SETTINGS_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* 1: text is set in Discord's typeface, gg sans (the default);
+ * 0: in the phone's own, Segoe WP. */
+int phx_setting_discord_font(void);
+
+/* 1: the phone's accent colour stands in for Discord's blurple;
+ * 0: blurple (the default). */
+int phx_setting_phone_accent(void);
+
+/* The phone's accent colour, ARGB. */
+uint32_t phx_accent_argb(void);
+
+/* Read the settings and put the app bar on the page.  page is the Page^,
+ * overlay the Panel^ the settings view is shown in.  UI thread. */
+void phx_settings_attach(void *page, void *overlay);
+
+/* Change the two settings (as the switches on the page do).  Any thread. */
+void phx_settings_set(int discord_font, int phone_accent);
+
+/* Open the settings view.  Any thread. */
+void phx_settings_open(void);
+
+/* The back button: closes the settings view if it is open (returns 1). */
+int phx_settings_back(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* PHOENICIA_SETTINGS_H */

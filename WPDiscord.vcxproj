@@ -357,6 +357,7 @@
     <ClCompile Include="src\renderer\xaml_bridge.cpp" />
     <ClCompile Include="src\renderer\azimuth.cpp" />
     <ClCompile Include="src\renderer\MainPage.xaml.cpp" />
+    <ClCompile Include="src\renderer\settings.cpp" />
     <ClCompile Include="src\renderer\viewkinds\vk_view.cpp" />
     <ClCompile Include="src\renderer\viewkinds\vk_text.cpp" />
     <ClCompile Include="src\renderer\viewkinds\vk_stack.cpp" />
@@ -381,6 +382,7 @@
     <ClInclude Include="src\renderer\xaml_bridge.h" />
     <ClInclude Include="src\renderer\azimuth.h" />
     <ClInclude Include="src\renderer\MainPage.xaml.h" />
+    <ClInclude Include="src\renderer\settings.h" />
     <Page Include="src\renderer\MainPage.xaml">
       <SubType>Designer</SubType>
     </Page>
