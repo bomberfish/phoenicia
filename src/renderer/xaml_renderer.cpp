@@ -22,6 +22,7 @@
 #include <collection.h>
 #include <string>
 #include <map>
+#include <memory>
 #include <vector>
 
 using namespace Windows::UI;
@@ -1194,6 +1195,104 @@ static void st_start(void)
 }
 #endif /* XAML_SELFTEST */
 
+/* ---- Snapshots (diagnostic) ----
+ * Every 20 s for the first two minutes: a screenshot (snap_N.bmp) and a
+ * view tree dump (tree_N.txt) in LocalFolder, to see what is on screen. */
+/* #define XAML_SNAPSHOTS 1 */
+#ifdef XAML_SNAPSHOTS
+static std::string local_path(const char *name)
+{
+    std::string p = to_utf8(Windows::Storage::ApplicationData::Current->LocalFolder->Path);
+    p += "\\";
+    p += name;
+    return p;
+}
+
+static void put_le(uint8_t *p, uint32_t v, int n)
+{
+    for (int i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static void write_bmp(const char *path, const uint8_t *px, int w, int h)
+{
+    uint8_t hdr[54];
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'B'; hdr[1] = 'M';
+    put_le(hdr + 2, 54 + (uint32_t)w * h * 4, 4);
+    put_le(hdr + 10, 54, 4);
+    put_le(hdr + 14, 40, 4);
+    put_le(hdr + 18, (uint32_t)w, 4);
+    put_le(hdr + 22, (uint32_t)(-h), 4);       /* top-down */
+    put_le(hdr + 26, 1, 2);
+    put_le(hdr + 28, 32, 2);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(hdr, 1, sizeof(hdr), f);
+    fwrite(px, 1, (size_t)w * h * 4, f);
+    fclose(f);
+}
+
+static void snapshot(int n)
+{
+    char name[64];
+    _snprintf(name, sizeof(name), "tree_%02d.txt", n);
+    name[sizeof(name) - 1] = 0;
+    FILE *f = fopen(local_path(name).c_str(), "w");
+    if (f) {
+        view_tree_lock();
+        fprintf(f, "renderer root=%d elements=%u\n", (int)s_root_id, (unsigned)s_nodes.size());
+        view_tree_dump(f);
+        view_tree_unlock();
+        fclose(f);
+    }
+
+    auto content = dynamic_cast<UIElement^>(Window::Current->Content);
+    if (!content) return;
+    auto rtb = ref new Imaging::RenderTargetBitmap();
+    concurrency::create_task(rtb->RenderAsync(content, 384, 640)).then([rtb]() {
+        return rtb->GetPixelsAsync();
+    }).then([rtb, n](concurrency::task<Windows::Storage::Streams::IBuffer^> t) {
+        try {
+            auto buf = t.get();
+            auto reader = Windows::Storage::Streams::DataReader::FromBuffer(buf);
+            std::vector<uint8_t> px(buf->Length);
+            if (px.empty()) return;
+            reader->ReadBytes(ArrayReference<uint8_t>(px.data(), (unsigned)px.size()));
+            char bname[64];
+            _snprintf(bname, sizeof(bname), "snap_%02d.bmp", n);
+            bname[sizeof(bname) - 1] = 0;
+            write_bmp(local_path(bname).c_str(), px.data(), rtb->PixelWidth, rtb->PixelHeight);
+            char lb[96];
+            _snprintf(lb, sizeof(lb), "[xaml] snapshot %d: %dx%d", n, rtb->PixelWidth, rtb->PixelHeight);
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+        } catch (...) {
+            host_log("[xaml] snapshot failed");
+        }
+    });
+}
+
+static void snapshots_start(void)
+{
+    static bool started = false;
+    if (started) return;
+    started = true;
+    host_log("[xaml] snapshots on");
+    auto timer = ref new DispatcherTimer();
+    Windows::Foundation::TimeSpan ts;
+    ts.Duration = 200000000;    /* 20 s */
+    timer->Interval = ts;
+    auto count = std::make_shared<int>(0);
+    timer->Tick += ref new Windows::Foundation::EventHandler<Object^>(
+        [timer, count](Object^, Object^) {
+            int n = ++*count;
+            if (n >= 6) timer->Stop();
+            try { snapshot(n); } catch (...) { host_log("[xaml] snapshot threw"); }
+        });
+    timer->Start();
+}
+#endif /* XAML_SNAPSHOTS */
+
 /* ---- Public API ---- */
 
 extern "C" void xaml_renderer_init(void *root_panel)
@@ -1336,6 +1435,9 @@ static void do_render(void)
             }
 #ifdef XAML_SELFTEST
             if (have_tree) st_start();
+#endif
+#ifdef XAML_SNAPSHOTS
+            if (have_tree) snapshots_start();
 #endif
             int32_t focus_id = view_tree_take_focus_request();
             if (focus_id) focus_node(focus_id, 5);
