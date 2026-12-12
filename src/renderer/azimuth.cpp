@@ -129,6 +129,10 @@ static SolidColorBrush^ color_from_prop(const VtProp *p)
 #define RK_TRANSITION     533
 #define RK_TINT           522
 #define RK_HIDDEN         236
+#define RK_PLACEHOLDER_COLOR 355
+#define RK_KEYBOARD       263
+#define RK_CHAT_INPUT     912
+#define RK_AUTO_CORRECT   80
 #define RK_PRESS_FEEDBACK 376
 #define RK_CLIP           123
 #define RK_TRANSLATE_X    535
@@ -798,6 +802,44 @@ static void apply_input(Control^ ctl, const ViewNode *node, bool fresh)
     if (pb && String::CompareOrdinal(pb->PlaceholderText, ph) != 0) pb->PlaceholderText = ph;
     if (tb && String::CompareOrdinal(tb->PlaceholderText, ph) != 0) tb->PlaceholderText = ph;
 
+    if (tb) {
+        double v;
+        if (SolidColorBrush^ fg = prop_brush(node, PROP_COLOR)) tb->Foreground = fg;
+        if (SolidColorBrush^ hint = prop_brush(node, RK_PLACEHOLDER_COLOR)) tb->BorderBrush = hint;
+        tb->FontSize = (prop_number(node, PROP_FONT_SIZE, &v) && v > 0) ? v : 16;
+        tb->Padding = get_thickness(node, PROP_PADDING);
+        bool multiline = view_tree_node_bool(node, PROP_MULTILINE) != 0;
+        if (tb->AcceptsReturn != multiline) {
+            tb->AcceptsReturn = multiline;
+            tb->TextWrapping = multiline ? TextWrapping::Wrap : TextWrapping::NoWrap;
+        }
+        /* The keyboard: an e-mail one where the guest asks for it, the chat
+           one (word flow, emoji) for message boxes, else the plain one.
+           Only set when it changes: setting it takes the keyboard down. */
+        const char *kb = view_tree_node_str(node, RK_KEYBOARD);
+        InputScopeNameValue want_scope = InputScopeNameValue::Default;
+        if (kb && strstr(kb, "email")) want_scope = InputScopeNameValue::EmailSmtpAddress;
+        else if (kb && (strstr(kb, "number") || strstr(kb, "numeric"))) want_scope = InputScopeNameValue::Number;
+        else if (kb && strstr(kb, "url")) want_scope = InputScopeNameValue::Url;
+        else if (multiline || view_tree_node_bool(node, RK_CHAT_INPUT)) want_scope = InputScopeNameValue::Chat;
+        /* word flow and autocorrect only in message boxes, unless the guest
+           says otherwise: never by default on a field that may hold a login */
+        bool plain = want_scope != InputScopeNameValue::Chat;
+        for (int32_t i = 0; i < node->prop_count; i++)
+            if (node->props[i].key == RK_AUTO_CORRECT && node->props[i].tag == WV_BOOL)
+                plain = !node->props[i].v.boolean;
+        InputScope^ have = tb->InputScope;
+        if (!have || have->Names->Size != 1 || have->Names->GetAt(0)->NameValue != want_scope) {
+            auto scope = ref new InputScope();
+            auto name = ref new InputScopeName();
+            name->NameValue = want_scope;
+            scope->Names->Append(name);
+            tb->InputScope = scope;
+            tb->IsSpellCheckEnabled = !plain;
+            tb->IsTextPredictionEnabled = !plain;
+        }
+    }
+
     const char *want = forced_text(node);
     if (!want && fresh) want = view_tree_node_str(node, PROP_VALUE);
     if (!want) return;
@@ -830,6 +872,59 @@ static void input_changed(int32_t nid, String^ text)
     host_input_text_change(nid, u.c_str(), u.size());
 }
 
+/* The phone's own TextBox is a white box with a border that turns its
+   background white again when focused.  The guest draws the field itself
+   (the composer's rounded card) and wants only the text: this template is
+   the phone's without the chrome.  The placeholder takes its colour from
+   BorderBrush, which nothing else uses here, and stays while the box is
+   focused and empty, as an Android hint does. */
+static Style^ input_style(void)
+{
+    static Style^ s_style;
+    if (s_style) return s_style;
+    try {
+        s_style = safe_cast<Style^>(Windows::UI::Xaml::Markup::XamlReader::Load(
+            L"<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'"
+            L"       xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='TextBox'>"
+            L"  <Setter Property='MinWidth' Value='0'/>"
+            L"  <Setter Property='MinHeight' Value='0'/>"
+            L"  <Setter Property='Margin' Value='0'/>"
+            L"  <Setter Property='Padding' Value='0'/>"
+            L"  <Setter Property='BorderThickness' Value='0'/>"
+            L"  <Setter Property='Background' Value='Transparent'/>"
+            L"  <Setter Property='Foreground' Value='White'/>"
+            L"  <Setter Property='BorderBrush' Value='#FF818491'/>"
+            L"  <Setter Property='Template'><Setter.Value>"
+            L"    <ControlTemplate TargetType='TextBox'>"
+            L"      <Grid Background='{TemplateBinding Background}'>"
+            L"        <VisualStateManager.VisualStateGroups>"
+            L"          <VisualStateGroup x:Name='CommonStates'>"
+            L"            <VisualState x:Name='Disabled'/>"
+            L"            <VisualState x:Name='Normal'/>"
+            L"            <VisualState x:Name='Focused'/>"
+            L"          </VisualStateGroup>"
+            L"        </VisualStateManager.VisualStateGroups>"
+            L"        <ScrollViewer x:Name='ContentElement' MinHeight='0'"
+            L"            HorizontalScrollMode='{TemplateBinding ScrollViewer.HorizontalScrollMode}'"
+            L"            HorizontalScrollBarVisibility='{TemplateBinding ScrollViewer.HorizontalScrollBarVisibility}'"
+            L"            VerticalScrollMode='{TemplateBinding ScrollViewer.VerticalScrollMode}'"
+            L"            VerticalScrollBarVisibility='{TemplateBinding ScrollViewer.VerticalScrollBarVisibility}'"
+            L"            IsDeferredScrollingEnabled='False' Padding='{TemplateBinding Padding}'"
+            L"            IsTabStop='False' ZoomMode='Disabled'/>"
+            L"        <ContentControl x:Name='PlaceholderTextContentPresenter' IsHitTestVisible='False'"
+            L"            Foreground='{TemplateBinding BorderBrush}' FontSize='{TemplateBinding FontSize}'"
+            L"            Padding='{TemplateBinding Padding}' IsTabStop='False'"
+            L"            Content='{TemplateBinding PlaceholderText}'/>"
+            L"      </Grid>"
+            L"    </ControlTemplate>"
+            L"  </Setter.Value></Setter>"
+            L"</Style>"));
+    } catch (...) {
+        host_log("[azimuth] input style did not load; inputs keep the phone's look");
+    }
+    return s_style;
+}
+
 static Control^ create_input(int32_t nid, bool secure)
 {
     Control^ ctl;
@@ -843,14 +938,7 @@ static Control^ create_input(int32_t nid, bool secure)
         ctl = pb;
     } else {
         auto tb = ref new TextBox();
-        /* e-mail style keyboard, no autocorrect on credentials */
-        auto scope = ref new InputScope();
-        auto name = ref new InputScopeName();
-        name->NameValue = InputScopeNameValue::EmailSmtpAddress;
-        scope->Names->Append(name);
-        tb->InputScope = scope;
-        tb->IsSpellCheckEnabled = false;
-        tb->IsTextPredictionEnabled = false;
+        if (Style^ st = input_style()) tb->Style = st;
         tb->TextChanged += ref new TextChangedEventHandler(
             [nid](Object^ sender, TextChangedEventArgs^) {
                 auto box = dynamic_cast<TextBox^>(sender);
@@ -859,14 +947,16 @@ static Control^ create_input(int32_t nid, bool secure)
         ctl = tb;
     }
     ctl->KeyDown += ref new KeyEventHandler(
-        [nid](Object^, Windows::UI::Xaml::Input::KeyRoutedEventArgs^ e) {
-            if (e->Key == Windows::System::VirtualKey::Enter) {
-                host_input_submit(nid);
-                e->Handled = true;
-            }
+        [nid](Object^ sender, Windows::UI::Xaml::Input::KeyRoutedEventArgs^ e) {
+            if (e->Key != Windows::System::VirtualKey::Enter) return;
+            /* in a multi-line box Enter is a line break */
+            auto box = dynamic_cast<TextBox^>(sender);
+            if (box && box->AcceptsReturn) return;
+            host_input_submit(nid);
+            e->Handled = true;
         });
     ctl->HorizontalAlignment = HorizontalAlignment::Stretch;
-    ctl->MinWidth = 280;
+    if (secure) ctl->MinWidth = 280;
     return ctl;
 }
 
@@ -1434,6 +1524,11 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
         apply_image(safe_cast<Border^>(r.el), node);
     } else if (vk == PVK_INPUT) {
         apply_input(r.input, node, fresh);
+        /* the box around the control takes the node's size limits */
+        auto wrap = safe_cast<FrameworkElement^>(r.el);
+        wrap->MinHeight = (prop_number(node, RK_MIN_HEIGHT, &opacity) && opacity > 0) ? opacity : 0;
+        if (prop_number(node, RK_MAX_HEIGHT, &opacity) && opacity > 0) wrap->MaxHeight = opacity;
+        else wrap->ClearValue(FrameworkElement::MaxHeightProperty);
     } else if (is_scroll_kind(vk)) {
         auto fe = safe_cast<FrameworkElement^>(r.el);
         double v;
