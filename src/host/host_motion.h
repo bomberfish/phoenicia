@@ -33,6 +33,12 @@ void host_motion_frame(void);
 /* A view's size in dp, which the engine needs for scales.  Any thread. */
 void host_motion_size(int32_t view, float w_dp, float h_dp);
 
+/* A drag on a view with a panWorklet: state 1 began, 2 changed, 3 ended,
+ * 4 cancelled; f is nativePanAt's eleven floats (travel x, y in dp,
+ * velocity x, y in dp/s, the down point in the view and in the window, the
+ * travel used up before the drag began, the move count or NaN).  Any thread. */
+void host_motion_pan(int32_t view, int state, const float f[11]);
+
 void host_motion_stop(void);
 
 #ifdef __cplusplus

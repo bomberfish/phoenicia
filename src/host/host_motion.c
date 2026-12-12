@@ -96,6 +96,7 @@ typedef void      (*fn_view_ints)(JNIEnv *, jclass, jlong, jint, jintArray);
 typedef void      (*fn_declare)(JNIEnv *, jclass, jlong, jint, jint, uint32_t);
 typedef void      (*fn_h_int)(JNIEnv *, jclass, jlong, jint);
 typedef void      (*fn_h)(JNIEnv *, jclass, jlong);
+typedef void      (*fn_pan)(JNIEnv *, jclass, jlong, jint, jint, jfloatArray);
 
 static struct {
     jlong         handle;
@@ -108,6 +109,7 @@ static struct {
     fn_declare    declare;
     fn_h_int      drop_view;
     fn_h          destroy;
+    fn_pan        pan_at;
     jintArray     buf;          /* nativeTick's result buffer, reused */
     int           scheduled;    /* a frame is wanted */
     double        last_ms;      /* when the previous frame ran; 0 after idling */
@@ -141,7 +143,7 @@ static uint32_t f_bits(float f)
 /* ---- Queue: what the engine has to be told, in order ----
  * Records are [op, view, a, b, n, n words]. */
 
-enum { Q_APPLY = 1, Q_VIEW_MOTION, Q_DECLARE, Q_DROP, Q_SIZE };
+enum { Q_APPLY = 1, Q_VIEW_MOTION, Q_DECLARE, Q_DROP, Q_SIZE, Q_PAN };
 
 static int32_t *s_q;
 static int32_t  s_q_len, s_q_cap;
@@ -224,6 +226,15 @@ void host_motion_size(int32_t view, float w_dp, float h_dp)
     q_unlock();
 }
 
+void host_motion_pan(int32_t view, int state, const float f[11])
+{
+    int32_t *dst;
+    q_lock();
+    dst = q_put(Q_PAN, view, state, 0, 11);
+    if (dst) memcpy(dst, f, 11 * sizeof(float));
+    q_unlock();
+}
+
 static const VtMotionSink s_sink = {
     sink_apply, sink_worklet, sink_view_motion, sink_declare, sink_drop_view
 };
@@ -274,6 +285,16 @@ static int q_flush(void)
             break;
         case Q_SIZE:
             s_m.size(env, cls, s_m.handle, r[1], (uint32_t)r[2], (uint32_t)r[3]);
+            break;
+        case Q_PAN:
+            if (s_m.pan_at && n == 11) {
+                jfloatArray a = (*env)->NewFloatArray(env, 11);
+                if (a) {
+                    (*env)->SetFloatArrayRegion(env, a, 0, 11, (const jfloat *)words);
+                    s_m.pan_at(env, cls, s_m.handle, r[1], r[2], a);
+                    free(a);
+                }
+            }
             break;
         default:
             break;
@@ -459,6 +480,7 @@ int host_motion_start(void *host_lib)
     s_m.declare     = (fn_declare)sym(host_lib, "MotionInputNative", "nativeDeclare");
     s_m.drop_view   = (fn_h_int)sym(host_lib, "MotionNative", "nativeDropView");
     s_m.destroy     = (fn_h)sym(host_lib, "MotionNative", "nativeDestroy");
+    s_m.pan_at      = (fn_pan)sym(host_lib, "MotionNative", "nativePanAt");
     if (!create_first || !set_reduced || !s_m.system || !s_m.apply || !s_m.tick ||
         !s_m.size || !s_m.view_motion || !s_m.declare || !s_m.drop_view) {
         host_motion_stop();

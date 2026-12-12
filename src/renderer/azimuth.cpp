@@ -29,8 +29,10 @@
 #include <memory>
 #include <vector>
 #include <math.h>
+#include <stddef.h>
 #include <ppltasks.h>
 #include <robuffer.h>
+#include <dwrite.h>
 #include <wrl/client.h>
 
 using namespace Windows::UI;
@@ -1532,6 +1534,352 @@ static void list_create(int32_t id, Realized &r)
     s_lists[id] = L;
 }
 
+/* ---- Pans: dragging a view that has a panWorklet ----
+ * The guest's motion engine moves the views; the host only recognises the
+ * drag and reports it (nativePanAt): began, changed, ended or cancelled,
+ * with the travel, the velocity and where the finger went down.  When a
+ * drag begins is the view's panWorkletConfig's business: ranges the travel
+ * has to leave to begin or to fail, a "decide" axis, a hold time, hit
+ * rects.  This follows Leyline's recogniser (oh/z1.java) for one finger;
+ * its dealings with nested scrollers and with other gestures are left to
+ * XAML, which takes the pointer away when one of its scrollers claims it. */
+
+struct PanRange { bool present; double lo, hi; };
+
+struct PanState {
+    /* the config */
+    int      axis;                  /* 1 x, 2 y, 0 free */
+    PanRange active_x, active_y, fail_x, fail_y;
+    std::vector<Windows::Foundation::Rect> hit;
+    double   hold_ms;
+    int      decide;                /* 0 none, 1 along x, 2 along y */
+    double   decide_distance;
+    bool     count_moves;
+    /* the touch */
+    bool     tracking, active, failed, hold_pending;
+    unsigned pointer;
+    double   last_x, last_y;        /* window position of the previous event */
+    double   tr_x, tr_y;            /* travel since the finger went down */
+    double   off_x, off_y;          /* travel used up before the drag began */
+    float    down[4];               /* down point: in the view, in the window */
+    double   down_ms;
+    int      moves, begin_moves;
+    /* velocity: the last samples of (time, travel) */
+    double   vt[20], vx[20], vy[20];
+    int      vn;
+    bool     hooked;
+};
+static std::map<int32_t, PanState> s_pans;
+
+#define RK_PAN_WORKLET        734
+#define RK_PAN_WORKLET_AXIS   735
+#define RK_PAN_WORKLET_CONFIG 739
+#define PAN_SLOP              8.0
+
+static bool range_left(const PanRange &r, double v) { return r.present && (v < r.lo || v > r.hi); }
+
+/* One number of the config list.  The tree keeps list elements as 32-bit
+   words: a double as its float's bits, an integer as itself.  No float
+   used here has bits that read as a small integer, so that tells them
+   apart. */
+static double pan_number(const VtProp *p, int i)
+{
+    if (!p || i < 0 || i >= p->v.arr.nwords) return -1;
+    int32_t w = p->v.arr.words[i];
+    if (w > -65536 && w < 65536) return (double)w;
+    float f;
+    memcpy(&f, &w, 4);
+    return f;
+}
+
+static PanRange pan_range(const VtProp *p, int i, int fallback)
+{
+    PanRange r;
+    r.present = false;
+    r.lo = r.hi = 0;
+    bool have = p && i + 1 < p->v.arr.nwords;
+    double lo = pan_number(p, i), hi = pan_number(p, i + 1);
+    if (have && lo == lo && hi == hi && lo <= hi) {
+        r.present = true;
+        r.lo = lo;
+        r.hi = hi;
+    } else {
+        double sym = pan_number(p, fallback);       /* a symmetric offset instead */
+        if (sym >= 0) { r.present = true; r.lo = -sym; r.hi = sym; }
+    }
+    return r;
+}
+
+static void pan_configure(PanState &P, const ViewNode *node)
+{
+    const char *axis = view_tree_node_str(node, RK_PAN_WORKLET_AXIS);
+    P.axis = axis && strcmp(axis, "x") == 0 ? 1 : axis && strcmp(axis, "y") == 0 ? 2 : 0;
+    const VtProp *cfg = find_prop(node, RK_PAN_WORKLET_CONFIG);
+    if (cfg && (cfg->tag != WV_ARR || cfg->v.arr.nwords <= 0)) cfg = NULL;
+    P.active_x = pan_range(cfg, 9, 0);
+    P.active_y = pan_range(cfg, 11, 1);
+    P.fail_x = pan_range(cfg, 13, 2);
+    P.fail_y = pan_range(cfg, 15, 3);
+    P.hit.clear();
+    int n = cfg ? (int)pan_number(cfg, 17) : 0;
+    if (n < 0) n = 0;
+    for (int i = 0; cfg && i < n && 21 + 4 * i < cfg->v.arr.nwords; i++)
+        P.hit.push_back(Windows::Foundation::Rect(
+            (float)pan_number(cfg, 18 + 4 * i), (float)pan_number(cfg, 19 + 4 * i),
+            (float)pan_number(cfg, 20 + 4 * i), (float)pan_number(cfg, 21 + 4 * i)));
+    double hold = cfg ? pan_number(cfg, 18 + 4 * n) : 0;
+    P.hold_ms = hold > 0 && hold < 1e7 ? hold : 0;
+    double along = cfg ? pan_number(cfg, 19 + 4 * n) : 0;
+    double dist = cfg ? pan_number(cfg, 20 + 4 * n) : -1;
+    P.decide = (along == 1 || along == 2) && dist >= 0 && dist < 1e7 ? (int)along : 0;
+    P.decide_distance = dist;
+    P.count_moves = cfg && pan_number(cfg, 23 + 4 * n) == 1;
+}
+
+static void pan_sample(PanState &P, double ms)
+{
+    if (P.vn > 0 && P.vt[P.vn - 1] == ms) {
+        P.vx[P.vn - 1] = P.tr_x;
+        P.vy[P.vn - 1] = P.tr_y;
+        return;
+    }
+    if (P.vn == 20) {
+        memmove(P.vt, P.vt + 1, 19 * sizeof(double));
+        memmove(P.vx, P.vx + 1, 19 * sizeof(double));
+        memmove(P.vy, P.vy + 1, 19 * sizeof(double));
+        P.vn = 19;
+    }
+    P.vt[P.vn] = ms;
+    P.vx[P.vn] = P.tr_x;
+    P.vy[P.vn] = P.tr_y;
+    P.vn++;
+}
+
+/* dp per second: the slope of a line through the last 100 ms of samples,
+   or the last segment alone when the finger had paused (a gap over 40 ms) */
+static void pan_velocity(const PanState &P, double *vx, double *vy)
+{
+    *vx = *vy = 0;
+    if (P.vn < 2) return;
+    int last = P.vn - 1;
+    double dt = P.vt[last] - P.vt[last - 1];
+    if (dt > 40) {
+        *vx = (P.vx[last] - P.vx[last - 1]) * 1000 / dt;
+        *vy = (P.vy[last] - P.vy[last - 1]) * 1000 / dt;
+        return;
+    }
+    double n = 0, st = 0, stt = 0, sx = 0, sy = 0, sxt = 0, syt = 0;
+    for (int i = last; i >= 0; i--) {
+        double age = P.vt[last] - P.vt[i];
+        if (age > 100) break;
+        double t = -age;
+        n++; st += t; stt += t * t;
+        sx += P.vx[i]; sy += P.vy[i];
+        sxt += P.vx[i] * t; syt += P.vy[i] * t;
+    }
+    double den = n * stt - st * st;
+    if (n >= 2 && den > 0) {
+        *vx = (n * sxt - sx * st) / den * 1000;
+        *vy = (n * syt - st * sy) / den * 1000;
+    }
+}
+
+static void pan_send(int32_t id, PanState &P, int state)
+{
+    float f[11];
+    double vx, vy;
+    pan_velocity(P, &vx, &vy);
+    f[0] = (float)(P.tr_x - P.off_x);
+    f[1] = (float)(P.tr_y - P.off_y);
+    f[2] = (float)vx;
+    f[3] = (float)vy;
+    f[4] = P.down[0]; f[5] = P.down[1]; f[6] = P.down[2]; f[7] = P.down[3];
+    f[8] = (float)P.off_x;
+    f[9] = (float)P.off_y;
+    if (P.count_moves) {
+        f[10] = (float)P.begin_moves;
+    } else {
+        uint32_t nan = 0x7fc00000u;
+        memcpy(&f[10], &nan, 4);
+    }
+    host_motion_pan(id, state, f);
+}
+
+/* 0 wait, 1 begin, -1 fail: what the travel so far says (z1's decide) */
+static int pan_decide(const PanState &P, double dx, double dy)
+{
+    if (range_left(P.fail_x, dx) || range_left(P.fail_y, dy)) return -1;
+    bool along_x = P.decide != 2;
+    double along = fabs(along_x ? dx : dy), cross = fabs(along_x ? dy : dx);
+    if (P.decide && (along > cross ? along : cross) >= P.decide_distance && cross > along) return -1;
+    if (P.active_x.present || P.active_y.present) {
+        bool left = range_left(P.active_x, dx) || range_left(P.active_y, dy);
+        return left && (!P.decide || along > cross) ? 1 : 0;
+    }
+    if (P.axis == 1) return fabs(dx) > PAN_SLOP && fabs(dx) > fabs(dy) ? 1 : 0;
+    if (P.axis == 2) return fabs(dy) > PAN_SLOP && fabs(dy) > fabs(dx) ? 1 : 0;
+    return sqrt(dx * dx + dy * dy) > PAN_SLOP ? 1 : 0;
+}
+
+static void pan_pressed(int32_t id, UIElement^ el, PointerRoutedEventArgs^ e)
+{
+    auto it = s_pans.find(id);
+    if (it == s_pans.end()) return;
+    PanState &P = it->second;
+    if (P.tracking) return;                 /* one finger: a second one is not followed */
+    auto in_view = e->GetCurrentPoint(el);
+    auto in_window = e->GetCurrentPoint(nullptr);
+    if (P.active) pan_send(id, P, 4);
+    P.tracking = true;
+    P.active = false;
+    P.pointer = e->Pointer->PointerId;
+    P.last_x = in_window->Position.X;
+    P.last_y = in_window->Position.Y;
+    P.tr_x = P.tr_y = P.off_x = P.off_y = 0;
+    P.down[0] = in_view->Position.X;
+    P.down[1] = in_view->Position.Y;
+    P.down[2] = in_window->Position.X;
+    P.down[3] = in_window->Position.Y;
+    P.down_ms = in_window->Timestamp / 1000.0;
+    P.moves = P.begin_moves = 0;
+    bool inside = P.hit.empty();
+    for (size_t i = 0; !inside && i < P.hit.size(); i++) {
+        const auto &r = P.hit[i];
+        inside = P.down[0] >= r.X && P.down[0] <= r.X + r.Width &&
+                 P.down[1] >= r.Y && P.down[1] <= r.Y + r.Height;
+    }
+    P.failed = !inside;
+    P.hold_pending = !P.failed && P.hold_ms > 0;
+    P.vn = 0;
+    pan_sample(P, P.down_ms);
+}
+
+static void pan_moved(int32_t id, UIElement^ el, PointerRoutedEventArgs^ e)
+{
+    auto it = s_pans.find(id);
+    if (it == s_pans.end()) return;
+    PanState &P = it->second;
+    if (!P.tracking || e->Pointer->PointerId != P.pointer) return;
+    auto pt = e->GetCurrentPoint(nullptr);
+    double ms = pt->Timestamp / 1000.0;
+    P.moves++;
+    P.tr_x += pt->Position.X - P.last_x;
+    P.tr_y += pt->Position.Y - P.last_y;
+    P.last_x = pt->Position.X;
+    P.last_y = pt->Position.Y;
+    pan_sample(P, ms);
+    double dx = P.tr_x - P.off_x, dy = P.tr_y - P.off_y;
+    if (P.active) {
+        pan_send(id, P, 2);
+        e->Handled = true;
+        return;
+    }
+    if (P.failed) return;
+    if (P.hold_pending) {
+        if (ms - P.down_ms < P.hold_ms) {
+            if (dx * dx + dy * dy > PAN_SLOP * PAN_SLOP) P.failed = true;   /* moved before the hold */
+            return;
+        }
+        P.hold_pending = false;
+    }
+    int verdict = pan_decide(P, dx, dy);
+    if (verdict < 0) { P.failed = true; return; }
+    if (verdict == 0) return;
+
+    /* the drag begins: the travel so far is set aside, unless it took a hold */
+    P.active = true;
+    P.begin_moves = P.moves;
+    if (P.hold_ms > 0) { P.off_x = P.off_y = 0; }
+    else { P.off_x = P.tr_x; P.off_y = P.tr_y; }
+    press_hide();
+    try { el->CapturePointer(e->Pointer); } catch (...) { }
+    pan_send(id, P, 1);
+    e->Handled = true;
+}
+
+static void pan_released(int32_t id, UIElement^ el, PointerRoutedEventArgs^ e, bool up)
+{
+    auto it = s_pans.find(id);
+    if (it == s_pans.end()) return;
+    PanState &P = it->second;
+    if (!P.tracking || e->Pointer->PointerId != P.pointer) return;
+    /* while the drag holds the pointer, a child losing its own capture
+       (to us) is not the end of the touch */
+    if (!up && P.active && e->OriginalSource != static_cast<Object^>(el)) return;
+    if (P.active) {
+        if (up) {
+            auto pt = e->GetCurrentPoint(nullptr);
+            P.tr_x += pt->Position.X - P.last_x;
+            P.tr_y += pt->Position.Y - P.last_y;
+            pan_sample(P, pt->Timestamp / 1000.0);
+        }
+        pan_send(id, P, up ? 3 : 4);
+        e->Handled = true;
+    }
+    bool was_active = P.active;
+    P.active = false;
+    P.tracking = false;
+    P.vn = 0;
+    if (was_active) {
+        try { el->ReleasePointerCapture(e->Pointer); } catch (...) { }
+    }
+}
+
+/* The node has (or no longer has) a panWorklet. */
+static void pan_update(const ViewNode *node, Realized &r)
+{
+    const VtProp *prog = find_prop(node, RK_PAN_WORKLET);
+    bool wants = prog && prog->tag == WV_ARR && prog->v.arr.nwords > 0;
+    auto it = s_pans.find(node->id);
+    if (!wants) {
+        if (it != s_pans.end()) {
+            if (it->second.active) pan_send(node->id, it->second, 4);
+            it->second.tracking = it->second.active = false;
+            it->second.failed = true;       /* the hooks stay on the element, with nothing to do */
+        }
+        return;
+    }
+    if (it == s_pans.end()) {
+        PanState fresh;
+        memset(&fresh.tracking, 0, sizeof(PanState) - offsetof(PanState, tracking));
+        it = s_pans.insert(std::make_pair(node->id, fresh)).first;
+    }
+    PanState &P = it->second;
+    pan_configure(P, node);
+    if (P.hooked) return;
+    P.hooked = true;
+    int32_t id = node->id;
+    UIElement^ el = r.el;
+    Platform::WeakReference weak(el);
+    /* handled events too: a child that takes the press must not hide the
+       touch from the pan around it */
+    el->AddHandler(UIElement::PointerPressedEvent, ref new PointerEventHandler(
+        [id, weak](Object^, PointerRoutedEventArgs^ e) {
+            auto self = weak.Resolve<UIElement>();
+            if (self) { try { pan_pressed(id, self, e); } catch (...) { } }
+        }), true);
+    el->AddHandler(UIElement::PointerMovedEvent, ref new PointerEventHandler(
+        [id, weak](Object^, PointerRoutedEventArgs^ e) {
+            auto self = weak.Resolve<UIElement>();
+            if (self) { try { pan_moved(id, self, e); } catch (...) { } }
+        }), true);
+    el->AddHandler(UIElement::PointerReleasedEvent, ref new PointerEventHandler(
+        [id, weak](Object^, PointerRoutedEventArgs^ e) {
+            auto self = weak.Resolve<UIElement>();
+            if (self) { try { pan_released(id, self, e, true); } catch (...) { } }
+        }), true);
+    el->AddHandler(UIElement::PointerCanceledEvent, ref new PointerEventHandler(
+        [id, weak](Object^, PointerRoutedEventArgs^ e) {
+            auto self = weak.Resolve<UIElement>();
+            if (self) { try { pan_released(id, self, e, false); } catch (...) { } }
+        }), true);
+    el->AddHandler(UIElement::PointerCaptureLostEvent, ref new PointerEventHandler(
+        [id, weak](Object^, PointerRoutedEventArgs^ e) {
+            auto self = weak.Resolve<UIElement>();
+            if (self) { try { pan_released(id, self, e, false); } catch (...) { } }
+        }), true);
+}
+
 /* A tap that reached a list unclaimed belongs to the row it landed in, if
    the guest listens for rowPress (the server list does: its rows have no
    press of their own). */
@@ -1755,6 +2103,7 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
     }
     apply_transform(node, r);
     if (r.container) apply_clip(node, r);
+    if (vk != PVK_INPUT) pan_update(node, r);
     if (!fresh) s_stat_updated++;
 }
 
@@ -2200,6 +2549,7 @@ static void discard_node(int32_t id)
     s_nodes.erase(it);
     s_known_text.erase(id);
     s_lists.erase(id);
+    s_pans.erase(id);
     s_stat_removed++;
 }
 
@@ -2295,6 +2645,7 @@ static void reset_all(void)
     try { s_root_panel->Children->Clear(); } catch (...) { }
     s_nodes.clear();
     s_lists.clear();
+    s_pans.clear();
     s_known_text.clear();
     s_root_id = 0;
     press_hide();
