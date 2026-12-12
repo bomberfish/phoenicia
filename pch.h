@@ -6,6 +6,7 @@
 #include <collection.h>
 #include <ppltasks.h>
 #include "src\renderer\MainPage.xaml.h"
+#include "src\setup\SetupPage.xaml.h"
 #endif
 
 #include <stdint.h>

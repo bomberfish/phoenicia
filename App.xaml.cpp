@@ -3,6 +3,9 @@
 #include "MainPage.xaml.h"
 #include "host_main.h"
 #include "wp_sysinfo.h"
+#include "SetupPage.xaml.h"
+#include "setup_app.h"
+#include "apk_assets.h"
 
 using namespace Phoenicia;
 using namespace Platform;
@@ -51,46 +54,11 @@ App::App()
         });
 }
 
-void App::OnLaunched(LaunchActivatedEventArgs^ e)
+/* The setup screen calls this once resources are in place (or skipped);
+   with a complete store OnLaunched calls it straight away. */
+void Phoenicia::StartPhoenixHost()
 {
-    write_crash_log("OnLaunched enter");
-
-    auto rootFrame = dynamic_cast<Frame^>(Window::Current->Content);
-
-    if (rootFrame == nullptr)
-    {
-        rootFrame = ref new Frame();
-        Window::Current->Content = rootFrame;
-    }
-
-    write_crash_log("OnLaunched: frame created");
-
-    if (rootFrame->Content == nullptr)
-    {
-        rootFrame->Navigate(MainPage::typeid, e->Arguments);
-    }
-
-    write_crash_log("OnLaunched: navigate done");
-
-    Window::Current->Activate();
-    write_crash_log("OnLaunched: activated");
-
-    /* Resolve writable LocalFolder path for storage/database persistence */
-    {
-        auto localFolder = Windows::Storage::ApplicationData::Current->LocalFolder;
-        auto folderPath = localFolder->Path;
-        size_t len = 0;
-        char pathBuf[512];
-        wcstombs_s(&len, pathBuf, sizeof(pathBuf),
-                    folderPath->Data(), _TRUNCATE);
-        phoenix_host_set_data_path(pathBuf);
-    }
-
-    /* Device details for DeviceInfo.constants (uses WinRT, so here on the
-       UI thread rather than on the host thread). */
-    wp_sysinfo_init();
-
-    write_crash_log("OnLaunched: data path set, launching host thread");
+    write_crash_log("StartPhoenixHost: launching host thread");
 
     /* Build absolute path to the .so — WP8.1 cwd is NOT the package dir */
     Platform::String^ installPath = Windows::ApplicationModel::Package::Current->InstalledLocation->Path;
@@ -107,8 +75,126 @@ void App::OnLaunched(LaunchActivatedEventArgs^ e)
         /* Dedicated thread with a fully committed 8 MB stack (the guest's
            "main thread"); see phoenix_host_start for why. */
         if (phoenix_host_start(s_so_path) != 0)
-            write_crash_log("OnLaunched: phoenix_host_start FAILED");
+            write_crash_log("StartPhoenixHost: phoenix_host_start FAILED");
     }
+}
+
+Frame^ App::EnsureFrame()
+{
+    auto rootFrame = dynamic_cast<Frame^>(Window::Current->Content);
+
+    if (rootFrame == nullptr)
+    {
+        rootFrame = ref new Frame();
+        Window::Current->Content = rootFrame;
+    }
+    return rootFrame;
+}
+
+void App::InitPaths()
+{
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    /* Resolve writable LocalFolder path for storage/database persistence */
+    {
+        auto localFolder = Windows::Storage::ApplicationData::Current->LocalFolder;
+        auto folderPath = localFolder->Path;
+        size_t len = 0;
+        char pathBuf[512];
+        wcstombs_s(&len, pathBuf, sizeof(pathBuf),
+                    folderPath->Data(), _TRUNCATE);
+        phoenix_host_set_data_path(pathBuf);
+
+        /* The APK resource store (src/setup) and the density it serves.
+           It lives in LocalCacheFolder: thousands of re-downloadable files
+           that shouldn't be backed up, and that ISETool snapshots of the
+           local store (the login, see deploy.sh) can't cope with. */
+        float scale = 2.0f;
+        try {
+            scale = (float)Windows::Graphics::Display::DisplayInformation::GetForCurrentView()
+                        ->RawPixelsPerViewPixel;
+        } catch (Platform::Exception^) {
+        }
+        char cacheBuf[512];
+        wcstombs_s(&len, cacheBuf, sizeof(cacheBuf),
+                   Windows::Storage::ApplicationData::Current->LocalCacheFolder->Path->Data(),
+                   _TRUNCATE);
+        apk_assets_configure(cacheBuf, scale);
+
+        /* Early setup builds kept the store in LocalFolder\discord. */
+        concurrency::create_task(localFolder->GetFolderAsync(L"discord"))
+            .then([](Windows::Storage::StorageFolder^ old) {
+                return old->DeleteAsync(Windows::Storage::StorageDeleteOption::PermanentDelete);
+            })
+            .then([](concurrency::task<void> t) {
+                try { t.get(); } catch (Platform::Exception^) {}
+            });
+    }
+
+    /* Device details for DeviceInfo.constants (uses WinRT, so here on the
+       UI thread rather than on the host thread). */
+    wp_sysinfo_init();
+
+    write_crash_log("OnLaunched: data path set");
+}
+
+void App::OnLaunched(LaunchActivatedEventArgs^ e)
+{
+    write_crash_log("OnLaunched enter");
+
+    auto rootFrame = EnsureFrame();
+
+    write_crash_log("OnLaunched: frame created");
+
+    InitPaths();
+
+    /* Without Discord's APK resources, show the setup screen first; it
+       starts the host when it is done. */
+    bool ready = apk_assets_ready() != 0;
+    if (rootFrame->Content == nullptr)
+    {
+        if (ready)
+            rootFrame->Navigate(MainPage::typeid, e->Arguments);
+        else
+            rootFrame->Navigate(SetupPage::typeid, e->Arguments);
+    }
+
+    write_crash_log(ready ? "OnLaunched: navigate done" : "OnLaunched: navigate done (setup)");
+
+    Window::Current->Activate();
+    write_crash_log("OnLaunched: activated");
+
+    if (ready)
+        StartPhoenixHost();
+}
+
+void App::OnActivated(IActivatedEventArgs^ e)
+{
+    write_crash_log("OnActivated enter");
+
+    if (e->Kind == ActivationKind::PickFileContinuation)
+    {
+        auto args = dynamic_cast<FileOpenPickerContinuationEventArgs^>(e);
+        auto rootFrame = EnsureFrame();
+        InitPaths();
+
+        /* If the app was killed while the picker was open, nothing is
+           showing yet: bring the setup page back to take the files. */
+        auto page = dynamic_cast<SetupPage^>(rootFrame->Content);
+        if (page == nullptr)
+        {
+            rootFrame->Navigate(SetupPage::typeid);
+            page = dynamic_cast<SetupPage^>(rootFrame->Content);
+        }
+        if (page != nullptr && args != nullptr)
+            page->ContinueWithFiles(args->Files, args->ContinuationData);
+        else
+            write_crash_log("OnActivated: no setup page for the picked files");
+    }
+
+    Window::Current->Activate();
 }
 
 void App::OnSuspending(Object^ sender, SuspendingEventArgs^ e)

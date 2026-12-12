@@ -44,7 +44,7 @@
     <ClCompile>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-      <AdditionalIncludeDirectories>src;src\bridge;src\host;src\renderer;src\platform;src\shim;src\test;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>src;src\bridge;src\host;src\renderer;src\platform;src\shim;src\setup;src\test;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>_DEBUG;_WIN32;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ForcedIncludeFiles>$(ProjectDir)src\host\host_stderr.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
       <Optimization>Disabled</Optimization>
@@ -58,7 +58,7 @@
     <ClCompile>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-      <AdditionalIncludeDirectories>src;src\bridge;src\host;src\renderer;src\platform;src\shim;src\test;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>src;src\bridge;src\host;src\renderer;src\platform;src\shim;src\setup;src\test;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>NDEBUG;_WIN32;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ForcedIncludeFiles>$(ProjectDir)src\host\host_stderr.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
       <Optimization>MaxSpeed</Optimization>
@@ -394,6 +394,48 @@
     <ClInclude Include="src\platform\wp_http.h" />
     <ClInclude Include="src\platform\wp_sysinfo.h" />
     <ClInclude Include="src\platform\wp_websocket.h" />
+  </ItemGroup>
+
+  <!-- First-launch setup: APK resource store (C) and its page (C++/CX) -->
+  <ItemGroup>
+    <ClCompile Include="src\setup\inflate.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\setup\apk_extract.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\setup\setup_fs.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\setup\setup_install.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\setup\apk_assets.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\setup\setup_sources.cpp" />
+    <ClCompile Include="src\setup\SetupPage.xaml.cpp" />
+    <ClInclude Include="src\setup\inflate.h" />
+    <ClInclude Include="src\setup\apk_extract.h" />
+    <ClInclude Include="src\setup\setup_fs.h" />
+    <ClInclude Include="src\setup\setup_install.h" />
+    <ClInclude Include="src\setup\apk_assets.h" />
+    <ClInclude Include="src\setup\setup_sources.h" />
+    <ClInclude Include="src\setup\setup_app.h" />
+    <ClInclude Include="src\setup\SetupPage.xaml.h" />
+    <Page Include="src\setup\SetupPage.xaml">
+      <SubType>Designer</SubType>
+    </Page>
   </ItemGroup>
 
   <!-- Test / mock (C) -->
