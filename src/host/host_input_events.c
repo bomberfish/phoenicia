@@ -262,6 +262,28 @@ int host_input_get_event_count(int32_t node_id)
     return 0;
 }
 
+/*
+ * host_link_press — a link inside a text node's spans was tapped.
+ * Sends "linkPress" {url} (Leyline ph/w3).
+ */
+void host_link_press(int32_t node_id, const char *url)
+{
+    WireWriter payload;
+    uint8_t *pbuf;
+    size_t plen;
+
+    ww_init(&payload);
+    ww_object(&payload, 1);
+    ww_u16(&payload, 653);              /* url */
+    ww_string_c(&payload, url ? url : "");
+    pbuf = ww_take(&payload, &plen);
+    if (pbuf) {
+        send_view_event(node_id, 651, pbuf, plen);   /* linkPress */
+        free(pbuf);
+    }
+    fprintf(stderr, "[input] linkPress node=%d\n", (int)node_id);
+}
+
 /* ---- Hardware back button ---- */
 
 #define KEY_BACK          87

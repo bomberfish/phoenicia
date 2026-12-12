@@ -68,6 +68,20 @@ typedef struct {
     int     valid;        /* nonzero if a forceValue has been extracted */
 } ForceValue;
 
+/* One element of a text node's "spans": a run of text with its styles. */
+#define VT_SPAN_BOLD       0x01
+#define VT_SPAN_ITALIC     0x02
+#define VT_SPAN_UNDERLINE  0x04
+#define VT_SPAN_STRIKE     0x08
+#define VT_SPAN_CODE       0x10
+#define VT_SPAN_HAS_COLOR  0x20
+typedef struct {
+    char     *text;
+    char     *link;       /* url, or NULL */
+    uint32_t  color;      /* ARGB, if VT_SPAN_HAS_COLOR */
+    uint32_t  flags;
+} VtSpan;
+
 /* A single property: u16 key + deep-copied value */
 typedef struct {
     uint16_t key;
@@ -80,7 +94,8 @@ typedef struct {
         struct { char *data; int32_t len; } str;
         /* an array keeps its strings, and every element as a 32-bit word
            too (f64 as f32 bits), which is what worklets are made of */
-        struct { char **strings; int32_t count; int32_t *words; int32_t nwords; } arr;
+        struct { char **strings; int32_t count; int32_t *words; int32_t nwords;
+                 VtSpan *spans; int32_t nspans; } arr;   /* spans: the object elements */
         float rect[4];
     } v;
 } VtProp;

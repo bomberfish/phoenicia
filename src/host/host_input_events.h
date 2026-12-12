@@ -51,6 +51,9 @@ void host_input_submit(int32_t node_id);
  */
 void host_press(int32_t node_id);
 
+/* A link in a text node's spans was tapped: "linkPress" {url}. */
+void host_link_press(int32_t node_id, const char *url);
+
 /*
  * Get the current event counter for a node. Returns 0 if the node has
  * no tracked counter yet. Used by forceValue to check freshness:

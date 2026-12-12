@@ -98,6 +98,20 @@ static HtSlot *ht_find(int32_t id)
     return NULL;
 }
 
+static void arr_free(VtProp *p)
+{
+    int32_t ai;
+    for (ai = 0; ai < p->v.arr.count; ai++)
+        free(p->v.arr.strings[ai]);
+    free(p->v.arr.strings);
+    free(p->v.arr.words);
+    for (ai = 0; ai < p->v.arr.nspans; ai++) {
+        free(p->v.arr.spans[ai].text);
+        free(p->v.arr.spans[ai].link);
+    }
+    free(p->v.arr.spans);
+}
+
 static void node_free_props(ViewNode *n)
 {
     int32_t i;
@@ -105,11 +119,7 @@ static void node_free_props(ViewNode *n)
         if (n->props[i].tag == WV_STR && n->props[i].v.str.data) {
             free(n->props[i].v.str.data);
         } else if (n->props[i].tag == WV_ARR) {
-            int32_t ai;
-            for (ai = 0; ai < n->props[i].v.arr.count; ai++)
-                free(n->props[i].v.arr.strings[ai]);
-            free(n->props[i].v.arr.strings);
-            free(n->props[i].v.arr.words);
+            arr_free(&n->props[i]);
         }
     }
     free(n->props);
@@ -194,6 +204,53 @@ static int32_t wv_word(const Wv *wv)
     }
 }
 
+static char *wv_strdup(const Wv *v)
+{
+    char *s;
+    if (!v || v->tag != WV_STR) return NULL;
+    s = (char *)malloc((size_t)v->v.str.len + 1);
+    if (!s) return NULL;
+    memcpy(s, v->v.str.data, (size_t)v->v.str.len);
+    s[v->v.str.len] = '\0';
+    return s;
+}
+
+static int wv_truthy(const Wv *v)
+{
+    return v && ((v->tag == WV_BOOL && v->v.boolean) || (v->tag == WV_I32 && v->v.i32));
+}
+
+/* Span keys (guest_prop_names.inc). */
+#define SK_BOLD       103
+#define SK_CODE       128
+#define SK_COLOR      129
+#define SK_ITALIC     257
+#define SK_STRIKE     487
+#define SK_TEXT       499
+#define SK_UNDERLINE  540
+#define SK_WEIGHT     551
+#define SK_LINK       598
+
+static void span_from_wv(const Wv *o, VtSpan *sp)
+{
+    const Wv *v;
+    sp->text = wv_strdup(wv_obj_get(o, SK_TEXT));
+    sp->link = wv_strdup(wv_obj_get(o, SK_LINK));
+    if (wv_truthy(wv_obj_get(o, SK_BOLD))) sp->flags |= VT_SPAN_BOLD;
+    v = wv_obj_get(o, SK_WEIGHT);
+    if (v && ((v->tag == WV_I32 && v->v.i32 >= 600) || (v->tag == WV_F64 && v->v.f64 >= 600)))
+        sp->flags |= VT_SPAN_BOLD;
+    if (wv_truthy(wv_obj_get(o, SK_ITALIC))) sp->flags |= VT_SPAN_ITALIC;
+    if (wv_truthy(wv_obj_get(o, SK_UNDERLINE))) sp->flags |= VT_SPAN_UNDERLINE;
+    if (wv_truthy(wv_obj_get(o, SK_STRIKE))) sp->flags |= VT_SPAN_STRIKE;
+    if (wv_truthy(wv_obj_get(o, SK_CODE))) sp->flags |= VT_SPAN_CODE;
+    v = wv_obj_get(o, SK_COLOR);
+    if (v && (v->tag == WV_I64 || v->tag == WV_I32)) {
+        sp->color = v->tag == WV_I64 ? (uint32_t)v->v.i64 : (uint32_t)v->v.i32;
+        sp->flags |= VT_SPAN_HAS_COLOR;
+    }
+}
+
 static VtProp prop_from_wv(uint16_t key, const Wv *wv)
 {
     VtProp p;
@@ -251,6 +308,15 @@ static VtProp prop_from_wv(uint16_t key, const Wv *wv)
         }
         p.v.arr.strings = strings;
         p.v.arr.count = scount;
+        for (si = 0; si < count; si++) {
+            const Wv *elem = &wv->v.arr.items[si];
+            if (elem->tag != WV_OBJ) continue;
+            if (!p.v.arr.spans) {
+                p.v.arr.spans = (VtSpan *)calloc(count, sizeof(VtSpan));
+                if (!p.v.arr.spans) break;
+            }
+            span_from_wv(elem, &p.v.arr.spans[p.v.arr.nspans++]);
+        }
         if (count > 0) {
             p.v.arr.words = (int32_t *)malloc((size_t)count * sizeof(int32_t));
             if (p.v.arr.words) {
@@ -303,11 +369,7 @@ static void node_merge_props(ViewNode *n, const Wv *props)
                 if (n->props[j].tag == WV_STR && n->props[j].v.str.data) {
                     free(n->props[j].v.str.data);
                 } else if (n->props[j].tag == WV_ARR) {
-                    int32_t ai;
-                    for (ai = 0; ai < n->props[j].v.arr.count; ai++)
-                        free(n->props[j].v.arr.strings[ai]);
-                    free(n->props[j].v.arr.strings);
-                    free(n->props[j].v.arr.words);
+                    arr_free(&n->props[j]);
                 }
                 n->props[j] = prop_from_wv(key, &props->v.obj.vals[i]);
                 found = 1;
