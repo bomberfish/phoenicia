@@ -284,6 +284,113 @@ void host_link_press(int32_t node_id, const char *url)
     fprintf(stderr, "[input] linkPress node=%d\n", (int)node_id);
 }
 
+/* The list's "epoch" prop: which generation of rows an index refers to. */
+static int64_t list_epoch(int32_t list_id)
+{
+    const ViewNode *n = view_tree_get(list_id);
+    int32_t i;
+    if (!n) return 0;
+    for (i = 0; i < n->prop_count; i++) {
+        if (n->props[i].key != 182) continue;       /* epoch */
+        if (n->props[i].tag == WV_I32) return n->props[i].v.i32;
+        if (n->props[i].tag == WV_I64) return n->props[i].v.i64;
+        if (n->props[i].tag == WV_F64) return (int64_t)n->props[i].v.f64;
+        break;
+    }
+    return 0;
+}
+
+void host_row_press(int32_t list_id, int32_t index)
+{
+    WireWriter payload;
+    uint8_t *pbuf;
+    size_t plen;
+    int64_t epoch;
+
+    view_tree_lock();
+    epoch = list_epoch(list_id);
+    view_tree_unlock();
+
+    ww_init(&payload);
+    ww_object(&payload, 2);
+    ww_u16(&payload, 252);              /* index */
+    ww_integer(&payload, index);
+    ww_u16(&payload, 182);              /* epoch */
+    ww_long_integer(&payload, epoch);
+    pbuf = ww_take(&payload, &plen);
+    if (pbuf) {
+        send_view_event(list_id, 620, pbuf, plen);   /* rowPress */
+        free(pbuf);
+    }
+    fprintf(stderr, "[input] rowPress list=%d index=%d\n", (int)list_id, (int)index);
+}
+
+void host_list_range(int32_t list_id, int32_t start, int32_t end, int scrolling, int at_end)
+{
+    WireWriter payload;
+    uint8_t *pbuf;
+    size_t plen;
+    int64_t epoch;
+
+    view_tree_lock();
+    epoch = list_epoch(list_id);
+    view_tree_unlock();
+
+    ww_init(&payload);
+    ww_object(&payload, 7);
+    ww_u16(&payload, 474);              /* start */
+    ww_integer(&payload, start);
+    ww_u16(&payload, 176);              /* end */
+    ww_integer(&payload, end);
+    ww_u16(&payload, 182);              /* epoch */
+    ww_long_integer(&payload, epoch);
+    ww_u16(&payload, 625);              /* scrolling */
+    ww_bool(&payload, scrolling);
+    ww_u16(&payload, 571);              /* atEnd */
+    ww_bool(&payload, at_end);
+    ww_u16(&payload, 623);              /* screenStart */
+    ww_integer(&payload, start);
+    ww_u16(&payload, 622);              /* screenEnd */
+    ww_integer(&payload, end);
+    pbuf = ww_take(&payload, &plen);
+    if (pbuf) {
+        send_view_event(list_id, 618, pbuf, plen);   /* range */
+        free(pbuf);
+    }
+    {
+        static int s_logged;
+        if (s_logged < 60) {
+            s_logged++;
+            fprintf(stderr, "[input] range list=%d %d..%d epoch=%d scrolling=%d atEnd=%d\n",
+                    (int)list_id, (int)start, (int)end, (int)epoch, scrolling, at_end);
+        }
+    }
+}
+
+void host_list_event(int32_t list_id, const char *name)
+{
+    uint16_t key = 0;
+    int listens;
+    WireWriter payload;
+    uint8_t *pbuf;
+    size_t plen;
+
+    if (strcmp(name, "scrollSettle") == 0) key = 441;
+    else if (strcmp(name, "startReached") == 0) key = 676;
+    if (!key) return;
+    view_tree_lock();
+    listens = view_tree_node_has_event(view_tree_get(list_id), name);
+    view_tree_unlock();
+    if (!listens) return;
+    ww_init(&payload);
+    ww_object(&payload, 0);
+    pbuf = ww_take(&payload, &plen);
+    if (pbuf) {
+        send_view_event(list_id, key, pbuf, plen);
+        free(pbuf);
+    }
+}
+
 /* ---- Hardware back button ---- */
 
 #define KEY_BACK          87

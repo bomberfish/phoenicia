@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <vector>
+#include <math.h>
 #include <ppltasks.h>
 #include <robuffer.h>
 #include <wrl/client.h>
@@ -902,6 +903,348 @@ static void press_layer_attach(void)
         s_root_panel->Children->Append(s_press_layer);
 }
 
+/* ---- Lists ----
+ * A list has "count" rows, of which the guest sends a window: its children
+ * are rows first .. first+n-1.  As the view moves, the list reports the
+ * range of rows on screen ("range" {start, end, epoch, ...}) and the guest
+ * moves the window (Leyline: a RecyclerView whose adapter has count items
+ * and placeholders outside the window; modules/wm.java reports the range).
+ *
+ * Here the rows sit in a StackPanel between two spacers that stand in for
+ * the rows before and after the window, each as tall as the average row
+ * that is present, so the scroll extent is that of the whole list.  When
+ * the window moves, one row that was on screen is held where it was. */
+
+struct ListState {
+    ScrollViewer^ sv;
+    StackPanel^   outer;
+    Border^       lead;         /* the rows before the window */
+    Border^       trail;        /* the rows after it */
+    int32_t       first, count, nrows;
+    double        est;          /* height assumed for a row that is not here */
+    bool          stick_end;    /* stickToEnd: starts at its end and follows it */
+    bool          pinned;       /* the view is at the end */
+    bool          settle;       /* layout changed: spacers, anchor, range are due */
+    bool          has_anchor;
+    Platform::WeakReference anchor;     /* the row to hold still */
+    double        anchor_top;
+    bool          sent;         /* a range has been sent */
+    int32_t       sent_start, sent_end;
+    bool          sent_at_end;
+    bool          near_start;
+};
+static std::map<int32_t, ListState> s_lists;
+
+#define RK_STICK_TO_END     482
+#define RK_COUNT            136
+#define RK_SCROLL_INDICATOR 435
+
+static double fe_outer_height(FrameworkElement^ fe)
+{
+    Thickness m = fe->Margin;
+    return fe->ActualHeight + m.Top + m.Bottom;
+}
+
+/* Top of the rows in the list's viewport (0 = top edge of the view).  From
+   the scroll offset and the sizes, not from the visual tree: when the view
+   has just changed, an element's transform still tells the old place. */
+static double list_rows_top(ListState &L)
+{
+    return L.outer->Margin.Top + L.lead->ActualHeight - L.sv->VerticalOffset;
+}
+
+/* Top of one row in the viewport.  False if it is not among the rows. */
+static bool list_row_top(ListState &L, Panel^ rows, FrameworkElement^ row, double *top)
+{
+    double y = list_rows_top(L);
+    unsigned int n = rows->Children->Size;
+    for (unsigned int i = 0; i < n; i++) {
+        auto fe = dynamic_cast<FrameworkElement^>(rows->Children->GetAt(i));
+        if (!fe) continue;
+        if (fe == row) { *top = y; return true; }
+        y += fe_outer_height(fe);
+    }
+    return false;
+}
+
+/* Sizes the two spacers from the node's first/count.  True if one changed. */
+static bool list_spacers(const ViewNode *node, Realized &r, ListState &L)
+{
+    double v = 0;
+    L.first = prop_number(node, PROP_FIRST, &v) && v > 0 ? (int32_t)v : 0;
+    L.nrows = (int32_t)r.container->Children->Size;
+    L.count = prop_number(node, RK_COUNT, &v) ? (int32_t)v : L.first + L.nrows;
+    if (L.count < L.first + L.nrows) L.count = L.first + L.nrows;
+    if (L.nrows > 0 && r.container->ActualHeight > 0)
+        L.est = r.container->ActualHeight / L.nrows;
+    double lead = L.first * L.est;
+    double trail = (L.count - L.first - L.nrows) * L.est;
+    bool changed = false;
+    if (fabs(L.lead->Height - lead) >= 0.5 || L.lead->Height != L.lead->Height) {
+        L.lead->Height = lead;
+        changed = true;
+    }
+    if (fabs(L.trail->Height - trail) >= 0.5 || L.trail->Height != L.trail->Height) {
+        L.trail->Height = trail;
+        changed = true;
+    }
+    return changed;
+}
+
+/* Before the rows change: remember the first row on screen and where it is. */
+static void list_take_anchor(int32_t id, Realized &r)
+{
+    auto it = s_lists.find(id);
+    if (it == s_lists.end()) return;
+    ListState &L = it->second;
+    L.has_anchor = false;
+    if (L.stick_end && L.pinned) return;        /* it follows its end instead */
+    double top = list_rows_top(L);
+    unsigned int n = r.container->Children->Size;
+    for (unsigned int i = 0; i < n; i++) {
+        auto fe = dynamic_cast<FrameworkElement^>(r.container->Children->GetAt(i));
+        if (!fe) continue;
+        double h = fe_outer_height(fe);
+        if (top + h > 0) {
+            L.anchor = Platform::WeakReference(fe);
+            L.anchor_top = top;
+            L.has_anchor = true;
+            return;
+        }
+        top += h;
+    }
+}
+
+/* Reports the rows on screen, when they are not the ones last reported. */
+static void list_report(int32_t id, bool scrolling, bool force)
+{
+    auto it = s_lists.find(id);
+    auto rit = s_nodes.find(id);
+    if (it == s_lists.end() || rit == s_nodes.end()) return;
+    ListState &L = it->second;
+    Realized &r = rit->second;
+    double vh = L.sv->ViewportHeight;
+    if (!(vh > 0) || L.count <= 0) return;
+
+    bool wants_range = false, wants_start = false;
+    view_tree_lock();
+    const ViewNode *node = view_tree_get(id);
+    if (node) {
+        wants_range = view_tree_node_has_event(node, "range") != 0;
+        wants_start = view_tree_node_has_event(node, "startReached") != 0;
+    }
+    view_tree_unlock();
+    if (!node || (!wants_range && !wants_start)) return;
+
+    double rows_top = list_rows_top(L);
+    double est = L.est > 1 ? L.est : 1;
+    int32_t start = -1, end = -1;
+    double top = rows_top;
+    unsigned int n = r.container->Children->Size;
+    for (unsigned int i = 0; i < n; i++) {
+        auto fe = dynamic_cast<FrameworkElement^>(r.container->Children->GetAt(i));
+        double h = fe ? fe_outer_height(fe) : 0;
+        if (top + h > 0 && top < vh) {
+            if (start < 0) start = L.first + (int32_t)i;
+            end = L.first + (int32_t)i + 1;
+        }
+        top += h;
+    }
+    double rows_bottom = top;
+    /* the view reaches into the rows that are not here */
+    if (rows_top > 0 && L.first > 0) {
+        int32_t s = L.first - (int32_t)ceil(rows_top / est);
+        if (s < 0) s = 0;
+        if (start < 0 || s < start) start = s;
+        if (end < 0) {
+            int32_t e = L.first - (int32_t)floor((rows_top - vh) / est);
+            end = e > L.first ? L.first : e;
+        }
+    }
+    if (rows_bottom < vh && L.first + L.nrows < L.count) {
+        int32_t e = L.first + L.nrows + (int32_t)ceil((vh - rows_bottom) / est);
+        if (e > L.count) e = L.count;
+        if (e > end) end = e;
+        if (start < 0) {
+            int32_t s = L.first + L.nrows + (int32_t)floor((0 - rows_bottom) / est);
+            start = s < L.first + L.nrows ? L.first + L.nrows : s;
+        }
+    }
+    if (start < 0 || end <= start) return;
+    if (start >= L.count) start = L.count - 1;
+    if (end > L.count) end = L.count;
+
+    bool at_end = end >= L.count && L.sv->VerticalOffset >= L.sv->ScrollableHeight - 1.5;
+    if (wants_range && (force || !L.sent || L.sent_start != start || L.sent_end != end ||
+                        L.sent_at_end != at_end)) {
+        L.sent = true;
+        L.sent_start = start;
+        L.sent_end = end;
+        L.sent_at_end = at_end;
+        host_list_range(id, start, end, scrolling ? 1 : 0, at_end ? 1 : 0);
+    }
+    bool near_start = start < 3;
+    if (wants_start && near_start && !L.near_start)
+        host_list_event(id, "startReached");
+    L.near_start = near_start;
+}
+
+/* After a layout pass that changed the list: spacers first (they move
+   everything, so that takes another pass), then the anchor row goes back
+   where it was, or the view back to the end. */
+static void list_settle(int32_t id)
+{
+    auto it = s_lists.find(id);
+    auto rit = s_nodes.find(id);
+    if (it == s_lists.end() || rit == s_nodes.end()) return;
+    ListState &L = it->second;
+    Realized &r = rit->second;
+
+    bool changed = false;
+    view_tree_lock();
+    const ViewNode *node = view_tree_get(id);
+    if (node) changed = list_spacers(node, r, L);
+    view_tree_unlock();
+    if (!node || changed) return;           /* laid out again shortly */
+    L.settle = false;
+
+    if (L.stick_end && L.pinned) {
+        if (L.sv->VerticalOffset < L.sv->ScrollableHeight - 0.5)
+            L.sv->ChangeView(nullptr, L.sv->ScrollableHeight, nullptr, true);
+    } else if (L.has_anchor) {
+        auto row = L.anchor.Resolve<FrameworkElement>();
+        double top = 0;
+        if (row && list_row_top(L, r.container, row, &top) && fabs(top - L.anchor_top) >= 1.0)
+            L.sv->ChangeView(nullptr, L.sv->VerticalOffset + (top - L.anchor_top), nullptr, true);
+    }
+    L.has_anchor = false;
+    list_report(id, false, false);
+}
+
+/* The rows or the list's own props changed. */
+static void list_changed(const ViewNode *node, Realized &r, bool fresh)
+{
+    auto it = s_lists.find(node->id);
+    if (it == s_lists.end()) return;
+    ListState &L = it->second;
+    L.outer->Margin = get_thickness(node, PROP_PADDING);
+    L.stick_end = view_tree_node_bool(node, RK_STICK_TO_END) != 0;
+    if (fresh) L.pinned = L.stick_end;
+    bool hide_bar = false;
+    for (int32_t i = 0; i < node->prop_count; i++)
+        if (node->props[i].key == RK_SCROLL_INDICATOR && node->props[i].tag == WV_BOOL)
+            hide_bar = !node->props[i].v.boolean;
+    L.sv->VerticalScrollBarVisibility = hide_bar ? ScrollBarVisibility::Hidden : ScrollBarVisibility::Auto;
+    list_spacers(node, r, L);
+    L.settle = true;
+}
+
+static void list_view_changed(int32_t id, bool intermediate)
+{
+    auto it = s_lists.find(id);
+    if (it == s_lists.end()) return;
+    ListState &L = it->second;
+    if (!L.settle)
+        L.pinned = L.sv->VerticalOffset >= L.sv->ScrollableHeight - 2;
+    list_report(id, intermediate, !intermediate);
+    if (!intermediate)
+        host_list_event(id, "scrollSettle");
+}
+
+/* The elements of a list: ScrollViewer > StackPanel > lead, rows, trail. */
+static void list_create(int32_t id, Realized &r)
+{
+    ListState L;
+    L.sv = ref new ScrollViewer();
+    L.outer = ref new StackPanel();
+    L.lead = ref new Border();
+    L.trail = ref new Border();
+    auto rows = ref new StackPanel();
+    L.lead->Height = 0;
+    L.trail->Height = 0;
+    L.outer->Children->Append(L.lead);
+    L.outer->Children->Append(rows);
+    L.outer->Children->Append(L.trail);
+    L.sv->Content = L.outer;
+    L.sv->VerticalScrollBarVisibility = ScrollBarVisibility::Auto;
+    L.first = L.count = L.nrows = 0;
+    L.est = 48;
+    L.stick_end = L.pinned = false;
+    L.settle = false;
+    L.has_anchor = false;
+    L.anchor_top = 0;
+    L.sent = false;
+    L.sent_start = L.sent_end = 0;
+    L.sent_at_end = false;
+    L.near_start = false;
+
+    L.sv->ViewChanged += ref new Windows::Foundation::EventHandler<ScrollViewerViewChangedEventArgs^>(
+        [id](Object^, ScrollViewerViewChangedEventArgs^ e) {
+            try { list_view_changed(id, e->IsIntermediate); }
+            catch (...) { host_log("[azimuth] list view change threw"); }
+        });
+    /* rows growing or shrinking by themselves (an image arrives, text wraps) */
+    rows->SizeChanged += ref new SizeChangedEventHandler(
+        [id](Object^, SizeChangedEventArgs^) {
+            auto it = s_lists.find(id);
+            if (it != s_lists.end()) it->second.settle = true;
+        });
+    L.sv->SizeChanged += ref new SizeChangedEventHandler(
+        [id](Object^, SizeChangedEventArgs^) {
+            auto it = s_lists.find(id);
+            if (it != s_lists.end()) it->second.settle = true;
+        });
+    L.sv->LayoutUpdated += ref new Windows::Foundation::EventHandler<Object^>(
+        [id](Object^, Object^) {
+            auto it = s_lists.find(id);
+            if (it == s_lists.end() || !it->second.settle) return;
+            try { list_settle(id); }
+            catch (...) { host_log("[azimuth] list settle threw"); }
+        });
+
+    r.el = L.sv;
+    r.container = rows;
+    s_lists[id] = L;
+}
+
+/* A tap that reached a list unclaimed belongs to the row it landed in, if
+   the guest listens for rowPress (the server list does: its rows have no
+   press of their own). */
+static bool row_tap(int32_t list_id, TappedRoutedEventArgs^ e)
+{
+    auto it = s_nodes.find(list_id);
+    if (it == s_nodes.end() || it->second.vk != PVK_LIST || !it->second.container)
+        return false;
+    DependencyObject^ rows = it->second.container;
+    DependencyObject^ row = nullptr;
+    auto at = dynamic_cast<DependencyObject^>(e->OriginalSource);
+    for (int guard = 0; at && guard < 200; guard++) {
+        auto parent = VisualTreeHelper::GetParent(at);
+        if (parent == rows) { row = at; break; }
+        at = parent;
+    }
+    if (!row) return false;
+
+    int32_t index = -1;
+    view_tree_lock();
+    const ViewNode *n = view_tree_get(list_id);
+    if (n && view_tree_node_has_event(n, "rowPress")) {
+        for (int32_t i = 0; i < n->nchildren; i++) {
+            auto c = s_nodes.find(n->children[i]);
+            if (c == s_nodes.end() || static_cast<DependencyObject^>(c->second.el) != row) continue;
+            double first = 0;
+            prop_number(n, PROP_FIRST, &first);
+            index = (int32_t)first + i;
+            break;
+        }
+    }
+    view_tree_unlock();
+    if (index < 0) return false;
+    press_hide();
+    host_row_press(list_id, index);
+    return true;
+}
+
 /* ---- Creating the element for a node (once per CREATE) ---- */
 
 static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
@@ -928,6 +1271,8 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
         auto grid = ref new Grid();
         r.el = grid;
         r.container = grid;
+    } else if (vk == PVK_LIST && !flow_is_horizontal(node)) {
+        list_create(nid, r);
     } else if (is_scroll_kind(vk)) {
         auto sv = ref new ScrollViewer();
         auto sp = ref new StackPanel();
@@ -969,6 +1314,8 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
                 if (pressable) {
                     press_hide();
                     host_press(nid);
+                    e->Handled = true;
+                } else if (row_tap(nid, e)) {
                     e->Handled = true;
                 }
             });
@@ -1054,6 +1401,14 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
         apply_image(safe_cast<Border^>(r.el), node);
     } else if (vk == PVK_INPUT) {
         apply_input(r.input, node, fresh);
+    } else if (is_scroll_kind(vk)) {
+        auto fe = safe_cast<FrameworkElement^>(r.el);
+        double v;
+        if (prop_number(node, PROP_WIDTH, &v) && v > 0) fe->Width = v;
+        else fe->ClearValue(FrameworkElement::WidthProperty);
+        if (prop_number(node, PROP_HEIGHT, &v) && v > 0) fe->Height = v;
+        else fe->ClearValue(FrameworkElement::HeightProperty);
+        if (vk == PVK_LIST) list_changed(node, r, fresh);
     }
     apply_transform(node, r);
     if (r.container) apply_clip(node, r);
@@ -1445,6 +1800,7 @@ static void layout_children(const ViewNode *node, Realized &r, const std::vector
         return;
     }
 
+    if (vk == PVK_LIST) list_take_anchor(node->id, r);
     place_children(r, kids);
 
     if (is_layer_kind(vk)) {
@@ -1484,6 +1840,7 @@ static void layout_children(const ViewNode *node, Realized &r, const std::vector
     } else {
         for (size_t i = 0; i < kids.size(); i++)
             base_slot(kids[i].el, kids[i].node, kids[i].vk, Thickness(0));
+        if (vk == PVK_LIST) list_changed(node, r, false);
     }
 }
 
@@ -1498,6 +1855,7 @@ static void discard_node(int32_t id)
     } catch (...) { }
     s_nodes.erase(it);
     s_known_text.erase(id);
+    s_lists.erase(id);
     s_stat_removed++;
 }
 
@@ -1592,6 +1950,7 @@ static void reset_all(void)
 {
     try { s_root_panel->Children->Clear(); } catch (...) { }
     s_nodes.clear();
+    s_lists.clear();
     s_known_text.clear();
     s_root_id = 0;
     press_hide();

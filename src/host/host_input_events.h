@@ -54,6 +54,19 @@ void host_press(int32_t node_id);
 /* A link in a text node's spans was tapped: "linkPress" {url}. */
 void host_link_press(int32_t node_id, const char *url);
 
+/* A list row was tapped and nothing inside it took the tap: Leyline's
+ * rowPress {index, epoch}.  index is the row's position in the whole list
+ * (the list's "first" plus its place among the rows the guest has sent). */
+void host_row_press(int32_t list_id, int32_t index);
+
+/* The rows of a list now on screen: Leyline's range {start, end, epoch,
+ * scrolling, atEnd, screenStart, screenEnd}; end is one past the last. */
+void host_list_range(int32_t list_id, int32_t start, int32_t end, int scrolling, int at_end);
+
+/* An event without a payload ("scrollSettle", "startReached"), sent if the
+ * node listens for it. */
+void host_list_event(int32_t list_id, const char *name);
+
 /*
  * Get the current event counter for a node. Returns 0 if the node has
  * no tracked counter yet. Used by forceValue to check freshness:
