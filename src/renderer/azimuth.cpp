@@ -477,6 +477,24 @@ static double view_scale(void)
     return s_scale;
 }
 
+/* The phone has no WebP decoder, and Discord asks its CDN for WebP.  The
+   CDN serves the same picture as PNG under the other extension, and its
+   media proxy takes a format parameter. */
+static std::string decodable_url(const char *src)
+{
+    std::string url(src);
+    if (url.find("discordapp.") == std::string::npos && url.find("discord.com") == std::string::npos)
+        return url;
+    size_t q = url.find('?');
+    size_t path_end = q == std::string::npos ? url.size() : q;
+    if (path_end >= 5 && url.compare(path_end - 5, 5, ".webp") == 0)
+        url.replace(path_end - 5, 5, ".png");
+    size_t f = url.find("format=webp");
+    if (f != std::string::npos)
+        url.replace(f, 11, "format=png");
+    return url;
+}
+
 /* ---- Discord's own drawables: res://<name> and emoji://<codepoints> ----
  * PNG files in the store the setup page fills (apk_assets.h).  A drawable
  * with a tint is an alpha mask painted in that colour, as Android's
@@ -728,7 +746,7 @@ static void apply_image(Border^ box, const ViewNode *node)
             if (nat_w) box->Width = 0;
             if (nat_h) box->Height = 0;
         }
-        bmp->UriSource = ref new Windows::Foundation::Uri(want);
+        bmp->UriSource = ref new Windows::Foundation::Uri(to_pstr(decodable_url(src).c_str()));
         brush->ImageSource = bmp;
     } catch (...) {
     }
