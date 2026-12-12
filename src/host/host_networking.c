@@ -340,7 +340,11 @@ static char *wv_strdup(const Wv *v)
     return s;
 }
 
-static void handle_request(const FrameHdr *hdr)
+/* Starts the request a frame describes.  body is what to send (the
+   frame's own body for request, the file's bytes for upload);
+   content_type, when given, is added unless the guest set one. */
+static void start_request(const FrameHdr *hdr, const uint8_t *body, size_t body_len,
+                          const char *content_type)
 {
     WireArena arena;
     Wv decoded;
@@ -465,11 +469,11 @@ static void handle_request(const FrameHdr *hdr)
         }
 
         /* Request body */
-        if (hdr->body && hdr->body_len > 0) {
-            work->req_body = (uint8_t *)malloc(hdr->body_len);
+        if (body && body_len > 0) {
+            work->req_body = (uint8_t *)malloc(body_len);
             if (work->req_body) {
-                memcpy(work->req_body, hdr->body, hdr->body_len);
-                work->req_body_len = hdr->body_len;
+                memcpy(work->req_body, body, body_len);
+                work->req_body_len = body_len;
             }
         }
 
@@ -538,6 +542,23 @@ static void handle_request(const FrameHdr *hdr)
             }
         }
 
+        if (content_type) {
+            int has = 0;
+            for (i = 0; i < req.hdr_count; i++)
+                if (_stricmp(req.hdr_names[i], "content-type") == 0) has = 1;
+            if (!has) {
+                char **nn = (char **)realloc(req.hdr_names, (size_t)(req.hdr_count + 1) * sizeof(char *));
+                char **nv = nn ? (char **)realloc(req.hdr_values, (size_t)(req.hdr_count + 1) * sizeof(char *)) : NULL;
+                if (nn) req.hdr_names = nn;
+                if (nv) {
+                    req.hdr_values = nv;
+                    req.hdr_names[req.hdr_count] = _strdup("Content-Type");
+                    req.hdr_values[req.hdr_count] = _strdup(content_type);
+                    req.hdr_count++;
+                }
+            }
+        }
+
         /* Wanted response headers */
         req.wanted_resp_hdrs = NULL;
         req.nwanted = 0;
@@ -559,11 +580,11 @@ static void handle_request(const FrameHdr *hdr)
         /* Request body */
         req.body = NULL;
         req.body_len = 0;
-        if (hdr->body && hdr->body_len > 0) {
-            req.body = (uint8_t *)malloc(hdr->body_len);
+        if (body && body_len > 0) {
+            req.body = (uint8_t *)malloc(body_len);
             if (req.body) {
-                memcpy(req.body, hdr->body, hdr->body_len);
-                req.body_len = hdr->body_len;
+                memcpy(req.body, body, body_len);
+                req.body_len = body_len;
             }
         }
 
@@ -588,6 +609,117 @@ static void handle_request(const FrameHdr *hdr)
 
     wire_arena_free(&arena);
 }
+
+static void handle_request(const FrameHdr *hdr)
+{
+    start_request(hdr, hdr->body, hdr->body_len, NULL);
+}
+
+#ifdef _WIN32
+/* ---- upload (169): a request whose body is a picked file ----
+ * {id, method, url, headers, file: handle, contentType, offset,
+ * responseHeaders}: the same fields as request plus the file.  The bytes
+ * come from the media layer, then it is an ordinary request; the guest
+ * hears @upload {id, sent, total} and, when the server has answered, the
+ * usual @http. */
+#include "wp_media.h"
+
+typedef struct {
+    uint8_t *args;
+    int32_t  args_len;
+    char    *content_type;
+    int64_t  offset;
+} UploadCtx;
+
+static void upload_progress(int32_t id, int64_t sent, int64_t total)
+{
+    WireWriter w;
+    uint8_t *args;
+    size_t args_len;
+    ww_init(&w);
+    ww_object(&w, 3);
+    ww_u16(&w, 417);            /* id */
+    ww_integer(&w, id);
+    ww_u16(&w, 432);            /* sent */
+    ww_long_integer(&w, sent);
+    ww_u16(&w, 412);            /* total */
+    ww_long_integer(&w, total);
+    args = ww_take(&w, &args_len);
+    if (args) {
+        host_send_event(EVENT_UPLOAD, args, args_len, NULL, 0);
+        free(args);
+    }
+}
+
+static void upload_bytes(int32_t id, const uint8_t *data, size_t len, int64_t total,
+                         const char *error, void *ctx)
+{
+    UploadCtx *u = (UploadCtx *)ctx;
+    if (error) {
+        fire_response(id, 0, NULL, NULL, 0, NULL, 0, error);
+    } else {
+        FrameHdr h;
+        char lb[120];
+        memset(&h, 0, sizeof(h));
+        h.kind = 1;
+        h.module = 43;
+        h.method = 168;
+        h.args = u->args;
+        h.args_len = u->args_len;
+        snprintf(lb, sizeof(lb), "[net] #%d upload: %u bytes of a picked file", (int)id, (unsigned)len);
+        host_log(lb);
+        upload_progress(id, u->offset, total);
+        start_request(&h, data, len, u->content_type ? u->content_type : "application/octet-stream");
+        /* the request layer does not report as it sends: say it is all on
+           its way, the @http that follows says how it went */
+        upload_progress(id, total, total);
+    }
+    free(u->args);
+    free(u->content_type);
+    free(u);
+}
+
+static void handle_upload(const FrameHdr *hdr)
+{
+    WireArena arena;
+    Wv decoded;
+    const Wv *id_val, *file_val, *ct_val, *off_val;
+    UploadCtx *u;
+    char handle[64];
+
+    wire_arena_init(&arena, 8192);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) != 0) {
+        wire_arena_free(&arena);
+        return;
+    }
+    id_val = wv_obj_get(&decoded, 417);
+    file_val = wv_obj_get(&decoded, 427);
+    ct_val = wv_obj_get(&decoded, 428);
+    off_val = wv_obj_get(&decoded, 429);
+    if (!id_val || id_val->tag != WV_I32) {
+        wire_arena_free(&arena);
+        return;
+    }
+    if (!file_val || file_val->tag != WV_STR || file_val->v.str.len >= (int32_t)sizeof(handle)) {
+        fire_response(id_val->v.i32, 0, NULL, NULL, 0, NULL, 0, "bad request: no file");
+        wire_arena_free(&arena);
+        return;
+    }
+    memcpy(handle, file_val->v.str.data, (size_t)file_val->v.str.len);
+    handle[file_val->v.str.len] = 0;
+
+    u = (UploadCtx *)calloc(1, sizeof(UploadCtx));
+    u->args = (uint8_t *)malloc((size_t)hdr->args_len);
+    memcpy(u->args, hdr->args, (size_t)hdr->args_len);
+    u->args_len = hdr->args_len;
+    u->content_type = wv_strdup(ct_val);
+    if (off_val && off_val->tag == WV_I32) u->offset = off_val->v.i32;
+    else if (off_val && off_val->tag == WV_I64) u->offset = off_val->v.i64;
+    if (u->offset < 0) u->offset = 0;
+    wp_media_read(id_val->v.i32, handle, u->offset, -1, upload_bytes, u);
+    wire_arena_free(&arena);
+}
+#endif
 
 extern void host_log(const char *msg);
 
@@ -625,6 +757,9 @@ static jobject networking_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
     switch (hdr->method) {
     case 167: handle_cancel(hdr); break;
     case 168: handle_request(hdr); break;
+#ifdef _WIN32
+    case 169: handle_upload(hdr); break;
+#endif
     default: break;
     }
     return NULL;

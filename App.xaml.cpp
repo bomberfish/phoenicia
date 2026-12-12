@@ -6,6 +6,7 @@
 #include "SetupPage.xaml.h"
 #include "setup_app.h"
 #include "apk_assets.h"
+#include "wp_media.h"
 
 using namespace Phoenicia;
 using namespace Platform;
@@ -179,6 +180,15 @@ void App::OnActivated(IActivatedEventArgs^ e)
         auto args = dynamic_cast<FileOpenPickerContinuationEventArgs^>(e);
         auto rootFrame = EnsureFrame();
         InitPaths();
+
+        /* an attachment picked for Discord, not an APK for the setup page */
+        if (args != nullptr && wp_media_continue(args->Files, args->ContinuationData))
+        {
+            if (rootFrame->Content == nullptr)
+                rootFrame->Navigate(MainPage::typeid);
+            Window::Current->Activate();
+            return;
+        }
 
         /* If the app was killed while the picker was open, nothing is
            showing yet: bring the setup page back to take the files. */

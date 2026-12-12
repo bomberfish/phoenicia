@@ -45,6 +45,7 @@
 
 static const char *g_capabilities[] = {
     "DeviceInfo",
+    "MediaPicker",
     "Networking",
     "Orientation",
     "Storage",

@@ -159,6 +159,11 @@
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
+    <ClCompile Include="src\host\host_media.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
     <ClCompile Include="src\host\host_motion.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
@@ -396,6 +401,7 @@
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
     <ClCompile Include="src\platform\wp_http.cpp" />
+    <ClCompile Include="src\platform\wp_media.cpp" />
     <ClCompile Include="src\platform\wp_sysinfo.cpp" />
     <ClCompile Include="src\platform\wp_websocket.cpp" />
     <ClInclude Include="src\platform\dev_websocket.h" />

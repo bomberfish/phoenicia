@@ -42,5 +42,6 @@
   <Capabilities>
     <Capability Name="internetClientServer" />
     <Capability Name="privateNetworkClientServer" />
+    <Capability Name="picturesLibrary" />
   </Capabilities>
 </Package>

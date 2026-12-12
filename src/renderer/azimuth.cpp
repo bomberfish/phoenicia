@@ -21,6 +21,7 @@
 #include "viewkind_map.h"
 #include "apk_assets.h"
 #include "settings.h"
+#include "wp_media.h"
 
 #include <collection.h>
 #include <string>
@@ -900,6 +901,33 @@ static void apply_image(Border^ box, const ViewNode *node)
         src = view_tree_node_str(node, PROP_URI);
     if (src && apply_res_image(box, node, src, !has_w && !fill_w, !has_h && !fill_h))
         return;
+    if (src && strncmp(src, "picked://", 9) == 0) {
+        /* a picture from the phone, known by its MediaPicker handle: the
+           system's own thumbnail of it, at about the size shown */
+        String^ tag = to_pstr(src);
+        if (String::CompareOrdinal(dynamic_cast<String^>(box->Tag), tag) == 0) return;
+        box->Tag = tag;
+        brush->ImageSource = nullptr;
+        auto file = wp_media_storage_file(src);
+        if (!file) return;
+        double side = (has_w && w > h ? w : h) * view_scale();
+        unsigned px = side >= 64 ? (unsigned)side : 256;
+        Platform::WeakReference wbox(box);
+        concurrency::create_task(file->GetThumbnailAsync(
+            Windows::Storage::FileProperties::ThumbnailMode::SingleItem, px))
+        .then([wbox, tag](concurrency::task<Windows::Storage::FileProperties::StorageItemThumbnail^> t) {
+            try {
+                auto thumb = t.get();
+                auto b = wbox.Resolve<Border>();
+                if (!thumb || !b || String::CompareOrdinal(dynamic_cast<String^>(b->Tag), tag) != 0) return;
+                auto bmp = ref new Imaging::BitmapImage();
+                bmp->SetSource(thumb);
+                if (auto br = dynamic_cast<ImageBrush^>(b->Background)) br->ImageSource = bmp;
+            } catch (...) {
+            }
+        }, concurrency::task_continuation_context::use_current());
+        return;
+    }
     String^ want = to_pstr(src);
     String^ have = dynamic_cast<String^>(box->Tag);
     if (have != nullptr && String::CompareOrdinal(have, want) == 0)

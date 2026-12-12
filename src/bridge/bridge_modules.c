@@ -42,6 +42,7 @@ extern void host_crypto_register(void);
 extern void host_database_register(void);
 extern void host_strings_register(void);
 extern void host_uimanager_register(void);
+extern void host_media_register(void);
 extern void host_stubs_register(void);
 
 void bridge_modules_init(void)
@@ -63,5 +64,6 @@ void bridge_modules_init(void)
     host_uimanager_register();
 
     /* Stubs for everything else */
+    host_media_register();
     host_stubs_register();
 }

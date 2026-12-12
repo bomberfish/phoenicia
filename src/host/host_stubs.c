@@ -245,7 +245,6 @@ void host_stubs_register(void)
     bridge_register_module(MODULE_APP_ATTEST,       null_handler, NULL);
     bridge_register_module(MODULE_GOOGLE_PLAY_BILLING, null_handler, NULL);
     bridge_register_module(MODULE_STORE_KIT,        null_handler, NULL);
-    bridge_register_module(MODULE_MEDIA_PICKER,     null_handler, NULL);
     bridge_register_module(MODULE_MEDIA_TRANSCODER, null_handler, NULL);
     bridge_register_module(MODULE_DIGITAL_CREDENTIALS, null_handler, NULL);
     bridge_register_module(MODULE_ON_DEMAND_RESOURCE,  null_handler, NULL);
