@@ -3459,11 +3459,55 @@ static void snapshots_start(void)
 }
 #endif /* AZIMUTH_SNAPSHOTS */
 
+/* The on-screen keyboard.  Left alone, the phone slides the whole page up
+   to keep the focused box in sight, and does not always slide it back when
+   the keyboard goes (the back key hides it but leaves the box focused).
+   Instead the page is made shorter by the keyboard's height while it is
+   up, as an Android window resizes: the composer sits on the keyboard and
+   the list above it gets shorter. */
+static void keyboard_room(double height)
+{
+    if (!s_root_panel) return;
+    if (height < 0) height = 0;
+    Thickness m = s_root_panel->Margin;
+    if (m.Bottom == height) return;
+    m.Bottom = height;
+    s_root_panel->Margin = m;
+    char lb[80];
+    _snprintf(lb, sizeof(lb), "[azimuth] keyboard takes %.0f", height);
+    lb[sizeof(lb) - 1] = 0;
+    host_log(lb);
+}
+
+static void keyboard_watch(void)
+{
+    static bool watching = false;
+    if (watching) return;
+    watching = true;
+    try {
+        using namespace Windows::UI::ViewManagement;
+        auto pane = InputPane::GetForCurrentView();
+        pane->Showing += ref new Windows::Foundation::TypedEventHandler<InputPane^, InputPaneVisibilityEventArgs^>(
+            [](InputPane^, InputPaneVisibilityEventArgs^ a) {
+                a->EnsuredFocusedElementInView = true;      /* no slide */
+                keyboard_room(a->OccludedRect.Height);
+            });
+        pane->Hiding += ref new Windows::Foundation::TypedEventHandler<InputPane^, InputPaneVisibilityEventArgs^>(
+            [](InputPane^, InputPaneVisibilityEventArgs^ a) {
+                a->EnsuredFocusedElementInView = true;
+                keyboard_room(0);
+            });
+    } catch (...) {
+        host_log("[azimuth] no input pane to watch");
+    }
+}
+
 /* ---- Public API ---- */
 
 extern "C" void azimuth_init(void *root_panel)
 {
     s_root_panel = reinterpret_cast<Panel^>(root_panel);
+    keyboard_watch();
     s_nodes.clear();
     s_known_text.clear();
     s_forced_serial.clear();
