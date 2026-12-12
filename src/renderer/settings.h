@@ -13,8 +13,9 @@
 extern "C" {
 #endif
 
-/* 1: text is set in Discord's typeface, gg sans;
- * 0: in the phone's own, Segoe WP (the default). */
+/* 1: text is set in Discord's typeface, gg sans; 0: in the phone's own,
+ * Segoe WP (the default).  The page shows it the other way round, as a
+ * "System font" switch that is on by default. */
 int phx_setting_discord_font(void);
 
 /* 1: the phone's accent colour stands in for Discord's blurple (the

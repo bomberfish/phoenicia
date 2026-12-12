@@ -29,7 +29,8 @@ static uint32_t      s_accent_argb = 0xFF5865F2;
 /* Where the choices are kept.  (Earlier builds used "discordFont" and
    "phoneAccent", with the opposite defaults; those are left unread, so a
    phone that only ever ran them starts from the defaults below.) */
-#define KEY_DISCORD_FONT "typeface.discord"
+#define KEY_DISCORD_FONT "typeface.discord"     /* as first asked: "Discord typeface" */
+#define KEY_SYSTEM_FONT  "typeface.system"      /* as asked now: "System font" */
 #define KEY_PHONE_ACCENT "accent.phone"
 #define KEY_ROUNDING     "corners.rounding"
 
@@ -184,10 +185,10 @@ static void set_rounding(int choice)
     azimuth_restyle();
 }
 
-static void set_discord_font(bool on)
+static void set_system_font(bool on)
 {
-    InterlockedExchange(&s_discord_font, on ? 1 : 0);
-    write_flag(KEY_DISCORD_FONT, on);
+    InterlockedExchange(&s_discord_font, on ? 0 : 1);
+    write_flag(KEY_SYSTEM_FONT, on);
     azimuth_restyle();
 }
 
@@ -232,9 +233,9 @@ static void open_view(void)
     scroll->VerticalScrollBarVisibility = ScrollBarVisibility::Auto;
     auto list = ref new StackPanel();
     list->Margin = Thickness(19, 0, 19, 24);
-    add_toggle(list, "Discord typeface",
-               "On, text is set in gg sans, as in Discord's own apps. Off, in Segoe WP, like the rest of the phone.",
-               s_discord_font != 0, set_discord_font);
+    add_toggle(list, "System font",
+               "On, text is set in Segoe WP, like the rest of the phone. Off, in gg sans, as in Discord's own apps.",
+               s_discord_font == 0, set_system_font);
     add_toggle(list, "Phone accent colour",
                "On, your phone's accent colour takes the place of Discord's blurple on buttons, badges and highlights.",
                s_phone_accent != 0, set_phone_accent);
@@ -261,7 +262,7 @@ extern "C" void phx_settings_set(int discord_font, int phone_accent)
         ref new Windows::UI::Core::DispatchedHandler([discord_font, phone_accent]() {
             InterlockedExchange(&s_discord_font, discord_font ? 1 : 0);
             InterlockedExchange(&s_phone_accent, phone_accent ? 1 : 0);
-            write_flag(KEY_DISCORD_FONT, discord_font != 0);
+            write_flag(KEY_SYSTEM_FONT, discord_font == 0);
             write_flag(KEY_PHONE_ACCENT, phone_accent != 0);
             azimuth_restyle();
         }));
@@ -296,7 +297,10 @@ extern "C" void phx_settings_attach(void *page, void *overlay)
     (void)page;
     s_overlay = reinterpret_cast<Panel^>(overlay);
 
-    InterlockedExchange(&s_discord_font, read_flag(KEY_DISCORD_FONT, false) ? 1 : 0);
+    /* the switch is "System font" now; a choice made while it was
+       "Discord typeface" still counts, turned round */
+    InterlockedExchange(&s_discord_font,
+                        read_flag(KEY_SYSTEM_FONT, !read_flag(KEY_DISCORD_FONT, false)) ? 0 : 1);
     InterlockedExchange(&s_phone_accent, read_flag(KEY_PHONE_ACCENT, true) ? 1 : 0);
     {
         int mode = read_int(KEY_ROUNDING, 3);
