@@ -97,27 +97,69 @@ static jobject data_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 /* Clipboard (17)                                                     */
 /* ------------------------------------------------------------------ */
 
+#ifdef _WIN32
+extern void wp_clipboard_set_text(const char *utf8, size_t len);
+#else
+static void wp_clipboard_set_text(const char *utf8, size_t len) { (void)utf8; (void)len; }
+#endif
+
+/* As Leyline's (mh/c1.java): the text of getString and setString travels
+ * as the frame's body, not as a field.  setItem carries {type, text} and
+ * the item's bytes; only its text can be put on the phone's clipboard. */
 static jobject clipboard_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
     (void)ctx;
     switch (hdr->method) {
-    case 104: { /* getString → empty string */
+    case 104: { /* getString: nothing to read back; pasting is the text box's own */
         WireWriter w;
         uint8_t *a;
         size_t al;
         jobject r;
 
         ww_init(&w);
-        ww_object(&w, 1);
-        ww_u16(&w, 0);
-        ww_string_c(&w, "");
+        ww_object(&w, 0);
         a = ww_take(&w, &al);
-        r = bridge_make_reply(env, hdr, a, al, NULL, 0);
+        r = bridge_make_reply(env, hdr, a, al, (const uint8_t *)"", 0);
         free(a);
         return r;
     }
-    case 105: /* setItem */
+    case 105: { /* setItem */
+        WireArena arena;
+        Wv decoded;
+        const char *text = NULL;
+        size_t text_len = 0;
+        int32_t i;
+
+        wire_arena_init(&arena, 4096);
+        if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) == 0 &&
+            decoded.tag == WV_OBJ) {
+            /* two strings, a MIME type and the text: the text is the one
+               that is not shaped like a type */
+            for (i = 0; i < decoded.v.obj.n; i++) {
+                const Wv *v = &decoded.v.obj.vals[i];
+                const char *str;
+                size_t len;
+                if (v->tag != WV_STR) continue;
+                str = (const char *)v->v.str.data;
+                len = (size_t)v->v.str.len;
+                if (len < 40 && memchr(str, '/', len) && !memchr(str, ' ', len) && text)
+                    continue;
+                if (!text || !(len < 40 && memchr(str, '/', len) && !memchr(str, ' ', len))) {
+                    text = str;
+                    text_len = len;
+                }
+            }
+        }
+        fprintf(stderr, "[clipboard] setItem: %d byte text, %d byte body\n",
+                (int)text_len, (int)hdr->body_len);
+        if (text && text_len) wp_clipboard_set_text(text, text_len);
+        wire_arena_free(&arena);
+        return reply_empty(env, hdr);
+    }
     case 106: /* setString */
+        fprintf(stderr, "[clipboard] setString: %d bytes\n", (int)hdr->body_len);
+        if (hdr->body && hdr->body_len)
+            wp_clipboard_set_text((const char *)hdr->body, hdr->body_len);
         return reply_empty(env, hdr);
     default:
         return NULL;
