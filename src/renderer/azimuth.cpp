@@ -115,6 +115,7 @@ static SolidColorBrush^ color_from_prop(const VtProp *p)
 #define RK_JUSTIFY        260
 #define RK_MAX_WIDTH      296
 #define RK_MIN_HEIGHT     299
+#define RK_MIN_WIDTH      301
 #define RK_RADIUS         388
 #define RK_RADIUS_BL      389
 #define RK_RADIUS_BR      390
@@ -439,16 +440,38 @@ static void apply_view(Border^ border, const ViewNode *node)
     double v;
     CornerRadius cr;
     double radius = (prop_number(node, RK_RADIUS, &v) && v > 0) ? v : 0;
-    cr.TopLeft = cr.TopRight = cr.BottomLeft = cr.BottomRight = radius;
+    cr.TopLeft     = (prop_number(node, RK_RADIUS_TL, &v) && v > 0) ? v : radius;
+    cr.TopRight    = (prop_number(node, RK_RADIUS_TR, &v) && v > 0) ? v : radius;
+    cr.BottomRight = (prop_number(node, RK_RADIUS_BR, &v) && v > 0) ? v : radius;
+    cr.BottomLeft  = (prop_number(node, RK_RADIUS_BL, &v) && v > 0) ? v : radius;
     border->CornerRadius = cr;
     border->MinHeight = (prop_number(node, RK_MIN_HEIGHT, &v) && v > 0) ? v : 0;
+    border->MinWidth = (prop_number(node, RK_MIN_WIDTH, &v) && v > 0) ? v : 0;
+    if (prop_number(node, RK_MAX_WIDTH, &v) && v > 0) border->MaxWidth = v;
+    else border->ClearValue(FrameworkElement::MaxWidthProperty);
+    if (prop_number(node, RK_MAX_HEIGHT, &v) && v > 0) border->MaxHeight = v;
+    else border->ClearValue(FrameworkElement::MaxHeightProperty);
+
+    /* Android draws the border over the edge of the background, inside the
+       view's bounds; XAML's takes room from the content, so the padding
+       gives that room back */
+    double bw = (prop_number(node, PROP_BORDER_WIDTH, &v) && v > 0) ? v : 0;
+    SolidColorBrush^ bc = bw > 0 ? prop_brush(node, PROP_BORDER_COLOR) : nullptr;
+    if (!bc) bw = 0;
+    border->BorderBrush = bc;
+    border->BorderThickness = Thickness(bw);
 
     /* a pressable panel needs a brush to be hit-testable */
     SolidColorBrush^ bg = prop_brush(node, PROP_BACKGROUND);
     if (!bg && node_pressable(node))
         bg = ref new SolidColorBrush(Windows::UI::Colors::Transparent);
     border->Background = bg;
-    border->Padding = get_thickness(node, PROP_PADDING);
+    Thickness pad = get_thickness(node, PROP_PADDING);
+    pad.Left = pad.Left > bw ? pad.Left - bw : 0;
+    pad.Top = pad.Top > bw ? pad.Top - bw : 0;
+    pad.Right = pad.Right > bw ? pad.Right - bw : 0;
+    pad.Bottom = pad.Bottom > bw ? pad.Bottom - bw : 0;
+    border->Padding = pad;
 
     if (prop_number(node, PROP_WIDTH, &v) && v > 0) border->Width = v;
     else border->ClearValue(FrameworkElement::WidthProperty);
@@ -1267,7 +1290,15 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
         r.container = sp;
     } else if (is_text_kind(vk)) {
         r.el = ref new TextBlock();
-    } else if (is_layer_kind(vk) || vk == PVK_NAVIGATOR) {
+    } else if (is_layer_kind(vk)) {
+        /* a z-stack: a Grid for the layers, in a Border for what a Grid
+           cannot have (padding, rounded corners, a border) */
+        auto border = ref new Border();
+        auto grid = ref new Grid();
+        border->Child = grid;
+        r.el = border;
+        r.container = grid;
+    } else if (vk == PVK_NAVIGATOR) {
         auto grid = ref new Grid();
         r.el = grid;
         r.container = grid;
@@ -1391,12 +1422,14 @@ static void apply_clip(const ViewNode *node, Realized &r)
 static void apply_props(const ViewNode *node, Realized &r, bool fresh)
 {
     viewkind_t vk = r.vk;
-    if (is_flow_kind(vk)) {
+    double opacity;
+    if (is_flow_kind(vk) || is_layer_kind(vk)) {
         apply_view(safe_cast<Border^>(r.el), node);
     } else if (is_text_kind(vk)) {
         apply_text(safe_cast<TextBlock^>(r.el), node);
-    } else if (is_layer_kind(vk) || vk == PVK_NAVIGATOR) {
+    } else if (vk == PVK_NAVIGATOR) {
         apply_panel_bg(safe_cast<Panel^>(r.el), node);
+        r.el->Opacity = prop_number(node, PROP_OPACITY, &opacity) ? opacity : 1.0;
     } else if (vk == PVK_IMAGE) {
         apply_image(safe_cast<Border^>(r.el), node);
     } else if (vk == PVK_INPUT) {
@@ -1409,6 +1442,9 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
         if (prop_number(node, PROP_HEIGHT, &v) && v > 0) fe->Height = v;
         else fe->ClearValue(FrameworkElement::HeightProperty);
         if (vk == PVK_LIST) list_changed(node, r, fresh);
+        r.el->Opacity = prop_number(node, PROP_OPACITY, &opacity) ? opacity : 1.0;
+    } else if (vk != PVK_INPUT) {
+        r.el->Opacity = prop_number(node, PROP_OPACITY, &opacity) ? opacity : 1.0;
     }
     apply_transform(node, r);
     if (r.container) apply_clip(node, r);
@@ -1439,9 +1475,10 @@ static void apply_motion(const ViewNode *node, Realized &r)
         double a = m_val(m, 7);
         r.el->Opacity = !(a > 0) ? 0 : a > 1 ? 1 : a;
     }
+    bool box = is_flow_kind(r.vk) || is_layer_kind(r.vk);      /* a Border with a background */
     if (m_has(m, 8)) {
         if (border) {
-            if (is_flow_kind(r.vk)) border->Background = brush_argb((uint32_t)m->bits[8]);
+            if (box) border->Background = brush_argb((uint32_t)m->bits[8]);
         } else if (auto panel = dynamic_cast<Panel^>(r.el)) {
             panel->Background = brush_argb((uint32_t)m->bits[8]);
         }
@@ -1456,7 +1493,9 @@ static void apply_motion(const ViewNode *node, Realized &r)
         if (auto tb = dynamic_cast<TextBlock^>(r.el))
             tb->Foreground = brush_argb((uint32_t)m->bits[12]);
     }
-    if ((m_has(m, 17) || m_has(m, 27)) && border && is_flow_kind(r.vk)) {
+    if (m_has(m, 10) && border && box)
+        border->BorderBrush = brush_argb((uint32_t)m->bits[10]);
+    if ((m_has(m, 17) || m_has(m, 27)) && border && box) {
         Thickness pad = get_thickness(node, PROP_PADDING);
         double v;
         if (m_has(m, 27) && (v = m_val(m, 27)) == v) pad.Top = v > 0 ? v : 0;
@@ -1805,12 +1844,10 @@ static void layout_children(const ViewNode *node, Realized &r, const std::vector
 
     if (is_layer_kind(vk)) {
         /* a z-stack: children are layered on top of each other (background
-           image, content, overlays).  Grid has no Padding on 8.1: give it
-           to the children as margin. */
-        Thickness pad = get_thickness(node, PROP_PADDING);
+           image, content, overlays); the padding is its Border's */
         for (size_t i = 0; i < kids.size(); i++) {
             auto fe = dynamic_cast<FrameworkElement^>(kids[i].el);
-            base_slot(kids[i].el, kids[i].node, kids[i].vk, pad);
+            base_slot(kids[i].el, kids[i].node, kids[i].vk, Thickness(0));
             if (fe) { Grid::SetRow(fe, 0); Grid::SetColumn(fe, 0); }
         }
     } else if (vk == PVK_NAVIGATOR) {
