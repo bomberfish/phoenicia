@@ -47,6 +47,7 @@ extern "C" {
 #define PROP_VALUE      543
 #define PROP_WIDTH      553
 #define PROP_ZINDEX     562
+#define PROP_WORKLET    733
 #define PROP_PRESS      614
 #define PROP_SUBMIT     628
 
@@ -77,7 +78,9 @@ typedef struct {
         int64_t     i64;
         double      f64;
         struct { char *data; int32_t len; } str;
-        struct { char **strings; int32_t count; } arr;
+        /* an array keeps its strings, and every element as a 32-bit word
+           too (f64 as f32 bits), which is what worklets are made of */
+        struct { char **strings; int32_t count; int32_t *words; int32_t nwords; } arr;
         float rect[4];
     } v;
 } VtProp;
@@ -147,6 +150,34 @@ const ForceValue *view_tree_node_force_value(const ViewNode *node);
 
 /* Count of nodes in the tree. */
 int view_tree_node_count(void);
+
+/* ---- Motion ----
+ * The guest animates views natively: a view's worklet prop binds some of its
+ * properties to numbered slots, and MOTION ops set the slots (or spring them
+ * to a target).  This is the state of the slots as it affects one view. */
+enum {
+    VT_MOTION_TX    = 1 << 0,
+    VT_MOTION_TY    = 1 << 1,
+    VT_MOTION_SCALE = 1 << 2,
+    VT_MOTION_ROT   = 1 << 3,
+    VT_MOTION_ALPHA = 1 << 4,
+    VT_MOTION_BG    = 1 << 5
+};
+
+typedef struct {
+    unsigned has;         /* VT_MOTION_* for the channels the slots drive */
+    float    tx, ty, scale, rotation, alpha;
+    uint32_t background;  /* ARGB */
+} VtMotion;
+
+/* Nonzero if the node has a worklet. */
+int view_tree_node_has_worklet(const ViewNode *node);
+
+/* Evaluates the node's worklet against the current slots. */
+void view_tree_node_motion(const ViewNode *node, VtMotion *out);
+
+/* Grows whenever a MOTION op changes a slot. */
+uint32_t view_tree_motion_rev(void);
 
 #ifdef __cplusplus
 }

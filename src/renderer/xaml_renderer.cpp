@@ -159,6 +159,7 @@ struct Realized {
     uint32_t   gen;
     uint32_t   props_rev;
     uint32_t   children_rev;
+    uint32_t   motion_rev;  /* view_tree_motion_rev() the motion was applied at */
     std::vector<int32_t> placed;   /* ids of the children in container, in order */
 };
 
@@ -552,6 +553,40 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
     if (!fresh) s_stat_updated++;
 }
 
+/* The guest's native animations (see view_tree.h, Motion): what the slots
+   say now overrides the view's own opacity, background and transform. */
+static void apply_motion(const ViewNode *node, Realized &r)
+{
+    VtMotion m;
+    view_tree_node_motion(node, &m);
+    if (!m.has) return;
+    if (m.has & VT_MOTION_ALPHA) {
+        double a = m.alpha;
+        r.el->Opacity = a < 0 ? 0 : a > 1 ? 1 : a;
+    }
+    if (m.has & VT_MOTION_BG) {
+        if (auto border = dynamic_cast<Border^>(r.el)) {
+            if (is_flow_kind(r.vk)) border->Background = brush_argb(m.background);
+        } else if (auto panel = dynamic_cast<Panel^>(r.el)) {
+            panel->Background = brush_argb(m.background);
+        }
+    }
+    if (m.has & (VT_MOTION_TX | VT_MOTION_TY | VT_MOTION_SCALE | VT_MOTION_ROT)) {
+        auto ct = dynamic_cast<CompositeTransform^>(r.el->RenderTransform);
+        if (!ct) {
+            ct = ref new CompositeTransform();
+            r.el->RenderTransform = ct;
+            r.el->RenderTransformOrigin = Windows::Foundation::Point(0.5f, 0.5f);
+        }
+        ct->TranslateX = (m.has & VT_MOTION_TX) ? m.tx : 0;
+        ct->TranslateY = (m.has & VT_MOTION_TY) ? m.ty : 0;
+        double sc = (m.has & VT_MOTION_SCALE) ? m.scale : 1;
+        ct->ScaleX = sc;
+        ct->ScaleY = sc;
+        ct->Rotation = (m.has & VT_MOTION_ROT) ? m.rotation : 0;
+    }
+}
+
 /* ---- Placing children: existing elements are moved, never remade ---- */
 
 static void remove_from_panel(Panel^ panel, UIElement^ el)
@@ -892,6 +927,7 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
         made.gen = node->gen;
         made.props_rev = 0;
         made.children_rev = 0;
+        made.motion_rev = 0;
         it = s_nodes.insert(std::make_pair(id, made)).first;
         fresh = true;
     }
@@ -902,6 +938,11 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
         apply_props(node, r, fresh);
         r.props_rev = node->props_rev;
         *changed = true;
+        r.motion_rev = 0;
+    }
+    if (r.motion_rev != view_tree_motion_rev() && view_tree_node_has_worklet(node)) {
+        apply_motion(node, r);
+        r.motion_rev = view_tree_motion_rev();
     }
 
     if (r.container) {

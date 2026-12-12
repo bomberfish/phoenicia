@@ -104,11 +104,12 @@ static void node_free_props(ViewNode *n)
     for (i = 0; i < n->prop_count; i++) {
         if (n->props[i].tag == WV_STR && n->props[i].v.str.data) {
             free(n->props[i].v.str.data);
-        } else if (n->props[i].tag == WV_ARR && n->props[i].v.arr.strings) {
+        } else if (n->props[i].tag == WV_ARR) {
             int32_t ai;
             for (ai = 0; ai < n->props[i].v.arr.count; ai++)
                 free(n->props[i].v.arr.strings[ai]);
             free(n->props[i].v.arr.strings);
+            free(n->props[i].v.arr.words);
         }
     }
     free(n->props);
@@ -175,6 +176,24 @@ static void ht_remove(int32_t id)
 
 /* ---- Prop deep copy ---- */
 
+/* An array element as a 32-bit word.  The guest writes worklet words that
+   do not fit an i32 as i64 (they are the bits of a u32) and floats as f64. */
+static int32_t wv_word(const Wv *wv)
+{
+    switch (wv->tag) {
+    case WV_BOOL: return wv->v.boolean ? 1 : 0;
+    case WV_I32:  return wv->v.i32;
+    case WV_I64:  return (int32_t)(uint32_t)wv->v.i64;
+    case WV_F64: {
+        float f = (float)wv->v.f64;
+        int32_t w;
+        memcpy(&w, &f, 4);
+        return w;
+    }
+    default:      return 0;
+    }
+}
+
 static VtProp prop_from_wv(uint16_t key, const Wv *wv)
 {
     VtProp p;
@@ -232,6 +251,14 @@ static VtProp prop_from_wv(uint16_t key, const Wv *wv)
         }
         p.v.arr.strings = strings;
         p.v.arr.count = scount;
+        if (count > 0) {
+            p.v.arr.words = (int32_t *)malloc((size_t)count * sizeof(int32_t));
+            if (p.v.arr.words) {
+                for (si = 0; si < count; si++)
+                    p.v.arr.words[si] = wv_word(&wv->v.arr.items[si]);
+                p.v.arr.nwords = count;
+            }
+        }
         break;
     }
     case WV_RECT:
@@ -275,11 +302,12 @@ static void node_merge_props(ViewNode *n, const Wv *props)
             if (n->props[j].key == key) {
                 if (n->props[j].tag == WV_STR && n->props[j].v.str.data) {
                     free(n->props[j].v.str.data);
-                } else if (n->props[j].tag == WV_ARR && n->props[j].v.arr.strings) {
+                } else if (n->props[j].tag == WV_ARR) {
                     int32_t ai;
                     for (ai = 0; ai < n->props[j].v.arr.count; ai++)
                         free(n->props[j].v.arr.strings[ai]);
                     free(n->props[j].v.arr.strings);
+                    free(n->props[j].v.arr.words);
                 }
                 n->props[j] = prop_from_wv(key, &props->v.obj.vals[i]);
                 found = 1;
@@ -502,6 +530,244 @@ static void detach_node(int32_t id)
     }
 }
 
+/* ---- Motion ----
+ *
+ * Slots are f32s the guest numbers itself.  A MOTION op is a run of
+ * commands; the ones that move slots are
+ *   SET     8  slot value
+ *   SPRING  2  slot id kind target mass stiffness damping ...
+ * and the others (gesture programs and their bindings) are skipped by
+ * their lengths.  A spring jumps straight to its target for now.
+ *
+ * Worklets come in several kinds, told apart by their first word:
+ *   WK_BIND    channels read slots directly
+ *              [magic, count, (channel, argb, s0, s1, s2, s3) * count]
+ *   WK_INTERP  channels follow one slot through a piecewise-linear map
+ *              [magic, src, _, divisor, _ * 10, npoints, x * npoints,
+ *               _, nout, (channel, npoints, y * npoints) * nout, ...]
+ */
+
+#define MC_SET     8
+#define MC_SPRING  2
+#define WK_BIND    (-1792780819)
+#define WK_INTERP  1887472117
+
+static float   *s_mslots;
+static uint8_t *s_mset;
+static int32_t  s_mcap;
+static uint32_t s_motion_rev;
+
+static float word_f(int32_t w)
+{
+    float f;
+    memcpy(&f, &w, 4);
+    return f;
+}
+
+static void slot_put(int32_t slot, int32_t bits)
+{
+    if (slot < 0 || slot >= (1 << 20))
+        return;
+    if (slot >= s_mcap) {
+        int32_t cap = s_mcap ? s_mcap : 1024;
+        float *ns;
+        uint8_t *nm;
+        while (cap <= slot) cap *= 2;
+        ns = (float *)realloc(s_mslots, (size_t)cap * sizeof(float));
+        if (!ns) return;
+        s_mslots = ns;
+        nm = (uint8_t *)realloc(s_mset, (size_t)cap);
+        if (!nm) return;
+        s_mset = nm;
+        memset(s_mset + s_mcap, 0, (size_t)(cap - s_mcap));
+        s_mcap = cap;
+    }
+    s_mslots[slot] = word_f(bits);
+    s_mset[slot] = 1;
+}
+
+static int slot_get(int32_t slot, float *out)
+{
+    if (slot < 0 || slot >= s_mcap || !s_mset[slot])
+        return 0;
+    *out = s_mslots[slot];
+    return 1;
+}
+
+static void motion_run(const int32_t *w, int32_t n)
+{
+    int32_t i = 0;
+    int moved = 0;
+    while (i < n) {
+        switch (w[i]) {
+        case MC_SET:
+            if (i + 3 > n) goto done;
+            slot_put(w[i + 1], w[i + 2]);
+            moved = 1;
+            i += 3;
+            break;
+        case MC_SPRING:
+            if (i + 5 > n) goto done;
+            if (w[i + 3] == 2) {                    /* this guest's layout */
+                slot_put(w[i + 1], w[i + 4]);
+                i += 12;
+            } else if (w[i + 3] == 7 && w[i + 4] == 2 && i + 6 <= n) {
+                slot_put(w[i + 1], w[i + 5]);       /* sunbird's */
+                i += 13;
+            } else {
+                goto done;
+            }
+            moved = 1;
+            break;
+        case 9:  i += 2; break;
+        case 21: i += 5; break;
+        case 22:
+            if (i + 4 > n || w[i + 3] < 0) goto done;
+            i += 4 + w[i + 3];
+            break;
+        case 23: i += 2; break;
+        default:
+            goto done;
+        }
+    }
+done:
+    if (moved)
+        s_motion_rev++;
+}
+
+static const VtProp *node_prop(const ViewNode *node, uint16_t key)
+{
+    int32_t i;
+    for (i = 0; i < node->prop_count; i++)
+        if (node->props[i].key == key)
+            return &node->props[i];
+    return NULL;
+}
+
+static uint32_t argb_lerp(uint32_t a, uint32_t b, float t)
+{
+    uint32_t out = 0;
+    int sh;
+    for (sh = 0; sh < 32; sh += 8) {
+        float ca = (float)((a >> sh) & 0xff), cb = (float)((b >> sh) & 0xff);
+        int c = (int)(ca + (cb - ca) * t + 0.5f);
+        out |= (uint32_t)(c < 0 ? 0 : c > 255 ? 255 : c) << sh;
+    }
+    return out;
+}
+
+static uint8_t byte_of(float v)
+{
+    return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v + 0.5f);
+}
+
+static void motion_set(VtMotion *m, int32_t channel, float v)
+{
+    switch (channel) {
+    case 1: m->tx = v; m->has |= VT_MOTION_TX; break;
+    case 2: m->ty = v; m->has |= VT_MOTION_TY; break;
+    case 3: m->scale = v; m->has |= VT_MOTION_SCALE; break;
+    case 6: m->rotation = v; m->has |= VT_MOTION_ROT; break;
+    case 7: m->alpha = v; m->has |= VT_MOTION_ALPHA; break;
+    default: break;
+    }
+}
+
+static void eval_bind(const int32_t *w, int32_t n, VtMotion *m)
+{
+    int32_t count = w[1], k;
+    for (k = 0; k < count && 2 + 6 * (k + 1) <= n; k++) {
+        const int32_t *e = w + 2 + 6 * k;
+        float v[4];
+        if (e[1]) {
+            if (e[0] != 8) continue;
+            if (!slot_get(e[2], &v[0]) || !slot_get(e[3], &v[1]) ||
+                !slot_get(e[4], &v[2]) || !slot_get(e[5], &v[3]))
+                continue;
+            m->background = ((uint32_t)byte_of(v[0]) << 24) | ((uint32_t)byte_of(v[1]) << 16) |
+                            ((uint32_t)byte_of(v[2]) << 8) | byte_of(v[3]);
+            m->has |= VT_MOTION_BG;
+        } else if (slot_get(e[2], &v[0])) {
+            motion_set(m, e[0], v[0]);
+        }
+    }
+}
+
+static void eval_interp(const int32_t *w, int32_t n, VtMotion *m)
+{
+    float x, div;
+    int32_t npts, p, nout, o, seg = 0;
+    const int32_t *xs;
+    float t = 0;
+    if (n < 17 || !slot_get(w[1], &x))
+        return;
+    div = word_f(w[3]);
+    if (div == div && div != 0)
+        x /= div;
+    npts = w[14];
+    if (npts < 1 || 15 + npts + 2 > n)
+        return;
+    xs = w + 15;
+    if (npts > 1) {
+        if (x <= word_f(xs[0])) {
+            seg = 0; t = 0;
+        } else if (x >= word_f(xs[npts - 1])) {
+            seg = npts - 2; t = 1;
+        } else {
+            for (seg = 0; seg < npts - 2 && x >= word_f(xs[seg + 1]); seg++)
+                ;
+            {
+                float x0 = word_f(xs[seg]), x1 = word_f(xs[seg + 1]);
+                t = x1 != x0 ? (x - x0) / (x1 - x0) : 0;
+            }
+        }
+    }
+    p = 15 + npts + 1;
+    nout = w[p++];
+    for (o = 0; o < nout; o++) {
+        int32_t ch, cnt;
+        const int32_t *ys;
+        if (p + 2 > n) return;
+        ch = w[p]; cnt = w[p + 1]; p += 2;
+        if (cnt != npts || p + cnt > n) return;
+        ys = w + p; p += cnt;
+        if (ch == 8) {
+            m->background = npts > 1 ? argb_lerp((uint32_t)ys[seg], (uint32_t)ys[seg + 1], t)
+                                     : (uint32_t)ys[0];
+            m->has |= VT_MOTION_BG;
+        } else if (ch != 10) {
+            float y0 = word_f(ys[seg]);
+            float y1 = npts > 1 ? word_f(ys[seg + 1]) : y0;
+            motion_set(m, ch, y0 + (y1 - y0) * t);
+        }
+    }
+}
+
+int view_tree_node_has_worklet(const ViewNode *node)
+{
+    const VtProp *p = node_prop(node, PROP_WORKLET);
+    return p && p->tag == WV_ARR && p->v.arr.nwords > 1;
+}
+
+void view_tree_node_motion(const ViewNode *node, VtMotion *out)
+{
+    const VtProp *p = node_prop(node, PROP_WORKLET);
+    memset(out, 0, sizeof(*out));
+    out->scale = 1;
+    out->alpha = 1;
+    if (!p || p->tag != WV_ARR || p->v.arr.nwords < 2)
+        return;
+    if (p->v.arr.words[0] == WK_BIND)
+        eval_bind(p->v.arr.words, p->v.arr.nwords, out);
+    else if (p->v.arr.words[0] == WK_INTERP)
+        eval_interp(p->v.arr.words, p->v.arr.nwords, out);
+}
+
+uint32_t view_tree_motion_rev(void)
+{
+    return s_motion_rev;
+}
+
 /* ---- Op callback ---- */
 
 static void ops_cb(uint8_t op, int32_t id,
@@ -566,6 +832,9 @@ static void ops_cb(uint8_t op, int32_t id,
     case OP_REQUESTFRAME:
         s_frame_requested = 1;
         break;
+    case OP_MOTION:
+        motion_run(kids, nkids);
+        break;
     case OP_CHILDEDITS: {
         slot = ht_find(id);
         if (!slot || nedits <= 0)
@@ -604,6 +873,11 @@ void view_tree_destroy(void)
     s_root = 0;
     s_focused = 0;
     s_node_count = 0;
+    free(s_mslots);
+    free(s_mset);
+    s_mslots = NULL;
+    s_mset = NULL;
+    s_mcap = 0;
 }
 
 void view_tree_apply_ops(const uint8_t *batch, size_t len)
