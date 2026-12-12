@@ -2,9 +2,10 @@
  * settings.cpp — Phoenicia's own settings and the page that shows them.
  *
  * The page is built in code and shown over the guest's UI, in MainPage's
- * overlay panel: a standard Windows Phone settings page (title, header, a
- * list of toggle switches) on black.  It opens from the app bar, which
- * stays minimised to its ellipsis while Discord is on screen.
+ * overlay panel: a standard Windows Phone settings page (title, header,
+ * switches and a list picker) in the phone's theme.  It opens from the
+ * "Phoenicia Settings" row that Azimuth adds at the top of Discord's own
+ * settings screen, and the back button closes it.
  */
 #include "pch.h"
 #include "settings.h"
@@ -171,12 +172,6 @@ static void set_phone_accent(bool on)
     azimuth_restyle();
 }
 
-static void show_bar(bool show)
-{
-    if (s_page && s_page->BottomAppBar)
-        s_page->BottomAppBar->Visibility = show ? Visibility::Visible : Visibility::Collapsed;
-}
-
 static void open_view(void)
 {
     if (s_view || !s_overlay) return;
@@ -227,7 +222,6 @@ static void open_view(void)
 
     s_overlay->Children->Append(root);
     s_view = root;
-    show_bar(false);
 }
 
 extern "C" void phx_settings_set(int discord_font, int phone_accent)
@@ -265,13 +259,12 @@ extern "C" int phx_settings_back(void)
     if (s_overlay && s_overlay->Children->IndexOf(s_view, &idx))
         s_overlay->Children->RemoveAt(idx);
     s_view = nullptr;
-    show_bar(true);
     return 1;
 }
 
 extern "C" void phx_settings_attach(void *page, void *overlay)
 {
-    s_page = reinterpret_cast<Page^>(page);
+    (void)page;
     s_overlay = reinterpret_cast<Panel^>(overlay);
 
     InterlockedExchange(&s_discord_font, read_flag(KEY_DISCORD_FONT, false) ? 1 : 0);
@@ -283,22 +276,5 @@ extern "C" void phx_settings_attach(void *page, void *overlay)
     if (auto accent = dynamic_cast<SolidColorBrush^>(theme_brush("PhoneAccentBrush"))) {
         Color c = accent->Color;
         s_accent_argb = 0xFF000000u | ((uint32_t)c.R << 16) | ((uint32_t)c.G << 8) | c.B;
-    }
-
-    /* the app bar: only its ellipsis shows until it is pulled up */
-    try {
-        auto bar = ref new CommandBar();
-        bar->ClosedDisplayMode = AppBarClosedDisplayMode::Minimal;
-        bar->RequestedTheme = ElementTheme::Dark;
-        bar->Background = ref new SolidColorBrush(Colors::Black);
-        auto item = ref new AppBarButton();
-        item->Label = "settings";
-        item->Click += ref new RoutedEventHandler([](Object^, RoutedEventArgs^) {
-            try { open_view(); } catch (...) { host_log("[settings] could not open"); }
-        });
-        bar->SecondaryCommands->Append(item);
-        s_page->BottomAppBar = bar;
-    } catch (...) {
-        host_log("[settings] no app bar");
     }
 }

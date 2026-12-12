@@ -2,7 +2,7 @@
  * settings.h — Phoenicia's own settings (not Discord's).
  *
  * Kept in the app's LocalSettings and shown on a page of their own, which
- * opens from the "settings" entry of the app bar's menu.
+ * opens from the "Phoenicia Settings" row at the top of Discord's settings.
  */
 #ifndef PHOENICIA_SETTINGS_H
 #define PHOENICIA_SETTINGS_H
@@ -28,8 +28,8 @@ int phx_setting_rounding(void);
 /* The phone's accent colour, ARGB. */
 uint32_t phx_accent_argb(void);
 
-/* Read the settings and put the app bar on the page.  page is the Page^,
- * overlay the Panel^ the settings view is shown in.  UI thread. */
+/* Read the settings.  page is the Page^, overlay the Panel^ the settings
+ * view is shown in.  UI thread. */
 void phx_settings_attach(void *page, void *overlay);
 
 /* Change the two settings (as the switches on the page do).  Any thread. */

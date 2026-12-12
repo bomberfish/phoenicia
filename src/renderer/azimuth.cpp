@@ -812,8 +812,8 @@ static void res_load(const std::string &key, const std::string &path, bool has_t
 
 /* Shows a res:// or emoji:// source in the image's brush.  Returns false
    if src is neither. */
-static bool apply_res_image(Border^ box, const ViewNode *node, const char *src,
-                            bool nat_w, bool nat_h)
+static bool res_into(Border^ box, const char *src, bool has_tint, uint32_t tint,
+                     bool nat_w, bool nat_h)
 {
     char path[600];
     float w_dp = 0, h_dp = 0;
@@ -829,15 +829,6 @@ static bool apply_res_image(Border^ box, const ViewNode *node, const char *src,
         return false;
     }
 
-    bool has_tint = false;
-    uint32_t tint = 0;
-    for (int32_t i = 0; i < node->prop_count; i++) {
-        const VtProp *p = &node->props[i];
-        if (p->key != RK_TINT) continue;
-        if (p->tag == WV_I32) { tint = (uint32_t)p->v.i32; has_tint = true; }
-        else if (p->tag == WV_I64) { tint = (uint32_t)p->v.i64; has_tint = true; }
-        break;
-    }
     if (has_tint) tint = themed(tint);
 
     char tail[24];
@@ -2553,6 +2544,168 @@ static void discard_node(int32_t id)
     s_stat_removed++;
 }
 
+/* ---- "Phoenicia Settings", in Discord's own settings ----
+ * Discord's settings screen is the guest's, and the guest knows nothing of
+ * Phoenicia.  So the renderer adds a card of its own above the first
+ * section, with one row that opens Phoenicia's settings page: when the
+ * "Account" row (testID settings.row.account) is realized, the section
+ * around it is remembered, and the card is placed before that section
+ * among its parent's children.  The card is no node of the view tree; it
+ * has an id no guest node has, and wears the Account row's colours, so it
+ * follows Discord's theme. */
+#define PHX_ROW_ID      (-7001)
+#define RK_TEST_ID      9
+
+static int32_t   s_sync_path[260];          /* the nodes above the one being synced */
+static int32_t   s_settings_section = 0;    /* the section the card goes before */
+static int32_t   s_settings_account = 0;    /* the row whose look it copies */
+static ViewNode  s_phx_row_node;            /* what layout sees: a plain view */
+
+static bool first_color(int32_t id, const char *kind, uint16_t key, uint32_t *out, int depth)
+{
+    const ViewNode *n = view_tree_get(id);
+    if (!n || depth > 8) return false;
+    if (strcmp(n->kind, kind) == 0) {
+        for (int32_t i = 0; i < n->prop_count; i++) {
+            if (n->props[i].key != key) continue;
+            if (n->props[i].tag == WV_I32) { *out = (uint32_t)n->props[i].v.i32; return true; }
+            if (n->props[i].tag == WV_I64) { *out = (uint32_t)n->props[i].v.i64; return true; }
+        }
+    }
+    for (int32_t i = 0; i < n->nchildren; i++)
+        if (first_color(n->children[i], kind, key, out, depth + 1)) return true;
+    return false;
+}
+
+static Border^ phx_icon(const char *src, double w, double h, uint32_t tint)
+{
+    auto box = ref new Border();
+    box->Width = w;
+    box->Height = h;
+    auto brush = ref new ImageBrush();
+    brush->Stretch = Stretch::Uniform;
+    box->Background = brush;
+    res_into(box, src, true, tint, false, false);
+    return box;
+}
+
+/* The card, made once; its look is redone when what it depends on changes. */
+static UIElement^ phx_settings_row(void)
+{
+    static Border^ s_card;
+    if (!s_card) {
+        s_card = ref new Border();
+        s_card->Tapped += ref new TappedEventHandler([](Object^, TappedRoutedEventArgs^ e) {
+            press_hide();
+            phx_settings_open();
+            e->Handled = true;
+        });
+    }
+    uint32_t back = 0x1497979F, text = 0xFFDCDDDE, dim = 0xFF96989D;
+    const ViewNode *account = view_tree_get(s_settings_account);
+    if (account) {
+        first_color(s_settings_account, "view", PROP_BACKGROUND, &back, 0);
+        first_color(s_settings_account, "text", PROP_COLOR, &text, 0);
+        /* the chevron is the row's last picture: the dimmer of its two tints */
+        uint32_t tint = 0;
+        if (first_color(s_settings_account, "image", RK_TINT, &tint, 0)) dim = tint;
+    }
+    char sig[96];
+    _snprintf(sig, sizeof(sig), "%08x %08x %08x %d %d %d %08x", (unsigned)back, (unsigned)text, (unsigned)dim,
+              phx_setting_discord_font(), phx_setting_rounding(), phx_setting_phone_accent(),
+              (unsigned)phx_accent_argb());
+    sig[sizeof(sig) - 1] = 0;
+    String^ tag = to_pstr(sig);
+    if (String::CompareOrdinal(dynamic_cast<String^>(s_card->Tag), tag) == 0)
+        return s_card;
+    s_card->Tag = tag;
+
+    double radius = 12;
+    int rounding = phx_setting_rounding();
+    if (rounding == 0) radius *= 0.4;
+    else if (rounding == 2) radius *= 1.6;
+    else if (rounding == 3) radius = 0;
+    CornerRadius cr;
+    cr.TopLeft = cr.TopRight = cr.BottomLeft = cr.BottomRight = radius;
+    s_card->CornerRadius = cr;
+    s_card->Background = brush_argb(back);
+
+    auto row = ref new Grid();
+    row->MinHeight = 32;               /* 56 with the padding, as Discord's rows */
+    row->Margin = Thickness(12, 12, 12, 12);
+    for (int i = 0; i < 3; i++) {
+        auto col = ref new ColumnDefinition();
+        col->Width = i == 1 ? GridLength(1, GridUnitType::Star) : GridLength(1, GridUnitType::Auto);
+        row->ColumnDefinitions->Append(col);
+    }
+    auto icon = phx_icon("res://ic_mana_settings", 24, 24, text);
+    icon->Margin = Thickness(4, 4, 16, 4);
+    icon->VerticalAlignment = VerticalAlignment::Center;
+    Grid::SetColumn(icon, 0);
+    row->Children->Append(icon);
+
+    auto label = ref new TextBlock();
+    label->Text = "Phoenicia Settings";
+    label->FontSize = 16;
+    label->Foreground = brush_argb(text);
+    label->VerticalAlignment = VerticalAlignment::Center;
+    label->TextTrimming = TextTrimming::CharacterEllipsis;
+    if (FontFamily^ face = gg_sans(500, false)) label->FontFamily = face;
+    else label->FontWeight = Windows::UI::Text::FontWeights::Medium;
+    Grid::SetColumn(label, 1);
+    row->Children->Append(label);
+
+    auto chevron = phx_icon("res://ic_mana_chevron_small_right", 12, 24, dim);
+    chevron->Margin = Thickness(8, 0, 8, 0);
+    chevron->VerticalAlignment = VerticalAlignment::Center;
+    Grid::SetColumn(chevron, 2);
+    row->Children->Append(chevron);
+
+    s_card->Child = row;
+    return s_card;
+}
+
+/* The card as a child for its parent's layout to place. */
+static void phx_row_kid(std::vector<Kid> &kids)
+{
+    UIElement^ el = phx_settings_row();
+    if (s_phx_row_node.id != PHX_ROW_ID) {
+        /* a plain view as wide as its parent, like the sections below it */
+        static VtProp s_props[1];
+        static char s_fill[] = "fill";
+        memset(&s_phx_row_node, 0, sizeof(s_phx_row_node));
+        memset(s_props, 0, sizeof(s_props));
+        s_props[0].key = PROP_WIDTH;
+        s_props[0].tag = WV_STR;
+        s_props[0].v.str.data = s_fill;
+        s_props[0].v.str.len = 4;
+        s_phx_row_node.id = PHX_ROW_ID;
+        s_phx_row_node.props = s_props;
+        s_phx_row_node.prop_count = 1;
+        strcpy_s(s_phx_row_node.kind, sizeof(s_phx_row_node.kind), "view");
+    }
+    auto it = s_nodes.find(PHX_ROW_ID);
+    if (it == s_nodes.end()) {
+        Realized made;
+        made.el = el;
+        made.container = nullptr;
+        made.parent = nullptr;
+        made.input = nullptr;
+        made.vk = PVK_VIEW;
+        made.secure = false;
+        made.gen = made.props_rev = made.children_rev = made.motion_rev = 0;
+        made.msize_w = made.msize_h = 0;
+        made.clip_token.Value = 0;
+        s_nodes.insert(std::make_pair((int32_t)PHX_ROW_ID, made));
+    }
+    Kid kid;
+    kid.id = PHX_ROW_ID;
+    kid.node = &s_phx_row_node;
+    kid.el = el;
+    kid.vk = PVK_VIEW;
+    kids.push_back(kid);
+}
+
 /* Bring the element of node `id` (and everything under it) up to date.
  * Returns the element; *changed says whether the node itself was made or
  * had its props re-applied, which means its parent must place it again. */
@@ -2562,6 +2715,7 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
     if (depth > 256) return nullptr;
     const ViewNode *node = view_tree_get(id);
     if (!node) return nullptr;
+    s_sync_path[depth] = id;
     viewkind_t vk = viewkind_from_string(node->kind);
 
     auto it = s_nodes.find(id);
@@ -2599,6 +2753,11 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
         r.props_rev = node->props_rev;
         *changed = true;
         r.motion_rev = 0;
+        /* Discord's settings: the section around the Account row */
+        if (depth >= 3 && prop_is(node, RK_TEST_ID, "settings.row.account")) {
+            s_settings_account = id;
+            s_settings_section = s_sync_path[depth - 2];
+        }
     }
     if (r.motion_rev != view_tree_node_motion_rev(node)) {
         apply_motion(node, r);
@@ -2624,6 +2783,7 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
             kid.el = cel;
             kid.vk = s_nodes[cid].vk;
             if (!kid.node) continue;
+            if (cid == s_settings_section) phx_row_kid(kids);     /* Phoenicia's row goes first */
             kids.push_back(kid);
             if (child_changed) relay = true;
         }
@@ -2717,7 +2877,7 @@ static void do_render_inner(void)
             /* DELETE: forget the elements of nodes that are gone */
             std::vector<int32_t> gone;
             for (auto it = s_nodes.begin(); it != s_nodes.end(); ++it)
-                if (!view_tree_get(it->first)) gone.push_back(it->first);
+                if (it->first != PHX_ROW_ID && !view_tree_get(it->first)) gone.push_back(it->first);
             for (size_t i = 0; i < gone.size(); i++)
                 discard_node(gone[i]);
         }
