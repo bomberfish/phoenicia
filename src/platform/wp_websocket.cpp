@@ -111,17 +111,18 @@ static String^ narrow_to_wide(const char *s, size_t len)
  * runs, so whichever comes first announces the socket. */
 static void announce_open(int32_t id)
 {
-    int send = 0;
     WS_LOCK();
     WpSocket *ws = find_socket(id);
     if (ws && !ws->open_sent) {
         ws->open_sent = 1;
         if (ws->socket && !ws->writer)
             ws->writer = ref new DataWriter(ws->socket->OutputStream);
-        send = 1;
+        /* queued before the lock is let go: the other caller (the connect
+           continuation or the first message) must not get its own event
+           into the queue ahead of this one */
+        host_websocket_event_open(id);
     }
     WS_UNLOCK();
-    if (send) host_websocket_event_open(id);
 }
 
 /* Compressed transport: collect frames until the zlib sync marker, inflate,
