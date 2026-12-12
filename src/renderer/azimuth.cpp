@@ -126,6 +126,7 @@ static SolidColorBrush^ color_from_prop(const VtProp *p)
 #define RK_SPANS          468
 #define RK_TRANSITION     533
 #define RK_TINT           522
+#define RK_HIDDEN         236
 #define RK_PRESS_FEEDBACK 376
 #define RK_CLIP           123
 #define RK_TRANSLATE_X    535
@@ -1306,7 +1307,8 @@ static void base_slot(UIElement^ el, const ViewNode *c, viewkind_t vk, Thickness
     m.Left += extra.Left; m.Top += extra.Top;
     m.Right += extra.Right; m.Bottom += extra.Bottom;
     fe->Margin = m;
-    fe->Visibility = Windows::UI::Xaml::Visibility::Visible;
+    fe->Visibility = view_tree_node_bool(c, RK_HIDDEN) ? Windows::UI::Xaml::Visibility::Collapsed
+                                                       : Windows::UI::Xaml::Visibility::Visible;
 
     /* paint/hit order among overlapping siblings, and click-through layers */
     double z = 0;
