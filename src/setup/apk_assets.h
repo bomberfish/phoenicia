@@ -1,0 +1,51 @@
+/*
+ * apk_assets.h — find Discord's APK resources in the local store that the
+ * setup screen fills (LocalCacheFolder\discord\359201\).
+ *
+ * The tables load on first use; lookups after that are binary searches.
+ * Safe to call from any thread.
+ */
+#ifndef PHOENIX_APK_ASSETS_H
+#define PHOENIX_APK_ASSETS_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Set once at startup, before any other call: the app's LocalCacheFolder
+   path (the store is <cache>\discord\359201) and the device's raw pixels per
+   view pixel (2.0 on a Lumia 1020), which picks the density bucket. */
+void apk_assets_configure(const char *local_folder, float scale);
+
+/* 1 when the store holds a complete install (its "complete" marker). */
+int apk_assets_ready(void);
+
+/* The store's directory, without a trailing separator ("" before
+   apk_assets_configure). */
+const char *apk_assets_root(void);
+
+/*
+ * Resolve a res:// drawable.  name is what follows "res://", e.g.
+ * "ic_mana_chat".  It goes through phoenix_fat_client_aliases.txt
+ * ("drawable <name> <resource>"), or is used as is when not aliased, and
+ * the best density present is chosen: the device's own, then higher ones
+ * (nearest first), then lower ones, then density-independent drawable/.
+ *
+ * On success returns 1, writes the absolute file path to out_path, and
+ * the size in dp from phoenix_rn_image_sizes.txt to *w_dp and *h_dp (NaN
+ * when the name isn't listed; either pointer may be NULL).  Returns 0 when not
+ * found (or out_path is too small).
+ */
+int apk_assets_resolve_drawable(const char *name, char *out_path, size_t n,
+                                float *w_dp, float *h_dp);
+
+/* Drop the loaded tables; the next call reloads them (after setup). */
+void apk_assets_reload(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

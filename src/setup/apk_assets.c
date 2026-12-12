@@ -1,0 +1,326 @@
+/*
+ * apk_assets.c — resource lookup over the store the setup screen fills.
+ * See apk_assets.h.
+ */
+#ifdef _MSC_VER
+#include "msvc_compat.h"
+#endif
+#include "apk_assets.h"
+#include "setup_fs.h"
+#include "setup_install.h"
+
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+static SRWLOCK s_lock = SRWLOCK_INIT;
+#define LOCK()   AcquireSRWLockExclusive(&s_lock)
+#define UNLOCK() ReleaseSRWLockExclusive(&s_lock)
+#define snprintf _snprintf
+#else
+#include <pthread.h>
+static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
+#define LOCK()   pthread_mutex_lock(&s_lock)
+#define UNLOCK() pthread_mutex_unlock(&s_lock)
+#endif
+
+typedef struct { const char *name, *res; } Alias;
+typedef struct { const char *name; float w, h; } Size;
+typedef struct { const char *res; const char *dir; const char *ext; int dpi; } File;
+
+static char   s_root[512];
+static float  s_scale = 2.0f;
+static int    s_loaded, s_ready;
+
+static char  *s_alias_buf, *s_size_buf, *s_list_buf[3];
+static Alias *s_alias; static int s_nalias;
+static Size  *s_size;  static int s_nsize;
+static File  *s_file;  static int s_nfile;
+
+static char *path_in_root(const char *rel)
+{
+    size_t a = strlen(s_root), b = strlen(rel), i;
+    char *p = (char *)malloc(a + b + 2);
+    if (!p) return NULL;
+    memcpy(p, s_root, a);
+    p[a] = SFS_SEP;
+    for (i = 0; i <= b; i++) p[a + 1 + i] = rel[i] == '/' ? SFS_SEP : rel[i];
+    return p;
+}
+
+static char *load(const char *rel)
+{
+    char *p = path_in_root(rel);
+    char *d = p ? (char *)sfs_read_all(p, NULL) : NULL;
+    free(p);
+    return d;
+}
+
+/* Split buf into lines in place; calls fn for each with up to 3 fields. */
+static void each_line(char *buf, void (*fn)(char **f, int nf, void *ctx), void *ctx)
+{
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n'), *f[3];
+        int nf = 0;
+        char *p = line;
+        if (nl) *nl = 0;
+        while (*p && nf < 3) {
+            while (*p == ' ' || *p == '\t' || *p == '\r') *p++ = 0;
+            if (!*p) break;
+            f[nf++] = p;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\r') p++;
+        }
+        while (*p) { if (*p == '\r') *p = 0; p++; }
+        if (nf) fn(f, nf, ctx);
+        line = nl ? nl + 1 : NULL;
+    }
+}
+
+static void on_alias(char **f, int nf, void *ctx)
+{
+    (void)ctx;
+    if (nf == 3 && !strcmp(f[0], "drawable")) {
+        s_alias[s_nalias].name = f[1];
+        s_alias[s_nalias].res = f[2];
+        s_nalias++;
+    }
+}
+
+static void on_size(char **f, int nf, void *ctx)
+{
+    (void)ctx;
+    if (nf == 3) {
+        s_size[s_nsize].name = f[0];
+        s_size[s_nsize].w = (float)atof(f[1]);
+        s_size[s_nsize].h = (float)atof(f[2]);
+        s_nsize++;
+    }
+}
+
+/* "drawable-xhdpi-v4" -> 320; plain/version-only qualifiers -> 0 (no
+   density); anything else (ldrtl, watch, night...) -> -1 (skip). */
+static int dir_dpi(const char *dir, size_t len)
+{
+    static const struct { const char *q; int dpi; } k[] = {
+        { "mdpi", 160 }, { "hdpi", 240 }, { "xhdpi", 320 }, { "xxhdpi", 480 },
+        { "xxxhdpi", 640 }, { "nodpi", 0 }, { "anydpi", 0 } };
+    size_t i = 8; /* past "drawable" */
+    int dpi = 0;
+    while (i < len) {
+        size_t j = i + 1, q;
+        int known = 0;
+        while (j < len && dir[j] != '-') j++;
+        /* qualifier dir[i+1 .. j) */
+        for (q = 0; q < sizeof(k) / sizeof(k[0]); q++)
+            if (strlen(k[q].q) == j - i - 1 && !memcmp(dir + i + 1, k[q].q, j - i - 1)) {
+                dpi = k[q].dpi;
+                known = 1;
+            }
+        if (!known && dir[i + 1] != 'v') return -1;
+        i = j;
+    }
+    return dpi;
+}
+
+static void on_file(char **f, int nf, void *ctx)
+{
+    char *path = f[0], *dir, *slash, *dot;
+    int dpi;
+    (void)ctx;
+    if (nf < 1 || path[0] == '#' || strncmp(path, "res/drawable", 12)) return;
+    dir = path + 4;
+    slash = strchr(dir, '/');
+    if (!slash) return;
+    dpi = dir_dpi(dir, (size_t)(slash - dir));
+    if (dpi < 0) return;
+    *slash = 0;
+    dot = strchr(slash + 1, '.');
+    if (!dot) return;
+    *dot = 0;
+    s_file[s_nfile].res = slash + 1;
+    s_file[s_nfile].dir = dir;
+    s_file[s_nfile].ext = dot + 1;
+    s_file[s_nfile].dpi = dpi;
+    s_nfile++;
+}
+
+static size_t count_lines(const char *s)
+{
+    size_t n = 1;
+    for (; s && *s; s++) if (*s == '\n') n++;
+    return n;
+}
+
+static int cmp_alias(const void *a, const void *b)
+{ return strcmp(((const Alias *)a)->name, ((const Alias *)b)->name); }
+static int cmp_size(const void *a, const void *b)
+{ return strcmp(((const Size *)a)->name, ((const Size *)b)->name); }
+static int cmp_file(const void *a, const void *b)
+{
+    const File *x = (const File *)a, *y = (const File *)b;
+    int c = strcmp(x->res, y->res);
+    return c ? c : x->dpi - y->dpi;
+}
+
+static void unload(void)
+{
+    int i;
+    free(s_alias_buf); free(s_size_buf);
+    for (i = 0; i < 3; i++) { free(s_list_buf[i]); s_list_buf[i] = NULL; }
+    free(s_alias); free(s_size); free(s_file);
+    s_alias_buf = s_size_buf = NULL;
+    s_alias = NULL; s_size = NULL; s_file = NULL;
+    s_nalias = s_nsize = s_nfile = 0;
+    s_loaded = s_ready = 0;
+}
+
+static void ensure_loaded(void)
+{
+    static const char *lists[3] = { "base.lst", "density.lst", "extra.lst" };
+    size_t nf = 0;
+    int i;
+    char *p;
+    if (s_loaded || !s_root[0]) return;
+    s_loaded = 1;
+
+    p = path_in_root("complete");
+    s_ready = p && sfs_file_size(p) >= 0;
+    free(p);
+
+    s_alias_buf = load("assets/phoenix_fat_client_aliases.txt");
+    if (s_alias_buf) {
+        s_alias = (Alias *)malloc(sizeof(Alias) * count_lines(s_alias_buf));
+        if (s_alias) {
+            each_line(s_alias_buf, on_alias, NULL);
+            qsort(s_alias, s_nalias, sizeof(Alias), cmp_alias);
+        }
+    }
+    s_size_buf = load("assets/phoenix_rn_image_sizes.txt");
+    if (s_size_buf) {
+        s_size = (Size *)malloc(sizeof(Size) * count_lines(s_size_buf));
+        if (s_size) {
+            each_line(s_size_buf, on_size, NULL);
+            qsort(s_size, s_nsize, sizeof(Size), cmp_size);
+        }
+    }
+    for (i = 0; i < 3; i++) {
+        s_list_buf[i] = load(lists[i]);
+        nf += count_lines(s_list_buf[i]);
+    }
+    s_file = (File *)malloc(sizeof(File) * nf);
+    if (s_file) {
+        for (i = 0; i < 3; i++)
+            if (s_list_buf[i]) each_line(s_list_buf[i], on_file, NULL);
+        qsort(s_file, s_nfile, sizeof(File), cmp_file);
+    }
+}
+
+void apk_assets_configure(const char *local_folder, float scale)
+{
+    LOCK();
+    unload();
+    snprintf(s_root, sizeof(s_root), "%s%c%s%c%s", local_folder ? local_folder : "",
+             SFS_SEP, "discord", SFS_SEP, SETUP_BUILD);
+    s_root[sizeof(s_root) - 1] = 0;
+    if (scale > 0.1f) s_scale = scale;
+    UNLOCK();
+}
+
+void apk_assets_reload(void)
+{
+    LOCK();
+    unload();
+    UNLOCK();
+}
+
+int apk_assets_ready(void)
+{
+    int r;
+    LOCK();
+    ensure_loaded();
+    r = s_ready;
+    UNLOCK();
+    return r;
+}
+
+const char *apk_assets_root(void)
+{
+    return s_root;
+}
+
+static float nan_f(void)
+{
+    uint32_t u = 0x7fc00000u;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+/* Lower is better. */
+static int rank(int dpi, int target)
+{
+    if (dpi == 0) return 100000;                 /* drawable/, last */
+    if (dpi == target) return 0;
+    if (dpi > target) return dpi - target;       /* higher, nearest first */
+    return 50000 + (target - dpi);               /* lower, nearest first */
+}
+
+int apk_assets_resolve_drawable(const char *name, char *out_path, size_t n,
+                                float *w_dp, float *h_dp)
+{
+    const char *res = name;
+    const Alias *a;
+    const Size *sz;
+    Alias akey;
+    Size skey;
+    int lo, hi, best = -1, best_rank = 0x7fffffff, target, found = 0;
+
+    if (w_dp) *w_dp = nan_f();
+    if (h_dp) *h_dp = nan_f();
+    if (!name || !*name) return 0;
+
+    LOCK();
+    ensure_loaded();
+
+    skey.name = name;
+    sz = s_size ? (const Size *)bsearch(&skey, s_size, s_nsize, sizeof(Size), cmp_size) : NULL;
+    if (sz) {
+        if (w_dp) *w_dp = sz->w;
+        if (h_dp) *h_dp = sz->h;
+    }
+
+    akey.name = name;
+    a = s_alias ? (const Alias *)bsearch(&akey, s_alias, s_nalias, sizeof(Alias), cmp_alias) : NULL;
+    if (a) res = a->res;
+
+    /* smallest bucket at or above the device's density */
+    {
+        float dpi = s_scale * 160.0f * 0.98f;
+        target = dpi <= 160 ? 160 : dpi <= 240 ? 240 : dpi <= 320 ? 320 : dpi <= 480 ? 480 : 640;
+    }
+
+    /* lower bound of res in s_file */
+    lo = 0; hi = s_nfile;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (strcmp(s_file[mid].res, res) < 0) lo = mid + 1; else hi = mid;
+    }
+    for (; lo < s_nfile && !strcmp(s_file[lo].res, res); lo++) {
+        int r = rank(s_file[lo].dpi, target);
+        if (r < best_rank) { best_rank = r; best = lo; }
+    }
+    if (best >= 0 && out_path && n) {
+        int w = snprintf(out_path, n, "%s%cres%c%s%c%s.%s", s_root, SFS_SEP, SFS_SEP,
+                         s_file[best].dir, SFS_SEP, s_file[best].res, s_file[best].ext);
+        found = w > 0 && (size_t)w < n;
+        if (!found) out_path[0] = 0;
+    } else if (out_path && n) {
+        out_path[0] = 0;
+    }
+    UNLOCK();
+    return found;
+}
