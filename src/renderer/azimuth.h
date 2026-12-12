@@ -1,16 +1,13 @@
 /*
- * xaml_renderer.h — WP8.1 XAML renderer for the binary-ops view tree.
+ * azimuth.h — Azimuth, the WP8.1 XAML renderer for the guest's view tree.
  *
  * Walks the ViewNode tree (view_tree.h) and creates/updates WP8.1 XAML
  * controls. Hooks up input events (text change, press, submit) to send
  * view event frames back to the guest via host_input_events.h.
- *
- * This replaces the old JSON-based renderer.cpp/xaml_bridge.cpp which
- * used view_node_t and string property names. The new renderer uses
- * ViewNode with u16 property keys from the binary ops protocol.
+ * (Discord's own Android counterpart is called Leyline.)
  */
-#ifndef XAML_RENDERER_H
-#define XAML_RENDERER_H
+#ifndef AZIMUTH_H
+#define AZIMUTH_H
 
 #include <stdint.h>
 
@@ -19,11 +16,11 @@ extern "C" {
 #endif
 
 /*
- * Initialize the XAML renderer. On WP8.1, root_panel is a pointer to
+ * Initialize Azimuth. On WP8.1, root_panel is a pointer to
  * the Panel^ that serves as the root container. On dev builds (no XAML),
  * pass NULL — the renderer becomes a no-op.
  */
-void xaml_renderer_init(void *root_panel);
+void azimuth_init(void *root_panel);
 
 /*
  * Re-render the XAML tree from the current view_tree state.
@@ -32,15 +29,15 @@ void xaml_renderer_init(void *root_panel);
  * The renderer diffs the view tree against its internal element map
  * and creates/updates/removes XAML elements as needed.
  */
-void xaml_renderer_update(void);
+void azimuth_update(void);
 
 /*
- * Tear down the XAML renderer and release all elements.
+ * Tear down Azimuth and release all elements.
  */
-void xaml_renderer_shutdown(void);
+void azimuth_shutdown(void);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* XAML_RENDERER_H */
+#endif /* AZIMUTH_H */

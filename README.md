@@ -29,7 +29,7 @@ Phoenicia loads Discord's native ARM shared libraries (extracted from the Androi
  |  Database     |                     |
  |  AccessSignIn |                     v
  |  DeviceInfo   |            +------------------+
- |  Timing       |            |  XAML renderer   |
+ |  Timing       |            |  Azimuth (XAML)  |
  |  Crypto       |            |  (WP8.1)        |
  |  ~55 stubs    |            |  Text TUI (dev)  |
  +---------------+            +------------------+
@@ -98,7 +98,7 @@ The guest owns the entire login state machine. The host does not inject tokens o
 
 ### Renderers
 
-- **XAML renderer** (`src/renderer/xaml_renderer.cpp`): C++/CX, walks the binary-ops view tree and creates WP8.1 XAML controls. Hooks TextBox changes to `host_input_text_change()` and taps to `host_press()`. Maps view kinds (text, input, scroll, stack, navigator, image) to XAML equivalents.
+- **Azimuth** (`src/renderer/azimuth.cpp`), the XAML renderer: C++/CX, walks the binary-ops view tree and creates WP8.1 XAML controls. Hooks TextBox changes to `host_input_text_change()` and taps to `host_press()`. Maps view kinds (text, input, scroll, stack, navigator, image) to XAML equivalents.
 - **Text TUI** (`src/renderer/text_tui.c`): Dumps the view tree to the terminal for development and debugging.
 
 ### Bionic shim
@@ -126,7 +126,7 @@ make
 ./phoenicia <path/to/liblibdiscord_wasm_host.so>  # real guest
 ```
 
-The dev build compiles ~28 C source files with zero warnings. It uses `dlopen`/`dlsym` for the guest library and curl for HTTP/WebSocket. The Bionic shim and XAML renderer are excluded (`#ifdef _WIN32`).
+The dev build compiles ~28 C source files with zero warnings. It uses `dlopen`/`dlsym` for the guest library and curl for HTTP/WebSocket. The Bionic shim and Azimuth (the XAML renderer) are excluded (`#ifdef _WIN32`).
 
 ### WP8.1 build
 
@@ -155,7 +155,7 @@ Both are loaded in sequence: host lib first (to resolve JNI entry points), then 
 src/
   bridge/       Wire codec, JNI shim, frame dispatch, module registration
   host/         Host modules, guest runtime loader, event queue
-  renderer/     View tree, XAML renderer, text TUI
+  renderer/     View tree, Azimuth (XAML renderer), text TUI
   shim/         Bionic ELF loader, symbol shims, ARM-state recovery (WP8.1 only)
   platform/     Dev-build backends (curl WebSocket)
   test/         Mock guest for testing without the real .so

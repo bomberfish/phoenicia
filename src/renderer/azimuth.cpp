@@ -1,5 +1,5 @@
 /*
- * xaml_renderer.cpp — WP8.1 XAML renderer for the binary-ops view tree.
+ * azimuth.cpp — Azimuth, the WP8.1 XAML renderer for the guest's view tree.
  *
  * Keeps one XAML element per view-tree node and updates it in place
  * (incremental: see "Retained elements" below).
@@ -10,10 +10,10 @@
  */
 
 #include "pch.h"
-/* #define XAML_SELFTEST 1 */   /* drives the sign-in form by itself: see below */   /* drive the sign-in form by itself: see below */
+/* #define AZIMUTH_SELFTEST 1 */   /* drives the sign-in form by itself: see below */   /* drive the sign-in form by itself: see below */
 
 #ifdef _WIN32
-#include "xaml_renderer.h"
+#include "azimuth.h"
 #include "view_tree.h"
 #include "wire.h"
 #include "host_input_events.h"
@@ -1003,7 +1003,7 @@ static void focus_node(int32_t id, int tries_left)
     try { ok = ctl->Focus(FocusState::Programmatic); } catch (...) { }
     {
         char lb[96];
-        _snprintf(lb, sizeof(lb), "[xaml] focus node=%d %s", (int)id,
+        _snprintf(lb, sizeof(lb), "[azimuth] focus node=%d %s", (int)id,
                   ok ? "ok" : (tries_left > 0 ? "not yet" : "refused"));
         lb[sizeof(lb) - 1] = 0;
         host_log(lb);
@@ -1065,13 +1065,13 @@ static void do_render_inner(void)
     view_tree_unlock();
 }
 
-/* ---- Self-test (off unless XAML_SELFTEST is defined) ----
+/* ---- Self-test (off unless AZIMUTH_SELFTEST is defined) ----
  * Drives the sign-in form without a finger: presses "Log In" on the welcome
  * screen, focuses the e-mail box, types into it one character at a time and
  * reports after every guest round trip whether the TextBox is still the
  * same object and still has the keyboard focus.  Then the same for the
  * password box.  Nothing is submitted; the fields are emptied at the end. */
-#ifdef XAML_SELFTEST
+#ifdef AZIMUTH_SELFTEST
 static int s_st_step = 0;
 static int s_st_wait = 0;
 static int32_t s_st_input[2];
@@ -1193,13 +1193,13 @@ static void st_start(void)
         });
     timer->Start();
 }
-#endif /* XAML_SELFTEST */
+#endif /* AZIMUTH_SELFTEST */
 
 /* ---- Snapshots (diagnostic) ----
  * Every 20 s for the first two minutes: a screenshot (snap_N.bmp) and a
  * view tree dump (tree_N.txt) in LocalFolder, to see what is on screen. */
-/* #define XAML_SNAPSHOTS 1 */
-#ifdef XAML_SNAPSHOTS
+/* #define AZIMUTH_SNAPSHOTS 1 */
+#ifdef AZIMUTH_SNAPSHOTS
 static std::string local_path(const char *name)
 {
     std::string p = to_utf8(Windows::Storage::ApplicationData::Current->LocalFolder->Path);
@@ -1263,11 +1263,11 @@ static void snapshot(int n)
             bname[sizeof(bname) - 1] = 0;
             write_bmp(local_path(bname).c_str(), px.data(), rtb->PixelWidth, rtb->PixelHeight);
             char lb[96];
-            _snprintf(lb, sizeof(lb), "[xaml] snapshot %d: %dx%d", n, rtb->PixelWidth, rtb->PixelHeight);
+            _snprintf(lb, sizeof(lb), "[azimuth] snapshot %d: %dx%d", n, rtb->PixelWidth, rtb->PixelHeight);
             lb[sizeof(lb) - 1] = 0;
             host_log(lb);
         } catch (...) {
-            host_log("[xaml] snapshot failed");
+            host_log("[azimuth] snapshot failed");
         }
     });
 }
@@ -1277,7 +1277,7 @@ static void snapshots_start(void)
     static bool started = false;
     if (started) return;
     started = true;
-    host_log("[xaml] snapshots on");
+    host_log("[azimuth] snapshots on");
     auto timer = ref new DispatcherTimer();
     Windows::Foundation::TimeSpan ts;
     ts.Duration = 200000000;    /* 20 s */
@@ -1287,15 +1287,15 @@ static void snapshots_start(void)
         [timer, count](Object^, Object^) {
             int n = ++*count;
             if (n >= 6) timer->Stop();
-            try { snapshot(n); } catch (...) { host_log("[xaml] snapshot threw"); }
+            try { snapshot(n); } catch (...) { host_log("[azimuth] snapshot threw"); }
         });
     timer->Start();
 }
-#endif /* XAML_SNAPSHOTS */
+#endif /* AZIMUTH_SNAPSHOTS */
 
 /* ---- Public API ---- */
 
-extern "C" void xaml_renderer_init(void *root_panel)
+extern "C" void azimuth_init(void *root_panel)
 {
     s_root_panel = reinterpret_cast<Panel^>(root_panel);
     s_nodes.clear();
@@ -1310,7 +1310,7 @@ static void log_layout(void)
     int total = 0, sized = 0, shown = 0;
     view_tree_lock();
     try {
-        _snprintf(lb, sizeof(lb), "[xaml] layout: root panel %.0fx%.0f, window %.0fx%.0f",
+        _snprintf(lb, sizeof(lb), "[azimuth] layout: root panel %.0fx%.0f, window %.0fx%.0f",
                   s_root_panel->ActualWidth, s_root_panel->ActualHeight,
                   Window::Current->Bounds.Width, Window::Current->Bounds.Height);
         lb[sizeof(lb) - 1] = 0;
@@ -1329,7 +1329,7 @@ static void log_layout(void)
                         Windows::Foundation::Point(0, 0));
                     x = pt.X; y = pt.Y;
                 } catch (...) { }
-                _snprintf(lb, sizeof(lb), "[xaml]   #%d %s at (%.0f,%.0f) size %.0fx%.0f%s%s%.40s",
+                _snprintf(lb, sizeof(lb), "[azimuth]   #%d %s at (%.0f,%.0f) size %.0fx%.0f%s%s%.40s",
                           (int)node->id, node->kind, x, y, fe->ActualWidth, fe->ActualHeight,
                           fe->Visibility == Windows::UI::Xaml::Visibility::Visible ? "" : " COLLAPSED",
                           text ? " text=" : "", text ? text : "");
@@ -1338,11 +1338,11 @@ static void log_layout(void)
                 shown++;
             }
         }
-        _snprintf(lb, sizeof(lb), "[xaml] layout: %d of %d elements have a non-zero size", sized, total);
+        _snprintf(lb, sizeof(lb), "[azimuth] layout: %d of %d elements have a non-zero size", sized, total);
         lb[sizeof(lb) - 1] = 0;
         host_log(lb);
     } catch (...) {
-        host_log("[xaml] layout report failed");
+        host_log("[azimuth] layout report failed");
     }
     view_tree_unlock();
 }
@@ -1350,7 +1350,7 @@ static void log_layout(void)
 static void log_render_failure(int n, const char *what, unsigned hr)
 {
     char lb[300];
-    _snprintf(lb, sizeof(lb), "[xaml] render #%d FAILED: %s hr=%08x", n, what, hr);
+    _snprintf(lb, sizeof(lb), "[azimuth] render #%d FAILED: %s hr=%08x", n, what, hr);
     lb[sizeof(lb) - 1] = 0;
     host_log(lb);
 }
@@ -1395,7 +1395,7 @@ static void do_render(void)
         if (!render_pass(s_renders + 1)) {
             /* the retained elements can no longer be trusted: start over
                (this loses the keyboard focus, but keeps the UI alive) */
-            host_log("[xaml] rebuilding every element from scratch");
+            host_log("[azimuth] rebuilding every element from scratch");
             reset_all();
             render_pass(s_renders + 1);
         }
@@ -1408,7 +1408,7 @@ static void do_render(void)
                 auto host = dynamic_cast<FrameworkElement^>(s_root_panel->Parent);
                 auto lp = host ? dynamic_cast<UIElement^>(host->FindName("LoadingPanel")) : nullptr;
                 if (lp) lp->Visibility = Windows::UI::Xaml::Visibility::Collapsed;
-                host_log(lp ? "[xaml] loading panel hidden" : "[xaml] loading panel NOT FOUND");
+                host_log(lp ? "[azimuth] loading panel hidden" : "[azimuth] loading panel NOT FOUND");
             }
             if (s_renders < 4 && have_tree) {
                 /* once layout has certainly run, report what actually got a size */
@@ -1426,23 +1426,23 @@ static void do_render(void)
             if (s_stat_created || s_stat_updated || s_stat_relaid || s_stat_removed) {
                 if (s_renders < 200 || (s_renders % 50) == 0) {
                     _snprintf(lb, sizeof(lb),
-                              "[xaml] render #%d: created=%d updated=%d relaid=%d removed=%d (elements=%u)",
+                              "[azimuth] render #%d: created=%d updated=%d relaid=%d removed=%d (elements=%u)",
                               s_renders + 1, s_stat_created, s_stat_updated, s_stat_relaid,
                               s_stat_removed, (unsigned)s_nodes.size());
                     lb[sizeof(lb) - 1] = 0;
                     host_log(lb);
                 }
             }
-#ifdef XAML_SELFTEST
+#ifdef AZIMUTH_SELFTEST
             if (have_tree) st_start();
 #endif
-#ifdef XAML_SNAPSHOTS
+#ifdef AZIMUTH_SNAPSHOTS
             if (have_tree) snapshots_start();
 #endif
             int32_t focus_id = view_tree_take_focus_request();
             if (focus_id) focus_node(focus_id, 5);
         } catch (...) {
-            host_log("[xaml] post-render step failed");
+            host_log("[azimuth] post-render step failed");
         }
         if (!s_nodes.empty()) s_renders++;
     } while (s_again);
@@ -1450,7 +1450,7 @@ static void do_render(void)
     s_in_render = false;
 }
 
-extern "C" void xaml_renderer_update(void)
+extern "C" void azimuth_update(void)
 {
     if (!s_root_panel) return;
 
@@ -1467,7 +1467,7 @@ extern "C" void xaml_renderer_update(void)
     }
 }
 
-extern "C" void xaml_renderer_shutdown(void)
+extern "C" void azimuth_shutdown(void)
 {
     if (s_root_panel) {
         s_root_panel->Children->Clear();
@@ -1480,10 +1480,10 @@ extern "C" void xaml_renderer_shutdown(void)
 
 #else /* !_WIN32 — dev build stubs */
 
-#include "xaml_renderer.h"
+#include "azimuth.h"
 
-void xaml_renderer_init(void *root_panel)   { (void)root_panel; }
-void xaml_renderer_update(void)             { }
-void xaml_renderer_shutdown(void)           { }
+void azimuth_init(void *root_panel)   { (void)root_panel; }
+void azimuth_update(void)             { }
+void azimuth_shutdown(void)           { }
 
 #endif /* _WIN32 */

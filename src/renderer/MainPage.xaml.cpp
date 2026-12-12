@@ -1,6 +1,6 @@
 #include "pch.h"
 #include "MainPage.xaml.h"
-#include "xaml_renderer.h"
+#include "azimuth.h"
 
 using namespace Phoenicia;
 using namespace Windows::UI::Core;
@@ -18,7 +18,7 @@ void MainPage::OnPageLoaded(Object^ sender, RoutedEventArgs^ e)
 {
     if (m_initialized) return;
 
-    xaml_renderer_init(reinterpret_cast<void *>(RootPanel));
+    azimuth_init(reinterpret_cast<void *>(RootPanel));
     m_initialized = true;
 }
 

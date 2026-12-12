@@ -15,7 +15,7 @@
 #include "view_tree.h"
 
 #ifdef _WIN32
-#include "xaml_renderer.h"
+#include "azimuth.h"
 #include "wp_websocket.h"
 #else
 #include "dev_websocket.h"
@@ -82,7 +82,7 @@ static void apply_ops_sink(const uint8_t *ops, size_t len, void *ctx)
     view_tree_apply_ops(ops, len);
 
 #ifdef _WIN32
-    xaml_renderer_update();
+    azimuth_update();
 #endif
 
     if (g_ops_batch_count <= 12 || (g_ops_batch_count % 100) == 0)
