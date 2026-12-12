@@ -150,16 +150,15 @@ extern "C" void wp_media_library(int32_t id, int max, wp_media_files_cb cb, void
         std::vector<wp_media_file_t> out;
         const char *status = "granted";
         try {
-            /* The phone has no query options (E_NOTIMPL): ask the library
-               for its files by date, and where even that is refused, for
-               all of them, sorted here. */
+            /* The phone has no query options (E_NOTIMPL), and its "by
+               date" order is oldest first with no way to ask for the other
+               end.  So: every file of the library (a deep, flat listing),
+               sorted here, newest first, as the guest expects. */
             IVectorView<StorageFile^>^ found = nullptr;
-            bool by_date = true;
             try {
                 found = create_task(KnownFolders::PicturesLibrary->GetFilesAsync(
-                            CommonFileQuery::OrderByDate, 0, (unsigned)max * 2)).get();
+                            CommonFileQuery::OrderByDate)).get();
             } catch (Exception^) {
-                by_date = false;
                 found = create_task(KnownFolders::PicturesLibrary->GetFilesAsync(
                             CommonFileQuery::OrderByName)).get();
             }
@@ -169,10 +168,9 @@ extern "C" void wp_media_library(int32_t id, int max, wp_media_files_cb cb, void
                 if (strncmp(mime_of(utf8(f->Name)), "image/", 6) == 0)
                     pictures.push_back(f);
             }
-            if (!by_date)
-                std::sort(pictures.begin(), pictures.end(), [](StorageFile^ a, StorageFile^ b) {
-                    return a->DateCreated.UniversalTime > b->DateCreated.UniversalTime;
-                });
+            std::stable_sort(pictures.begin(), pictures.end(), [](StorageFile^ a, StorageFile^ b) {
+                return a->DateCreated.UniversalTime > b->DateCreated.UniversalTime;
+            });
             for (size_t i = 0; i < pictures.size() && (int)out.size() < max; i++) {
                 wp_media_file_t rec;
                 if (describe(pictures[i], &rec))
@@ -180,8 +178,8 @@ extern "C" void wp_media_library(int32_t id, int max, wp_media_files_cb cb, void
             }
             {
                 char lb[120];
-                _snprintf_s(lb, sizeof(lb), _TRUNCATE, "[media] library: %u file(s) found, %d listed%s",
-                            found ? found->Size : 0, (int)out.size(), by_date ? "" : " (sorted here)");
+                _snprintf_s(lb, sizeof(lb), _TRUNCATE, "[media] library: %u file(s) found, newest %d listed",
+                            found ? found->Size : 0, (int)out.size());
                 host_log(lb);
             }
         } catch (Exception^ e) {
