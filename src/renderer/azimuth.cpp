@@ -1874,25 +1874,38 @@ static void pan_update(const ViewNode *node, Realized &r)
 /* A tap that reached a list unclaimed belongs to the row it landed in, if
    the guest listens for rowPress (the server list does: its rows have no
    press of their own). */
+/* The position in the whole list of the row that source lies in, if
+   list_id is a list listening for the event; else -1. */
+static int32_t row_index_at(int32_t list_id, Object^ source, const char *event);
+
 static bool row_tap(int32_t list_id, TappedRoutedEventArgs^ e)
+{
+    int32_t index = row_index_at(list_id, e->OriginalSource, "rowPress");
+    if (index < 0) return false;
+    press_hide();
+    host_row_press(list_id, index);
+    return true;
+}
+
+static int32_t row_index_at(int32_t list_id, Object^ source, const char *event)
 {
     auto it = s_nodes.find(list_id);
     if (it == s_nodes.end() || it->second.vk != PVK_LIST || !it->second.container)
-        return false;
+        return -1;
     DependencyObject^ rows = it->second.container;
     DependencyObject^ row = nullptr;
-    auto at = dynamic_cast<DependencyObject^>(e->OriginalSource);
+    auto at = dynamic_cast<DependencyObject^>(source);
     for (int guard = 0; at && guard < 200; guard++) {
         auto parent = VisualTreeHelper::GetParent(at);
         if (parent == rows) { row = at; break; }
         at = parent;
     }
-    if (!row) return false;
+    if (!row) return -1;
 
     int32_t index = -1;
     view_tree_lock();
     const ViewNode *n = view_tree_get(list_id);
-    if (n && view_tree_node_has_event(n, "rowPress")) {
+    if (n && view_tree_node_has_event(n, event)) {
         for (int32_t i = 0; i < n->nchildren; i++) {
             auto c = s_nodes.find(n->children[i]);
             if (c == s_nodes.end() || static_cast<DependencyObject^>(c->second.el) != row) continue;
@@ -1903,10 +1916,7 @@ static bool row_tap(int32_t list_id, TappedRoutedEventArgs^ e)
         }
     }
     view_tree_unlock();
-    if (index < 0) return false;
-    press_hide();
-    host_row_press(list_id, index);
-    return true;
+    return index;
 }
 
 /* ---- Creating the element for a node (once per CREATE) ---- */
@@ -1988,6 +1998,29 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
                     host_press(nid);
                     e->Handled = true;
                 } else if (row_tap(nid, e)) {
+                    e->Handled = true;
+                }
+            });
+        /* a finger held down: the view's own longPress, else the row's
+           (a message's context menu comes from its list's rowLongPress) */
+        r.el->Holding += ref new HoldingEventHandler(
+            [nid](Object^, HoldingRoutedEventArgs^ e) {
+                if (e->HoldingState != Windows::UI::Input::HoldingState::Started) return;
+                bool listens;
+                view_tree_lock();
+                const ViewNode *n = view_tree_get(nid);
+                listens = n && view_tree_node_has_event(n, "longPress");
+                view_tree_unlock();
+                if (listens) {
+                    press_hide();
+                    host_long_press(nid);
+                    e->Handled = true;
+                    return;
+                }
+                int32_t index = row_index_at(nid, e->OriginalSource, "rowLongPress");
+                if (index >= 0) {
+                    press_hide();
+                    host_row_long_press(nid, index);
                     e->Handled = true;
                 }
             });

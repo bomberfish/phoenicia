@@ -316,7 +316,8 @@ void host_send_insets(float top, float bottom, float left, float right, float ke
             top, bottom, left, right, keyboard);
 }
 
-void host_row_press(int32_t list_id, int32_t index)
+/* rowPress and rowLongPress: {index, epoch} */
+static void send_row_event(int32_t list_id, uint16_t key, int32_t index)
 {
     WireWriter payload;
     uint8_t *pbuf;
@@ -335,10 +336,36 @@ void host_row_press(int32_t list_id, int32_t index)
     ww_long_integer(&payload, epoch);
     pbuf = ww_take(&payload, &plen);
     if (pbuf) {
-        send_view_event(list_id, 620, pbuf, plen);   /* rowPress */
+        send_view_event(list_id, key, pbuf, plen);
         free(pbuf);
     }
+}
+
+void host_row_press(int32_t list_id, int32_t index)
+{
+    send_row_event(list_id, 620, index);            /* rowPress */
     fprintf(stderr, "[input] rowPress list=%d index=%d\n", (int)list_id, (int)index);
+}
+
+void host_row_long_press(int32_t list_id, int32_t index)
+{
+    send_row_event(list_id, 672, index);            /* rowLongPress */
+    fprintf(stderr, "[input] rowLongPress list=%d index=%d\n", (int)list_id, (int)index);
+}
+
+void host_long_press(int32_t node_id)
+{
+    WireWriter payload;
+    uint8_t *pbuf;
+    size_t plen;
+    ww_init(&payload);
+    ww_object(&payload, 0);
+    pbuf = ww_take(&payload, &plen);
+    if (pbuf) {
+        send_view_event(node_id, 642, pbuf, plen);  /* longPress */
+        free(pbuf);
+    }
+    fprintf(stderr, "[input] longPress node=%d\n", (int)node_id);
 }
 
 void host_list_range(int32_t list_id, int32_t start, int32_t end, int scrolling, int at_end)

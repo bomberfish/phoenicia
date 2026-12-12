@@ -64,6 +64,12 @@ void host_row_press(int32_t list_id, int32_t index);
  * guest keeps room at the top for an Android status bar. */
 void host_send_insets(float top, float bottom, float left, float right, float keyboard);
 
+/* A finger held down on a view that listens for longPress, or on a list
+ * row with nothing of its own to hold (rowLongPress {index, epoch}): how a
+ * message's context menu is asked for. */
+void host_long_press(int32_t node_id);
+void host_row_long_press(int32_t list_id, int32_t index);
+
 /* The rows of a list now on screen: Leyline's range {start, end, epoch,
  * scrolling, atEnd, screenStart, screenEnd}; end is one past the last. */
 void host_list_range(int32_t list_id, int32_t start, int32_t end, int scrolling, int at_end);
