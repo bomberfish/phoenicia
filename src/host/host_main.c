@@ -13,6 +13,7 @@
 #include "guest_runtime.h"
 #include "host_events.h"
 #include "host_motion.h"
+#include "host_input_events.h"
 #include "view_tree.h"
 
 #ifdef _WIN32
@@ -118,6 +119,11 @@ static void fire_initial_events(void)
         host_send_event(EVENT_APP, args, args_len, NULL, 0);
         free(args);
     }
+
+    /* No window insets: the page is laid out below the phone's status bar
+       already, and nothing else covers it.  Unless told so, the guest
+       leaves 24 dp at the top of every screen for Android's. */
+    host_send_insets(0, 0, 0, 0, 0);
 
     /* the phone's theme, light or dark */
     {

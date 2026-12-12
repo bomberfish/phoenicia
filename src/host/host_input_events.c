@@ -300,6 +300,22 @@ static int64_t list_epoch(int32_t list_id)
     return 0;
 }
 
+/* Frame {u32 0, 1, 4, f32 top, bottom, left, right, keyboard}, as Leyline's
+   MainActivity sends it when the window insets change. */
+void host_send_insets(float top, float bottom, float left, float right, float keyboard)
+{
+    uint8_t frame[26];
+    float v[5];
+    v[0] = top; v[1] = bottom; v[2] = left; v[3] = right; v[4] = keyboard;
+    memset(frame, 0, sizeof(frame));
+    frame[4] = 1;
+    frame[5] = 4;
+    memcpy(frame + 6, v, sizeof(v));    /* little-endian floats, as the guest reads them */
+    host_enqueue_frame(frame, sizeof(frame));
+    fprintf(stderr, "[input] insets top=%g bottom=%g left=%g right=%g keyboard=%g\n",
+            top, bottom, left, right, keyboard);
+}
+
 void host_row_press(int32_t list_id, int32_t index)
 {
     WireWriter payload;

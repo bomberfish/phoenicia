@@ -59,6 +59,11 @@ void host_link_press(int32_t node_id, const char *url);
  * (the list's "first" plus its place among the rows the guest has sent). */
 void host_row_press(int32_t list_id, int32_t index);
 
+/* The window's insets in dp: how much of each edge is taken by system
+ * bars, and by the on-screen keyboard at the bottom.  Until told, the
+ * guest keeps room at the top for an Android status bar. */
+void host_send_insets(float top, float bottom, float left, float right, float keyboard);
+
 /* The rows of a list now on screen: Leyline's range {start, end, epoch,
  * scrolling, atEnd, screenStart, screenEnd}; end is one past the last. */
 void host_list_range(int32_t list_id, int32_t start, int32_t end, int scrolling, int at_end);
