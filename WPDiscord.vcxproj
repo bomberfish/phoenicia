@@ -19,6 +19,9 @@
     <AppContainerApplication>true</AppContainerApplication>
     <ApplicationType>Windows Phone</ApplicationType>
     <ApplicationTypeRevision>8.1</ApplicationTypeRevision>
+    <!-- One .appx with every scale of the icons in it (deploy.sh installs
+         the .appx; Auto would build an .appxbundle once scaled assets exist). -->
+    <AppxBundle>Never</AppxBundle>
   </PropertyGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -78,10 +81,18 @@
       <SubType>Designer</SubType>
     </ApplicationDefinition>
     <AppxManifest Include="Package.appxmanifest" />
-    <Image Include="Assets\StoreLogo.png" />
-    <Image Include="Assets\SmallLogo.png" />
-    <Image Include="Assets\Logo.png" />
-    <Image Include="Assets\SplashScreen.png" />
+    <Image Include="Assets\StoreLogo.scale-100.png" />
+    <Image Include="Assets\StoreLogo.scale-140.png" />
+    <Image Include="Assets\StoreLogo.scale-240.png" />
+    <Image Include="Assets\SmallLogo.scale-100.png" />
+    <Image Include="Assets\SmallLogo.scale-140.png" />
+    <Image Include="Assets\SmallLogo.scale-240.png" />
+    <Image Include="Assets\Logo.scale-100.png" />
+    <Image Include="Assets\Logo.scale-140.png" />
+    <Image Include="Assets\Logo.scale-240.png" />
+    <Image Include="Assets\SplashScreen.scale-100.png" />
+    <Image Include="Assets\SplashScreen.scale-140.png" />
+    <Image Include="Assets\SplashScreen.scale-240.png" />
   </ItemGroup>
 
   <!-- ARM ELF guest libraries (loaded at runtime by bionic_loader) -->
