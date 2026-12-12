@@ -43,6 +43,10 @@ void wp_sysinfo_init(void);
 /* The collected details, or NULL when wp_sysinfo_init has not run. */
 const wp_sysinfo_t *wp_sysinfo(void);
 
+/* Read the phone's light/dark theme again (it can change while the app is
+   suspended).  Returns 1 for dark.  UI thread. */
+int wp_sysinfo_refresh_dark(void);
+
 #ifdef __cplusplus
 }
 #endif

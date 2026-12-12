@@ -7,6 +7,9 @@
 #include "bridge_modules.h"
 #include "host_events.h"
 #include "wire.h"
+#ifdef _WIN32
+#include "../renderer/azimuth.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +17,26 @@
 /* setBackHandler(enabled): the guest wants the back button even when no
    navigator can go back. */
 static volatile int s_back_handler;
+
+/* @appearance {dark}: whether the phone's own theme is dark.  The guest
+   follows it when its "sync with device" appearance is chosen.  (Leyline
+   mh/d3.java; the field is 583 in the event's own numbering.) */
+void host_send_appearance(int dark)
+{
+    WireWriter w;
+    uint8_t *args;
+    size_t args_len;
+    ww_init(&w);
+    ww_object(&w, 1);
+    ww_u16(&w, 583);
+    ww_bool(&w, dark ? 1 : 0);
+    args = ww_take(&w, &args_len);
+    if (args) {
+        host_send_event(303, args, args_len, NULL, 0);
+        free(args);
+    }
+    fprintf(stderr, "[appstate] the phone's theme is %s\n", dark ? "dark" : "light");
+}
 
 int host_appstate_back_handler(void)
 {
@@ -26,19 +49,20 @@ static jobject appstate_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
     (void)ctx;
 
     switch (hdr->method) {
-    case 84: { /* setTheme */
-        WireWriter ew;
-        uint8_t *eargs;
-        size_t eargs_len;
-        ww_init(&ew);
-        ww_object(&ew, 2);
-        ww_u16(&ew, 509); /* theme */
-        ww_string_c(&ew, "dark");
-        ww_u16(&ew, 0);
-        ww_string_c(&ew, "dark"); /* colorScheme */
-        eargs = ww_take(&ew, &eargs_len);
-        host_send_event(303, eargs, eargs_len, NULL, 0);
-        free(eargs);
+    case 84: { /* setTheme: the theme the guest has settled on */
+        WireArena arena;
+        Wv decoded;
+        wire_arena_init(&arena, 1024);
+        if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) == 0) {
+            const Wv *dark = wv_obj_get(&decoded, 583);
+            if (dark && dark->tag == WV_BOOL) {
+                fprintf(stderr, "[appstate] the guest's theme is %s\n", dark->v.boolean ? "dark" : "light");
+#ifdef _WIN32
+                azimuth_set_theme(dark->v.boolean ? 1 : 0);
+#endif
+            }
+        }
+        wire_arena_free(&arena);
         return NULL;
     }
     case 78: /* exit */

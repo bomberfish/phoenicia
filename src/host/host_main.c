@@ -18,6 +18,7 @@
 #ifdef _WIN32
 #include "azimuth.h"
 #include "wp_websocket.h"
+#include "wp_sysinfo.h"
 #else
 #include "dev_websocket.h"
 #endif
@@ -118,19 +119,14 @@ static void fire_initial_events(void)
         free(args);
     }
 
-    /* EVENT_APPEARANCE (303): theme → "dark" */
+    /* the phone's theme, light or dark */
     {
-        WireWriter w;
-        uint8_t *args;
-        size_t args_len;
-
-        ww_init(&w);
-        ww_object(&w, 1);
-        ww_u16(&w, 303);
-        ww_string_c(&w, "dark");
-        args = ww_take(&w, &args_len);
-        host_send_event(EVENT_APPEARANCE, args, args_len, NULL, 0);
-        free(args);
+        extern void host_send_appearance(int dark);
+        int dark = 1;
+#ifdef _WIN32
+        if (wp_sysinfo()) dark = wp_sysinfo()->dark;
+#endif
+        host_send_appearance(dark);
     }
 
     /* EVENT_CONNECTED (312): network connected → true */

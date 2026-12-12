@@ -8,6 +8,8 @@
 #include "apk_assets.h"
 #include "wp_media.h"
 
+extern "C" void host_send_appearance(int dark);
+
 using namespace Phoenicia;
 using namespace Platform;
 using namespace Windows::ApplicationModel;
@@ -52,6 +54,18 @@ App::App()
     Resuming += ref new Windows::Foundation::EventHandler<Object^>(
         [](Object^ sender, Object^ args) {
             host_log("[app] resuming");
+            /* the theme may have been changed in the phone's settings */
+            try {
+                Windows::ApplicationModel::Core::CoreApplication::MainView->CoreWindow->Dispatcher->RunAsync(
+                    Windows::UI::Core::CoreDispatcherPriority::Normal,
+                    ref new Windows::UI::Core::DispatchedHandler([]() {
+                        const wp_sysinfo_t *si = wp_sysinfo();
+                        int was = si ? si->dark : 1;
+                        int now = wp_sysinfo_refresh_dark();
+                        if (now != was) host_send_appearance(now);
+                    }));
+            } catch (Platform::Exception^) {
+            }
         });
 }
 

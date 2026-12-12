@@ -125,8 +125,8 @@ static void open_view(void)
     if (s_view || !s_overlay) return;
 
     auto root = ref new Grid();
-    root->RequestedTheme = ElementTheme::Dark;
-    root->Background = ref new SolidColorBrush(Colors::Black);
+    Brush^ page_bg = theme_brush("PhoneBackgroundBrush");
+    root->Background = page_bg ? page_bg : ref new SolidColorBrush(Colors::Black);
     auto r0 = ref new RowDefinition();
     r0->Height = GridLength(1, GridUnitType::Auto);
     auto r1 = ref new RowDefinition();

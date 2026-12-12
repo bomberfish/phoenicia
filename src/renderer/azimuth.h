@@ -38,6 +38,12 @@ void azimuth_update(void);
 void azimuth_motion_update(void);
 
 /*
+ * The guest's theme is dark (1) or light (0): the page behind its views,
+ * the status bar and text without a colour of its own follow. Any thread.
+ */
+void azimuth_set_theme(int dark);
+
+/*
  * A setting that changes the look (typeface, accent colour) was changed:
  * re-apply every element's props. Any thread.
  */

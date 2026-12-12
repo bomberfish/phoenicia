@@ -43,6 +43,7 @@ using namespace Platform;
 /* ---- Internal state ---- */
 
 static Panel^ s_root_panel = nullptr;
+static bool   s_dark = true;        /* the guest's theme (azimuth_set_theme) */
 
 /* ---- Helpers ---- */
 
@@ -553,7 +554,8 @@ static void apply_text(TextBlock^ tb, const ViewNode *node)
     }
 
     SolidColorBrush^ fg = prop_brush(node, PROP_COLOR);
-    tb->Foreground = fg ? fg : ref new SolidColorBrush(Windows::UI::Colors::White);
+    tb->Foreground = fg ? fg : ref new SolidColorBrush(s_dark ? Windows::UI::Colors::White
+                                                              : Windows::UI::Colors::Black);
 
     tb->TextWrapping = TextWrapping::Wrap;
     if (prop_is(node, RK_TEXT_ALIGN, "center")) tb->TextAlignment = TextAlignment::Center;
@@ -2772,6 +2774,29 @@ extern "C" void azimuth_motion_update(void)
         }));
 }
 
+extern "C" void azimuth_set_theme(int dark)
+{
+    if (!s_root_panel) return;
+    bool want = dark != 0;
+    s_root_panel->Dispatcher->RunAsync(
+        Windows::UI::Core::CoreDispatcherPriority::Normal,
+        ref new Windows::UI::Core::DispatchedHandler([want]() {
+            s_dark = want;
+            Color back = want ? Windows::UI::Colors::Black : Windows::UI::Colors::White;
+            Color fore = want ? Windows::UI::Colors::White : Windows::UI::Colors::Black;
+            try {
+                /* the page shows above the guest's views, under the status bar */
+                if (auto host = dynamic_cast<Panel^>(s_root_panel->Parent))
+                    host->Background = ref new SolidColorBrush(back);
+                auto bar = Windows::UI::ViewManagement::StatusBar::GetForCurrentView();
+                bar->BackgroundColor = back;
+                bar->BackgroundOpacity = 1;
+                bar->ForegroundColor = fore;
+            } catch (...) {
+            }
+        }));
+}
+
 /* A setting that changes how things look was changed: every element takes
    its props again (the elements themselves stay). */
 extern "C" void azimuth_restyle(void)
@@ -2810,6 +2835,7 @@ void azimuth_init(void *root_panel)   { (void)root_panel; }
 void azimuth_update(void)             { }
 void azimuth_motion_update(void)      { }
 void azimuth_restyle(void)            { }
+void azimuth_set_theme(int dark)      { (void)dark; }
 void azimuth_shutdown(void)           { }
 
 #endif /* _WIN32 */

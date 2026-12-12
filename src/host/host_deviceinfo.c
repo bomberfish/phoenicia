@@ -210,10 +210,7 @@ static jobject handle_constants(JNIEnv *env, const FrameHdr *hdr)
     f_opt_str(&f, 3080, short_date);                    /* shortDatePattern */
     f_real(&f, 671, DENSITY);                           /* density */
     f_bool(&f, 672, 0);                                 /* headless */
-    /* The app forces the dark scheme (appearance event and AppState
-       colorScheme both say "dark"), so report that rather than the phone
-       theme. */
-    f_bool(&f, 583, 1);                                 /* dark */
+    f_bool(&f, 583, si ? si->dark : 1);                 /* dark: the phone's theme */
     f_real(&f, 674, SCREEN_W);                          /* screenWidth */
     f_real(&f, 675, SCREEN_H);                          /* screenHeight */
     f_real(&f, 676, font_scale);                        /* fontScale */

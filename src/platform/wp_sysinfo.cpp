@@ -495,13 +495,28 @@ static void read_ui(void)
     } catch (Exception^) {
     } catch (...) {
     }
+    wp_sysinfo_refresh_dark();
+}
+
+/* The phone's theme as it is now.  The background brush of the current
+   theme says it best; the app's RequestedTheme is the fallback.  UI thread. */
+extern "C" int wp_sysinfo_refresh_dark(void)
+{
+    int dark = s_info.dark;
     try {
         auto app = Windows::UI::Xaml::Application::Current;
-        if (app != nullptr)
-            s_info.dark = app->RequestedTheme == Windows::UI::Xaml::ApplicationTheme::Dark;
+        if (app != nullptr) {
+            dark = app->RequestedTheme == Windows::UI::Xaml::ApplicationTheme::Dark;
+            auto bg = dynamic_cast<Windows::UI::Xaml::Media::SolidColorBrush^>(
+                app->Resources->Lookup("PhoneBackgroundBrush"));
+            if (bg != nullptr)
+                dark = ((int)bg->Color.R + bg->Color.G + bg->Color.B) < 384;
+        }
     } catch (Exception^) {
     } catch (...) {
     }
+    s_info.dark = dark;
+    return dark;
 }
 
 /* ---- vendor id: one random UUID per install, kept in LocalFolder ----
