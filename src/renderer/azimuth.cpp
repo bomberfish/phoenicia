@@ -19,12 +19,16 @@
 #include "host_input_events.h"
 #include "host_motion.h"
 #include "viewkind_map.h"
+#include "apk_assets.h"
 
 #include <collection.h>
 #include <string>
 #include <map>
 #include <memory>
 #include <vector>
+#include <ppltasks.h>
+#include <robuffer.h>
+#include <wrl/client.h>
 
 using namespace Windows::UI;
 using namespace Windows::UI::Xaml;
@@ -121,6 +125,7 @@ static SolidColorBrush^ color_from_prop(const VtProp *p)
 #define RK_TEXT_TRANSFORM 508
 #define RK_SPANS          468
 #define RK_TRANSITION     533
+#define RK_TINT           522
 #define RK_PRESS_FEEDBACK 376
 #define RK_CLIP           123
 #define RK_TRANSLATE_X    535
@@ -472,6 +477,174 @@ static double view_scale(void)
     return s_scale;
 }
 
+/* ---- Discord's own drawables: res://<name> and emoji://<codepoints> ----
+ * PNG files in the store the setup page fills (apk_assets.h).  A drawable
+ * with a tint is an alpha mask painted in that colour, as Android's
+ * ImageView tint (SRC_IN); XAML has no such thing, so the pixels are
+ * recoloured once per (file, tint) and the bitmap is shared by every
+ * image that shows it. */
+
+struct ResWaiter {
+    Platform::WeakReference box;
+    bool nat_w, nat_h;          /* take the width / height from the bitmap */
+};
+static std::map<std::string, Imaging::WriteableBitmap^> s_res_cache;   /* null: could not be loaded */
+static std::map<std::string, std::vector<ResWaiter>> s_res_waiting;
+
+static uint8_t *buffer_bytes(Windows::Storage::Streams::IBuffer^ buf)
+{
+    Microsoft::WRL::ComPtr<Windows::Storage::Streams::IBufferByteAccess> access;
+    uint8_t *bytes = nullptr;
+    if (buf && SUCCEEDED(reinterpret_cast<IInspectable *>(buf)->QueryInterface(IID_PPV_ARGS(&access))))
+        access->Buffer(&bytes);
+    return bytes;
+}
+
+static void res_show(Border^ box, Imaging::WriteableBitmap^ bmp, bool nat_w, bool nat_h)
+{
+    auto brush = dynamic_cast<ImageBrush^>(box->Background);
+    if (!brush || !bmp) return;
+    brush->ImageSource = bmp;
+    if (nat_w) box->Width = bmp->PixelWidth / view_scale();
+    if (nat_h) box->Height = bmp->PixelHeight / view_scale();
+}
+
+static void res_loaded(const std::string &key, Imaging::WriteableBitmap^ bmp)
+{
+    s_res_cache[key] = bmp;
+    auto it = s_res_waiting.find(key);
+    if (it == s_res_waiting.end()) return;
+    String^ tag = to_pstr(key.c_str());
+    for (size_t i = 0; i < it->second.size(); i++) {
+        auto box = it->second[i].box.Resolve<Border>();
+        /* still showing this drawable? */
+        if (!box || String::CompareOrdinal(dynamic_cast<String^>(box->Tag), tag) != 0) continue;
+        res_show(box, bmp, it->second[i].nat_w, it->second[i].nat_h);
+    }
+    s_res_waiting.erase(it);
+}
+
+static void res_load(const std::string &key, const std::string &path, bool has_tint, uint32_t tint)
+{
+    using namespace Windows::Storage;
+    using namespace Windows::Storage::Streams;
+    namespace gi = Windows::Graphics::Imaging;
+    auto dims = std::make_shared<std::pair<unsigned, unsigned>>();
+    concurrency::create_task(StorageFile::GetFileFromPathAsync(to_pstr(path.c_str())))
+    .then([](StorageFile^ f) {
+        return f->OpenAsync(FileAccessMode::Read);
+    }).then([](IRandomAccessStream^ stream) {
+        return gi::BitmapDecoder::CreateAsync(stream);
+    }).then([dims](gi::BitmapDecoder^ dec) {
+        dims->first = dec->PixelWidth;
+        dims->second = dec->PixelHeight;
+        return dec->GetPixelDataAsync(gi::BitmapPixelFormat::Bgra8, gi::BitmapAlphaMode::Premultiplied,
+                                      ref new gi::BitmapTransform(),
+                                      gi::ExifOrientationMode::IgnoreExifOrientation,
+                                      gi::ColorManagementMode::DoNotColorManage);
+    }).then([key, dims, has_tint, tint](concurrency::task<gi::PixelDataProvider^> t) {
+        Imaging::WriteableBitmap^ bmp = nullptr;
+        try {
+            auto px = t.get()->DetachPixelData();
+            unsigned w = dims->first, h = dims->second, count = w * h;
+            if (w && h && w <= 2048 && h <= 2048 && px->Length >= count * 4) {
+                bmp = ref new Imaging::WriteableBitmap((int)w, (int)h);
+                uint8_t *dst = buffer_bytes(bmp->PixelBuffer);
+                const uint8_t *src = px->Data;
+                if (!dst) {
+                    bmp = nullptr;
+                } else if (!has_tint) {
+                    memcpy(dst, src, count * 4);
+                } else {
+                    unsigned ta = (tint >> 24) & 0xFF, tr = (tint >> 16) & 0xFF,
+                             tg = (tint >> 8) & 0xFF, tb = tint & 0xFF;
+                    for (unsigned i = 0; i < count; i++) {
+                        unsigned a = src[i * 4 + 3] * ta / 255;     /* premultiplied BGRA */
+                        dst[i * 4 + 0] = (uint8_t)(tb * a / 255);
+                        dst[i * 4 + 1] = (uint8_t)(tg * a / 255);
+                        dst[i * 4 + 2] = (uint8_t)(tr * a / 255);
+                        dst[i * 4 + 3] = (uint8_t)a;
+                    }
+                }
+                if (bmp) bmp->Invalidate();
+            }
+        } catch (...) {
+            bmp = nullptr;
+        }
+        if (!bmp) {
+            char lb[200];
+            _snprintf(lb, sizeof(lb), "[azimuth] drawable not loaded: %.150s", key.c_str());
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+        }
+        try { res_loaded(key, bmp); } catch (...) { }
+    }, concurrency::task_continuation_context::use_current());
+}
+
+/* Shows a res:// or emoji:// source in the image's brush.  Returns false
+   if src is neither. */
+static bool apply_res_image(Border^ box, const ViewNode *node, const char *src,
+                            bool nat_w, bool nat_h)
+{
+    char path[600];
+    float w_dp = 0, h_dp = 0;
+    path[0] = 0;
+    if (strncmp(src, "res://", 6) == 0) {
+        apk_assets_resolve_drawable(src + 6, path, sizeof(path), &w_dp, &h_dp);
+    } else if (strncmp(src, "emoji://", 8) == 0) {
+        const char *root = apk_assets_root();
+        if (root[0] && strlen(src + 8) < 80 && !strpbrk(src + 8, "/\\.:"))
+            _snprintf(path, sizeof(path), "%s\\assets\\emoji-%s.png", root, src + 8);
+        path[sizeof(path) - 1] = 0;
+    } else {
+        return false;
+    }
+
+    bool has_tint = false;
+    uint32_t tint = 0;
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        const VtProp *p = &node->props[i];
+        if (p->key != RK_TINT) continue;
+        if (p->tag == WV_I32) { tint = (uint32_t)p->v.i32; has_tint = true; }
+        else if (p->tag == WV_I64) { tint = (uint32_t)p->v.i64; has_tint = true; }
+        break;
+    }
+
+    char tail[24];
+    _snprintf(tail, sizeof(tail), has_tint ? "|%08x" : "|", (unsigned)tint);
+    tail[sizeof(tail) - 1] = 0;
+    std::string key = std::string(path[0] ? path : src) + tail;
+    String^ tag = to_pstr(key.c_str());
+    if (String::CompareOrdinal(dynamic_cast<String^>(box->Tag), tag) == 0)
+        return true;
+    box->Tag = tag;
+    auto brush = dynamic_cast<ImageBrush^>(box->Background);
+    if (brush) brush->ImageSource = nullptr;
+
+    /* the size the guest's tables give it, until the bitmap says otherwise */
+    if (nat_w) box->Width = w_dp > 0 ? w_dp : 0;
+    if (nat_h) box->Height = h_dp > 0 ? h_dp : 0;
+    if (nat_w && w_dp > 0) nat_w = false;
+    if (nat_h && h_dp > 0) nat_h = false;
+    if (!path[0])
+        return true;        /* not in the store */
+
+    auto hit = s_res_cache.find(key);
+    if (hit != s_res_cache.end()) {
+        res_show(box, hit->second, nat_w, nat_h);
+        return true;
+    }
+    ResWaiter waiter;
+    waiter.box = Platform::WeakReference(box);
+    waiter.nat_w = nat_w;
+    waiter.nat_h = nat_h;
+    auto &list = s_res_waiting[key];
+    list.push_back(waiter);
+    if (list.size() == 1)
+        res_load(key, path, has_tint, tint);
+    return true;
+}
+
 /* An image is a Border painted with an ImageBrush: the brush gives the
    fit modes, and the border's corner radius rounds it (avatars are
    radius 9999), which a bare Image cannot do on 8.1.
@@ -519,6 +692,8 @@ static void apply_image(Border^ box, const ViewNode *node)
     const char *src = view_tree_node_str(node, PROP_SRC);
     if (!src)
         src = view_tree_node_str(node, PROP_URI);
+    if (src && apply_res_image(box, node, src, !has_w && !fill_w, !has_h && !fill_h))
+        return;
     String^ want = to_pstr(src);
     String^ have = dynamic_cast<String^>(box->Tag);
     if (have != nullptr && String::CompareOrdinal(have, want) == 0)
@@ -529,7 +704,7 @@ static void apply_image(Border^ box, const ViewNode *node)
         return;
     if (strncmp(src, "http://", 7) != 0 && strncmp(src, "https://", 8) != 0 &&
         strncmp(src, "ms-appx:", 8) != 0 && strncmp(src, "ms-appdata:", 11) != 0)
-        return;     /* res://, data:, emoji://: not loadable yet */
+        return;     /* data: and the like: not loadable yet */
 
     try {
         auto bmp = ref new Imaging::BitmapImage();
@@ -757,14 +932,9 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
         pr->IsActive = true;
         r.el = pr;
     } else {
-        auto tb = ref new TextBlock();
-        char label[128];
-        _snprintf(label, sizeof(label), "[%s #%d]", node->kind, (int)node->id);
-        label[sizeof(label) - 1] = 0;
-        tb->Text = to_pstr(label);
-        tb->FontSize = 10;
-        tb->Opacity = 0.5;
-        r.el = tb;
+        /* A kind Azimuth does not draw yet (swipeFill, lottie, canvas, ...):
+           it keeps its place in the layout and shows nothing. */
+        r.el = ref new Border();
     }
 
     /* The real guest marks pressable nodes of any kind by listing "press"
