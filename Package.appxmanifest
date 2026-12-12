@@ -10,7 +10,7 @@
 
   <Properties>
     <DisplayName>Discord</DisplayName>
-    <PublisherDisplayName>Developer</PublisherDisplayName>
+    <PublisherDisplayName>bomberfish</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
 
