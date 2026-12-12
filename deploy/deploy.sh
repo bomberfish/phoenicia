@@ -7,8 +7,10 @@ VM_SRC="C:\\phoenicia"
 MSBUILD='"C:\Program Files (x86)\MSBuild\12.0\Bin\MSBuild.exe"'
 APPDEPLOY='"C:\Program Files (x86)\Microsoft SDKs\Windows Phone\v8.1\Tools\AppDeploy\AppDeployCmd.exe"'
 VCXPROJ="$VM_SRC\\WPDiscord.vcxproj"
-APPX_DIR="$VM_SRC\\AppPackages\\WPDiscord\\WPDiscord_1.0.0.0_ARM_Debug_Test"
-APPX_NAME="WPDiscord_1.0.0.0_ARM_Debug.appx"
+# Each build gets a higher package version (1.0.N.0) so the phone can take
+# it as an in-place /update, which keeps the app's data. N lives on the VM so
+# that every checkout building for this phone shares it.
+REV_FILE='C:\phoenicia_deploy_rev.txt'
 LOCAL_OUT="$(dirname "$0")/../build"
 
 SKIP_BUILD=0
@@ -38,7 +40,7 @@ if [ "$SKIP_SYNC" -eq 0 ] && [ "$SKIP_BUILD" -eq 0 ]; then
     ssh "$VM_HOST" 'mkdir C:\tmp\phoenicia_sync 2>NUL & echo OK'
 
     # Sync all source directories
-    for dir in bridge host renderer platform shim test; do
+    for dir in bridge host renderer platform shim setup test; do
         if [ -d "src/$dir" ]; then
             scp -r src/$dir/* "$VM_HOST:C:\\tmp\\phoenicia_sync\\" 2>/dev/null || true
         fi
@@ -52,23 +54,36 @@ fi
 
 # Step 2: Build
 if [ "$SKIP_BUILD" -eq 0 ]; then
-    echo "==> Building on VM..."
+    REV=$(ssh "$VM_HOST" "type $REV_FILE 2>NUL" | tr -dc '0-9')
+    REV=$(( ${REV:-1} + 1 ))
+    ssh "$VM_HOST" "echo $REV >$REV_FILE" >/dev/null
+    sed "s/\\(<Identity [^>]*Version=\"\\)[0-9.]*\"/\\11.0.$REV.0\"/" Package.appxmanifest > "$LOCAL_OUT/Package.appxmanifest"
+    scp -q "$LOCAL_OUT/Package.appxmanifest" "$VM_HOST:C:/phoenicia/Package.appxmanifest"
+    ssh "$VM_HOST" "rmdir /s /q $VM_SRC\\AppPackages 2>NUL" >/dev/null || true
+    echo "==> Building on VM (version 1.0.$REV.0)..."
     ssh "$VM_HOST" "$MSBUILD $VCXPROJ /p:Configuration=Debug /p:Platform=ARM /v:minimal 2>&1" | tail -15
     echo "==> Build complete."
 fi
 
 # Step 3: Fetch appx to Mac
 echo "==> Fetching appx..."
-REMOTE_APPX="C:/phoenicia/AppPackages/WPDiscord/WPDiscord_1.0.0.0_ARM_Debug_Test/$APPX_NAME"
+REV=$(ssh "$VM_HOST" "type $REV_FILE 2>NUL" | tr -dc '0-9')
+APPX_NAME="WPDiscord_1.0.$REV.0_ARM_Debug.appx"
+APPX_WIN="$VM_SRC\\AppPackages\\WPDiscord\\WPDiscord_1.0.$REV.0_ARM_Debug_Test\\$APPX_NAME"
+REMOTE_APPX="C:/phoenicia/AppPackages/WPDiscord/WPDiscord_1.0.$REV.0_ARM_Debug_Test/$APPX_NAME"
 scp "$VM_HOST:$REMOTE_APPX" "$LOCAL_OUT/$APPX_NAME"
 echo "==> Saved to $LOCAL_OUT/$APPX_NAME"
 ls -lh "$LOCAL_OUT/$APPX_NAME"
 
 # Step 4: Deploy to phone (requires USB forwarded to VM)
 #
-# Reinstalling wipes the app's LocalFolder (login token, storage, db), and
-# /update fails with 0x81030137, so the app data is snapshotted before the
-# install and restored after it. The snapshot stays on the VM in
+# A deploy is an in-place /update, which keeps all app data (the login in
+# LocalFolder and the Discord resources in LocalCacheFolder). /update only
+# accepts a higher version than the installed one (else 0x81030137), hence
+# the build counter. When it can't be used (app not installed, or a newer
+# version is installed), the app is reinstalled, which wipes its data, so
+# LocalFolder is snapshotted before and restored after; the resources are
+# downloaded again by the setup page. The snapshot stays on the VM in
 # $STATE_DIR; it holds the auth token, so it is never copied to the Mac.
 # The IP-over-USB link drops often, so phone commands are retried. ISETool
 # also fails on files the running app has open, so the app must not keep
@@ -92,7 +107,29 @@ phone() {
     return 1
 }
 
+# Like phone(), but gives up at once on errors other than the link dropping.
+phone_once() {
+    local out i
+    for i in 1 2 3 4 5 6 7 8; do
+        out=$(ssh "$VM_HOST" "$1" 2>&1 | tr -d '\r')
+        if echo "$out" | grep -q '^Done' && ! echo "$out" | grep -q 'Error:'; then return 0; fi
+        echo "$out" | grep -q 'gracefully closed\|Unspecified error' || break
+        sleep 8
+    done
+    echo "    ($(echo "$out" | grep -m1 Error))" >&2
+    return 1
+}
+
 if [ "$DEPLOY" -eq 1 ]; then
+    echo "==> Updating on phone..."
+    if phone_once "$APPDEPLOY /update \"$APPX_WIN\" /targetdevice:de"; then
+        echo "==> Launching..."
+        phone "$APPDEPLOY /launch $PRODUCT_ID /targetdevice:de"
+        echo "==> Deploy complete."
+        echo "Done."
+        exit 0
+    fi
+    echo "    update failed; reinstalling"
     echo "==> Saving app data from phone..."
     ssh "$VM_HOST" "rmdir /s /q $STATE_TMP 2>NUL & mkdir $STATE_TMP" >/dev/null
     if phone "$ISETOOL ts de $PRODUCT_ID $STATE_TMP" &&
@@ -107,7 +144,7 @@ if [ "$DEPLOY" -eq 1 ]; then
     ssh "$VM_HOST" "del /q $STATE_DIR\\IsolatedStore\\*.txt $STATE_DIR\\IsolatedStore\\*.bmp 2>NUL" >/dev/null || true
 
     echo "==> Installing on phone..."
-    phone "$APPDEPLOY /install \"C:\\phoenicia\\AppPackages\\WPDiscord\\WPDiscord_1.0.0.0_ARM_Debug_Test\\$APPX_NAME\" /targetdevice:de"
+    phone "$APPDEPLOY /install \"$APPX_WIN\" /targetdevice:de"
 
     if ssh "$VM_HOST" "if exist $STATE_DIR\\IsolatedStore\\phoenicia_kv.dat (echo yes)" | grep -q yes; then
         echo "==> Restoring app data..."
