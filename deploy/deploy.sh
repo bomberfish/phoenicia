@@ -16,14 +16,21 @@ LOCAL_OUT="$(dirname "$0")/../build"
 SKIP_BUILD=0
 SKIP_SYNC=0
 DEPLOY=0
+# Debug: no optimisation and the checked C++ runtime, for finding faults.
+# Release is what the phone should run day to day: it is several times
+# faster in the host's own code.
+CONFIG=Debug
 
 for arg in "$@"; do
     case "$arg" in
         --skip-build) SKIP_BUILD=1 ;;
         --skip-sync)  SKIP_SYNC=1 ;;
         --deploy)     DEPLOY=1 ;;
+        --release)    CONFIG=Release ;;
+        --debug)      CONFIG=Debug ;;
         --help|-h)
-            echo "Usage: deploy.sh [--skip-build] [--skip-sync] [--deploy]"
+            echo "Usage: deploy.sh [--release] [--skip-build] [--skip-sync] [--deploy]"
+            echo "  --release     Build (or pick up) the optimised Release package, not Debug"
             echo "  --skip-build  Skip MSBuild, use last build output"
             echo "  --skip-sync   Skip syncing source files to VM"
             echo "  --deploy      Deploy to USB-connected phone via AppDeployCmd"
@@ -60,17 +67,20 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     sed "s/\\(<Identity [^>]*Version=\"\\)[0-9.]*\"/\\11.0.$REV.0\"/" Package.appxmanifest > "$LOCAL_OUT/Package.appxmanifest"
     scp -q "$LOCAL_OUT/Package.appxmanifest" "$VM_HOST:C:/phoenicia/Package.appxmanifest"
     ssh "$VM_HOST" "rmdir /s /q $VM_SRC\\AppPackages 2>NUL" >/dev/null || true
-    echo "==> Building on VM (version 1.0.$REV.0)..."
-    ssh "$VM_HOST" "$MSBUILD $VCXPROJ /p:Configuration=Debug /p:Platform=ARM /v:minimal 2>&1" | tail -15
+    echo "==> Building on VM (version 1.0.$REV.0, $CONFIG)..."
+    ssh "$VM_HOST" "$MSBUILD $VCXPROJ /p:Configuration=$CONFIG /p:Platform=ARM /v:minimal 2>&1" | tail -15
     echo "==> Build complete."
 fi
 
 # Step 3: Fetch appx to Mac
 echo "==> Fetching appx..."
 REV=$(ssh "$VM_HOST" "type $REV_FILE 2>NUL" | tr -dc '0-9')
-APPX_NAME="WPDiscord_1.0.$REV.0_ARM_Debug.appx"
-APPX_WIN="$VM_SRC\\AppPackages\\WPDiscord\\WPDiscord_1.0.$REV.0_ARM_Debug_Test\\$APPX_NAME"
-REMOTE_APPX="C:/phoenicia/AppPackages/WPDiscord/WPDiscord_1.0.$REV.0_ARM_Debug_Test/$APPX_NAME"
+# MSBuild names a Debug package ..._ARM_Debug and a Release one ..._ARM
+SUFFIX=""
+[ "$CONFIG" = Debug ] && SUFFIX="_Debug"
+APPX_NAME="WPDiscord_1.0.$REV.0_ARM$SUFFIX.appx"
+APPX_WIN="$VM_SRC\\AppPackages\\WPDiscord\\WPDiscord_1.0.$REV.0_ARM${SUFFIX}_Test\\$APPX_NAME"
+REMOTE_APPX="C:/phoenicia/AppPackages/WPDiscord/WPDiscord_1.0.$REV.0_ARM${SUFFIX}_Test/$APPX_NAME"
 scp "$VM_HOST:$REMOTE_APPX" "$LOCAL_OUT/$APPX_NAME"
 echo "==> Saved to $LOCAL_OUT/$APPX_NAME"
 ls -lh "$LOCAL_OUT/$APPX_NAME"
