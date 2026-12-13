@@ -1,0 +1,529 @@
+/*
+ * wp_video.cpp - the phone's hardware H.264 decoder (see wp_video.h).
+ *
+ * Media Foundation's "Microsoft H264 Video Decoder MFT" is the only H.264
+ * decoder the phone lists.  Alone it decodes in software on the CPU; given
+ * a D3D11 device (MFT_MESSAGE_SET_D3D_MANAGER) it hands the work to the
+ * Snapdragon's video block and gives back texture-array slices in the chip's
+ * own format (DXGI 106, "420O").  wp_h264_probe.cpp measured both.
+ *
+ * One D3D11 device is shared by every decoder and by the conversions here,
+ * through a DXGI device manager; the conversions take the device the way
+ * Media Foundation does (LockDevice), so they never run under its feet.
+ */
+#include "pch.h"
+#include "wp_video.h"
+
+#include <deque>
+#include <map>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mftransform.h>
+#include <mferror.h>
+#include <d3d11.h>
+#include <wrl/client.h>
+
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "d3d11.lib")
+
+using Microsoft::WRL::ComPtr;
+
+extern "C" void host_log(const char *msg);
+
+extern "C" {
+WINBASEAPI HMODULE WINAPI GetModuleHandleW(LPCWSTR lpModuleName);
+WINBASEAPI HMODULE WINAPI LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags);
+}
+
+static void say(const char *fmt, ...)
+{
+    char lb[300];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf(lb, sizeof(lb), fmt, ap);
+    va_end(ap);
+    lb[sizeof(lb) - 1] = 0;
+    host_log(lb);
+}
+
+static double now_ms(void)
+{
+    LARGE_INTEGER t, f;
+    QueryPerformanceCounter(&t);
+    QueryPerformanceFrequency(&f);
+    return (double)t.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+
+/* Media Foundation names, some outside the phone headers' partition */
+static const GUID k_cat_video_decoder =    /* MFT_CATEGORY_VIDEO_DECODER */
+    { 0xd6c02d4b, 0x6833, 0x45b4, { 0x97, 0x1a, 0x05, 0xa4, 0xb0, 0x4b, 0xab, 0x91 } };
+struct TypeInfo { GUID major, sub; };     /* MFT_REGISTER_TYPE_INFO, desktop-only in the phone headers */
+typedef HRESULT (WINAPI *pfn_MFTEnumEx)(GUID, UINT32, const TypeInfo *, const TypeInfo *,
+                                        IMFActivate ***, UINT32 *);
+static const GUID k_low_latency =          /* MF_LOW_LATENCY */
+    { 0x9c27891a, 0xed7a, 0x40e1, { 0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee } };
+static const GUID k_display_aperture =     /* MF_MT_MINIMUM_DISPLAY_APERTURE */
+    { 0xd7388766, 0x18fe, 0x48c6, { 0xa1, 0x77, 0xee, 0x89, 0x48, 0x67, 0xc8, 0xc4 } };
+static const GUID k_sub_h264 =
+    { 0x34363248, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+static const GUID k_sub_nv12 =
+    { 0x3231564e, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+
+/* ---- the shared device ---- */
+
+static SRWLOCK s_dev_lock = SRWLOCK_INIT;
+static bool s_dev_tried;
+static ComPtr<ID3D11Device> s_dev;
+static ComPtr<IMFDXGIDeviceManager> s_mgr;
+static UINT s_token;
+static bool s_mf_started;
+
+static bool shared_device(void)
+{
+    AcquireSRWLockExclusive(&s_dev_lock);
+    if (!s_mf_started) {
+        HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+        s_mf_started = SUCCEEDED(hr);
+        if (!s_mf_started) say("[video] MFStartup failed (hr=%08lx)", hr);
+    }
+    if (!s_dev_tried && s_mf_started) {
+        s_dev_tried = true;
+        D3D_FEATURE_LEVEL fl;
+        HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+                                       D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                       NULL, 0, D3D11_SDK_VERSION, &s_dev, &fl, NULL);
+        if (SUCCEEDED(hr)) hr = MFCreateDXGIDeviceManager(&s_token, &s_mgr);
+        if (SUCCEEDED(hr)) hr = s_mgr->ResetDevice(s_dev.Get(), s_token);
+        if (FAILED(hr)) {
+            say("[video] no D3D11 video device (hr=%08lx): decoding on the CPU", hr);
+            s_dev.Reset();
+            s_mgr.Reset();
+        } else {
+            say("[video] D3D11 video device ready (level %x)", (int)fl);
+        }
+    }
+    bool ok = s_mf_started;
+    ReleaseSRWLockExclusive(&s_dev_lock);
+    return ok;
+}
+
+/* The device, held the way Media Foundation holds it, for one conversion. */
+struct DeviceHold {
+    HANDLE h;
+    ComPtr<ID3D11Device> dev;
+    DeviceHold() : h(NULL) {
+        if (!s_mgr) return;
+        if (FAILED(s_mgr->OpenDeviceHandle(&h))) { h = NULL; return; }
+        if (FAILED(s_mgr->LockDevice(h, IID_PPV_ARGS(&dev), TRUE))) dev.Reset();
+    }
+    ~DeviceHold() {
+        if (!h) return;
+        if (dev) s_mgr->UnlockDevice(h, FALSE);
+        s_mgr->CloseDeviceHandle(h);
+    }
+};
+
+/* ---- a decoder ---- */
+
+struct WpVideoDec {
+    ComPtr<IMFActivate> act;
+    ComPtr<IMFTransform> mft;
+    bool cpu;               /* frames wanted as bytes */
+    bool gpu;               /* the decoder writes textures */
+    bool provides;
+    DWORD out_size;
+    int w, h;               /* coded */
+    int cl, ct, cr, cb;     /* crop, inclusive */
+    LONGLONG seq;
+    std::map<LONGLONG, uint64_t> cookies;
+    std::deque<WpVideoFrame> ready;
+    /* GPU -> NV12 bytes */
+    ComPtr<ID3D11VideoProcessorEnumerator> vpe;
+    ComPtr<ID3D11VideoProcessor> vp;
+    ComPtr<ID3D11Texture2D> rt, stage;
+    DXGI_FORMAT rt_format;
+    int vp_w, vp_h;
+    bool convert_broken;
+    /* for the log */
+    int frames;
+    double feed_ms, convert_ms;
+};
+
+static HRESULT set_output(WpVideoDec *d)
+{
+    HRESULT hr = E_FAIL;
+    ComPtr<IMFMediaType> pick;
+    for (DWORD i = 0;; i++) {
+        ComPtr<IMFMediaType> t;
+        if (FAILED(d->mft->GetOutputAvailableType(0, i, &t))) break;
+        GUID sub;
+        t->GetGUID(MF_MT_SUBTYPE, &sub);
+        if (sub == k_sub_nv12 || (d->gpu && !pick)) pick = t;
+        if (sub == k_sub_nv12) break;
+    }
+    if (!pick) return MF_E_INVALIDMEDIATYPE;
+    hr = d->mft->SetOutputType(0, pick.Get(), 0);
+    if (FAILED(hr)) return hr;
+    UINT64 fs = 0;
+    pick->GetUINT64(MF_MT_FRAME_SIZE, &fs);
+    int nw = (int)(fs >> 32), nh = (int)(UINT32)fs;
+    if (nw > 0 && nh > 0) { d->w = nw; d->h = nh; }
+    MFVideoArea a;
+    UINT32 got = 0;
+    if (SUCCEEDED(pick->GetBlob(k_display_aperture, (UINT8 *)&a, sizeof(a), &got)) && got == sizeof(a)
+        && a.Area.cx > 0 && a.Area.cy > 0) {
+        d->cl = a.OffsetX.value;
+        d->ct = a.OffsetY.value;
+        d->cr = d->cl + a.Area.cx - 1;
+        d->cb = d->ct + a.Area.cy - 1;
+    } else {
+        d->cl = d->ct = 0;
+        d->cr = d->w - 1;
+        d->cb = d->h - 1;
+    }
+    MFT_OUTPUT_STREAM_INFO si;
+    memset(&si, 0, sizeof(si));
+    d->mft->GetOutputStreamInfo(0, &si);
+    d->provides = (si.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+    d->out_size = si.cbSize;
+    say("[video] decoder output %dx%d, picture %d,%d-%d,%d, %s", d->w, d->h, d->cl, d->ct, d->cr, d->cb,
+        d->gpu ? "on the GPU" : "in memory");
+    return S_OK;
+}
+
+extern "C" WpVideoDec *wp_video_dec_open(int w, int h, int cpu_output)
+{
+    if (!shared_device()) return NULL;
+    WpVideoDec *d = new WpVideoDec();
+    d->cpu = cpu_output != 0;
+    d->gpu = false;
+    d->w = w > 0 ? w : 1280;
+    d->h = h > 0 ? h : 720;
+    d->cl = d->ct = 0; d->cr = d->w - 1; d->cb = d->h - 1;
+    d->seq = 0;
+    d->rt_format = DXGI_FORMAT_UNKNOWN;
+    d->vp_w = d->vp_h = 0;
+    d->convert_broken = false;
+    d->frames = 0;
+    d->feed_ms = d->convert_ms = 0;
+
+    /* The decoder is not registered for creation by class id in an app's
+       context (REGDB_E_CLASSNOTREG); Media Foundation's own list of
+       decoders makes it.  MFTEnumEx is outside the phone headers. */
+    static pfn_MFTEnumEx enum_ex;
+    if (!enum_ex) {
+        HMODULE m = GetModuleHandleW(L"mfplat.dll");
+        if (!m) m = LoadLibraryExW(L"mfplat.dll", NULL, 0);
+        if (m) enum_ex = (pfn_MFTEnumEx)GetProcAddress(m, "MFTEnumEx");
+    }
+    HRESULT hr = E_NOTIMPL;
+    if (enum_ex) {
+        TypeInfo in_t = { MFMediaType_Video, k_sub_h264 };
+        IMFActivate **acts = NULL;
+        UINT32 n = 0;
+        hr = enum_ex(k_cat_video_decoder, 0x3f /* MFT_ENUM_FLAG_ALL */, &in_t, NULL, &acts, &n);
+        for (UINT32 i = 0; i < n; i++) {
+            if (!d->mft && SUCCEEDED(acts[i]->ActivateObject(IID_PPV_ARGS(&d->mft)))) d->act = acts[i];
+            acts[i]->Release();
+        }
+        CoTaskMemFree(acts);
+        if (SUCCEEDED(hr) && !d->mft) hr = MF_E_TOPO_CODEC_NOT_FOUND;
+    }
+    if (!d->mft) {
+        say("[video] no H.264 decoder (hr=%08lx)", hr);
+        delete d;
+        return NULL;
+    }
+    ComPtr<IMFAttributes> a;
+    if (SUCCEEDED(d->mft->GetAttributes(&a)) && a) a->SetUINT32(k_low_latency, TRUE);
+    if (s_mgr) {
+        hr = d->mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)s_mgr.Get());
+        d->gpu = SUCCEEDED(hr);
+        if (!d->gpu) say("[video] the decoder took no D3D11 device (hr=%08lx): on the CPU", hr);
+    }
+
+    ComPtr<IMFMediaType> in;
+    MFCreateMediaType(&in);
+    in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    in->SetGUID(MF_MT_SUBTYPE, k_sub_h264);
+    in->SetUINT64(MF_MT_FRAME_SIZE, ((UINT64)d->w << 32) | (UINT32)d->h);
+    in->SetUINT64(MF_MT_FRAME_RATE, ((UINT64)30 << 32) | 1);
+    in->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    hr = d->mft->SetInputType(0, in.Get(), 0);
+    if (SUCCEEDED(hr)) hr = set_output(d);
+    if (FAILED(hr)) {
+        say("[video] the decoder refused the stream (hr=%08lx)", hr);
+        wp_video_dec_close(d);
+        return NULL;
+    }
+    d->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    d->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    say("[video] H.264 decoder open, %dx%d, %s, frames %s", w, h, d->gpu ? "hardware" : "software",
+        d->cpu ? "read back as NV12" : "kept on the GPU");
+    return d;
+}
+
+/* A GPU frame to NV12 bytes: video processor to an NV12 (or, failing that,
+   BGRA) target, copied to a staging texture and read. */
+static bool gpu_to_nv12(WpVideoDec *d, IMFSample *s, WpVideoFrame *f)
+{
+    if (d->convert_broken) return false;
+    double t0 = now_ms();
+    ComPtr<IMFMediaBuffer> buf;
+    ComPtr<IMFDXGIBuffer> db;
+    ComPtr<ID3D11Texture2D> tex;
+    UINT sub = 0;
+    if (FAILED(s->GetBufferByIndex(0, &buf)) || FAILED(buf.As(&db)) ||
+        FAILED(db->GetResource(IID_PPV_ARGS(&tex)))) return false;
+    db->GetSubresourceIndex(&sub);
+
+    DeviceHold hold;
+    if (!hold.dev) return false;
+    ComPtr<ID3D11DeviceContext> ctx;
+    hold.dev->GetImmediateContext(&ctx);
+    ComPtr<ID3D11VideoDevice> vd;
+    ComPtr<ID3D11VideoContext> vc;
+    if (FAILED(hold.dev.As(&vd)) || FAILED(ctx.As(&vc))) { d->convert_broken = true; return false; }
+
+    HRESULT hr;
+    if (!d->vp || d->vp_w != d->w || d->vp_h != d->h) {
+        d->vp.Reset(); d->vpe.Reset(); d->rt.Reset(); d->stage.Reset();
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd;
+        memset(&cd, 0, sizeof(cd));
+        cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        cd.InputFrameRate.Numerator = 30; cd.InputFrameRate.Denominator = 1;
+        cd.InputWidth = d->w; cd.InputHeight = d->h;
+        cd.OutputFrameRate = cd.InputFrameRate;
+        cd.OutputWidth = d->w; cd.OutputHeight = d->h;
+        cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        hr = vd->CreateVideoProcessorEnumerator(&cd, &d->vpe);
+        if (SUCCEEDED(hr)) hr = vd->CreateVideoProcessor(d->vpe.Get(), 0, &d->vp);
+        if (FAILED(hr)) { say("[video] no video processor (hr=%08lx)", hr); d->convert_broken = true; return false; }
+        D3D11_TEXTURE2D_DESC od;
+        memset(&od, 0, sizeof(od));
+        od.Width = d->w; od.Height = d->h; od.MipLevels = 1; od.ArraySize = 1;
+        od.SampleDesc.Count = 1; od.Usage = D3D11_USAGE_DEFAULT; od.BindFlags = D3D11_BIND_RENDER_TARGET;
+        DXGI_FORMAT tries[2] = { DXGI_FORMAT_NV12, DXGI_FORMAT_B8G8R8A8_UNORM };
+        for (int i = 0; i < 2 && !d->stage; i++) {
+            od.Format = tries[i];
+            od.Usage = D3D11_USAGE_DEFAULT; od.BindFlags = D3D11_BIND_RENDER_TARGET; od.CPUAccessFlags = 0;
+            d->rt.Reset();
+            if (FAILED(hold.dev->CreateTexture2D(&od, NULL, &d->rt))) continue;
+            od.Usage = D3D11_USAGE_STAGING; od.BindFlags = 0; od.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(hold.dev->CreateTexture2D(&od, NULL, &d->stage))) { d->stage.Reset(); continue; }
+            d->rt_format = tries[i];
+        }
+        if (!d->stage) { say("[video] no texture to convert into"); d->convert_broken = true; return false; }
+        d->vp_w = d->w; d->vp_h = d->h;
+        say("[video] frames read back through %s", d->rt_format == DXGI_FORMAT_NV12 ? "NV12" : "BGRA");
+    }
+
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv;
+    memset(&iv, 0, sizeof(iv));
+    iv.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    iv.Texture2D.ArraySlice = sub;
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    ComPtr<ID3D11VideoProcessorInputView> inv;
+    ComPtr<ID3D11VideoProcessorOutputView> outv;
+    hr = vd->CreateVideoProcessorInputView(tex.Get(), d->vpe.Get(), &iv, &inv);
+    if (SUCCEEDED(hr)) hr = vd->CreateVideoProcessorOutputView(d->rt.Get(), d->vpe.Get(), &ov, &outv);
+    D3D11_VIDEO_PROCESSOR_STREAM st;
+    memset(&st, 0, sizeof(st));
+    st.Enable = TRUE;
+    st.pInputSurface = inv.Get();
+    if (SUCCEEDED(hr)) hr = vc->VideoProcessorBlt(d->vp.Get(), outv.Get(), 0, 1, &st);
+    if (FAILED(hr)) { say("[video] conversion failed (hr=%08lx)", hr); d->convert_broken = true; return false; }
+    ctx->CopyResource(d->stage.Get(), d->rt.Get());
+    D3D11_MAPPED_SUBRESOURCE m;
+    hr = ctx->Map(d->stage.Get(), 0, D3D11_MAP_READ, 0, &m);
+    if (FAILED(hr)) { say("[video] read-back failed (hr=%08lx)", hr); d->convert_broken = true; return false; }
+
+    int stride = (d->w + 15) & ~15;
+    size_t ysize = (size_t)stride * d->h;
+    f->nv12_size = ysize + ysize / 2;
+    f->nv12 = (uint8_t *)malloc(f->nv12_size);
+    if (f->nv12) {
+        const uint8_t *src = (const uint8_t *)m.pData;
+        if (d->rt_format == DXGI_FORMAT_NV12) {
+            for (int y = 0; y < d->h; y++) memcpy(f->nv12 + (size_t)y * stride, src + (size_t)y * m.RowPitch, d->w);
+            const uint8_t *uv = src + (size_t)m.RowPitch * d->h;
+            for (int y = 0; y < d->h / 2; y++)
+                memcpy(f->nv12 + ysize + (size_t)y * stride, uv + (size_t)y * m.RowPitch, d->w);
+        } else {
+            /* BGRA to NV12 (BT.601, studio range) */
+            for (int y = 0; y < d->h; y++) {
+                const uint8_t *p = src + (size_t)y * m.RowPitch;
+                uint8_t *yo = f->nv12 + (size_t)y * stride;
+                for (int x = 0; x < d->w; x++, p += 4)
+                    yo[x] = (uint8_t)(((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8) + 16);
+            }
+            for (int y = 0; y < d->h / 2; y++) {
+                const uint8_t *p = src + (size_t)(y * 2) * m.RowPitch;
+                uint8_t *uo = f->nv12 + ysize + (size_t)y * stride;
+                for (int x = 0; x < d->w / 2; x++, p += 8) {
+                    int R = p[2], G = p[1], B = p[0];
+                    uo[x * 2] = (uint8_t)(((-38 * R - 74 * G + 112 * B + 128) >> 8) + 128);
+                    uo[x * 2 + 1] = (uint8_t)(((112 * R - 94 * G - 18 * B + 128) >> 8) + 128);
+                }
+            }
+        }
+    }
+    ctx->Unmap(d->stage.Get(), 0);
+    f->stride = stride;
+    f->slice_height = d->h;
+    d->convert_ms += now_ms() - t0;
+    return f->nv12 != NULL;
+}
+
+/* A software-decoded frame (no GPU) to NV12 bytes. */
+static bool mem_to_nv12(WpVideoDec *d, IMFSample *s, WpVideoFrame *f)
+{
+    ComPtr<IMFMediaBuffer> buf;
+    if (FAILED(s->ConvertToContiguousBuffer(&buf))) return false;
+    ComPtr<IMF2DBuffer> b2;
+    BYTE *p = NULL;
+    LONG pitch = 0;
+    DWORD len = 0;
+    bool two = SUCCEEDED(buf.As(&b2)) && SUCCEEDED(b2->Lock2D(&p, &pitch));
+    if (!two) {
+        if (FAILED(buf->Lock(&p, NULL, &len))) return false;
+        pitch = d->w;
+    }
+    f->stride = pitch;
+    f->slice_height = d->h;
+    f->nv12_size = (size_t)pitch * d->h * 3 / 2;
+    f->nv12 = (uint8_t *)malloc(f->nv12_size);
+    if (f->nv12) memcpy(f->nv12, p, f->nv12_size);
+    if (two) b2->Unlock2D(); else buf->Unlock();
+    return f->nv12 != NULL;
+}
+
+static void took(WpVideoDec *d, IMFSample *s)
+{
+    WpVideoFrame f;
+    memset(&f, 0, sizeof(f));
+    LONGLONG t = 0;
+    s->GetSampleTime(&t);
+    std::map<LONGLONG, uint64_t>::iterator it = d->cookies.find(t);
+    if (it != d->cookies.end()) {
+        f.cookie = it->second;
+        d->cookies.erase(d->cookies.begin(), ++it);   /* and any the decoder dropped before it */
+    }
+    f.width = d->w; f.height = d->h;
+    f.crop_left = d->cl; f.crop_top = d->ct; f.crop_right = d->cr; f.crop_bottom = d->cb;
+    f.stride = d->w; f.slice_height = d->h;
+    if (d->cpu) {
+        bool ok = d->gpu ? gpu_to_nv12(d, s, &f) : mem_to_nv12(d, s, &f);
+        if (!ok) return;            /* the frame is lost; the engine sees a gap */
+    } else {
+        s->AddRef();
+        f.gpu = s;
+    }
+    d->frames++;
+    d->ready.push_back(f);
+}
+
+static HRESULT drain(WpVideoDec *d)
+{
+    for (;;) {
+        MFT_OUTPUT_DATA_BUFFER ob;
+        memset(&ob, 0, sizeof(ob));
+        ComPtr<IMFSample> mine;
+        if (!d->provides) {
+            ComPtr<IMFMediaBuffer> mb;
+            MFCreateSample(&mine);
+            MFCreateMemoryBuffer(d->out_size ? d->out_size : (DWORD)(d->w * d->h * 3 / 2), &mb);
+            mine->AddBuffer(mb.Get());
+            ob.pSample = mine.Get();
+        }
+        DWORD status = 0;
+        HRESULT hr = d->mft->ProcessOutput(0, 1, &ob, &status);
+        if (ob.pEvents) ob.pEvents->Release();
+        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return S_OK;
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            hr = set_output(d);
+            if (FAILED(hr)) return hr;
+            continue;
+        }
+        if (FAILED(hr)) return hr;
+        if (ob.pSample) {
+            took(d, ob.pSample);
+            if (d->provides) ob.pSample->Release();
+        }
+    }
+}
+
+extern "C" int wp_video_dec_feed(WpVideoDec *d, const uint8_t *au, size_t len, uint64_t cookie)
+{
+    if (!d || !au || !len) return -1;
+    double t0 = now_ms();
+    ComPtr<IMFSample> s;
+    ComPtr<IMFMediaBuffer> b;
+    if (FAILED(MFCreateSample(&s)) || FAILED(MFCreateMemoryBuffer((DWORD)len, &b))) return -1;
+    BYTE *p = NULL;
+    b->Lock(&p, NULL, NULL);
+    memcpy(p, au, len);
+    b->Unlock();
+    b->SetCurrentLength((DWORD)len);
+    s->AddBuffer(b.Get());
+    LONGLONG t = ++d->seq * 333333;
+    s->SetSampleTime(t);
+    s->SetSampleDuration(333333);
+    d->cookies[t] = cookie;
+    if (d->cookies.size() > 64) d->cookies.erase(d->cookies.begin());
+    HRESULT hr = d->mft->ProcessInput(0, s.Get(), 0);
+    if (hr == MF_E_NOTACCEPTING) {
+        drain(d);
+        hr = d->mft->ProcessInput(0, s.Get(), 0);
+    }
+    if (SUCCEEDED(hr)) hr = drain(d);
+    d->feed_ms += now_ms() - t0;
+    if (FAILED(hr)) {
+        static int told;
+        if (told++ < 5) say("[video] decode failed (hr=%08lx)", hr);
+        return -1;
+    }
+    return 0;
+}
+
+extern "C" int wp_video_dec_take(WpVideoDec *d, WpVideoFrame *f)
+{
+    if (!d || d->ready.empty()) return 0;
+    *f = d->ready.front();
+    d->ready.pop_front();
+    return 1;
+}
+
+extern "C" void wp_video_dec_release(WpVideoDec *d, WpVideoFrame *f)
+{
+    (void)d;
+    if (!f) return;
+    free(f->nv12);
+    f->nv12 = NULL;
+    if (f->gpu) ((IMFSample *)f->gpu)->Release();
+    f->gpu = NULL;
+}
+
+extern "C" void wp_video_dec_close(WpVideoDec *d)
+{
+    if (!d) return;
+    if (d->frames)
+        say("[video] H.264 decoder closed: %d frames; a frame took %.1f ms to decode and %.1f ms to read back",
+            d->frames, (d->feed_ms - d->convert_ms) / d->frames, d->convert_ms / d->frames);
+    while (!d->ready.empty()) {
+        wp_video_dec_release(d, &d->ready.front());
+        d->ready.pop_front();
+    }
+    if (d->mft) {
+        d->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        d->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        d->mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        d->mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+    }
+    d->mft.Reset();
+    if (d->act) d->act->ShutdownObject();
+    delete d;
+}

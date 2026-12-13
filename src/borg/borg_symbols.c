@@ -910,4 +910,6 @@ void borg_shim_init(void)
        the voice engine looks up by name (borg_aaudio.c). */
     borg_event_register();
     borg_aaudio_register();
+    /* the NDK media codec, over the phone's video hardware (borg_mediacodec.c) */
+    borg_mediacodec_register();
 }
