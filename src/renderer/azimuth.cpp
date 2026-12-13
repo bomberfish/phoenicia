@@ -4259,6 +4259,7 @@ static void do_render(void)
                 auto host = dynamic_cast<FrameworkElement^>(s_root_panel->Parent);
                 auto lp = host ? dynamic_cast<UIElement^>(host->FindName("LoadingPanel")) : nullptr;
                 if (lp) lp->Visibility = Windows::UI::Xaml::Visibility::Collapsed;
+                try { Windows::UI::ViewManagement::StatusBar::GetForCurrentView()->ShowAsync(); } catch (...) { }
                 host_log(lp ? "[azimuth] loading panel hidden" : "[azimuth] loading panel NOT FOUND");
             }
             if (s_renders < 4 && have_tree) {

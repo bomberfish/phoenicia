@@ -16,17 +16,13 @@
         <Grid x:Name="RootPanel" />
         <Grid x:Name="OverlayPanel" />
 
-        <!-- Loading indicator shown until the core produces its first view tree -->
-        <StackPanel x:Name="LoadingPanel"
-                    HorizontalAlignment="Center"
-                    VerticalAlignment="Center">
-            <ProgressRing IsActive="True" Width="40" Height="40"
-                          Foreground="#FF5865F2" />
-            <TextBlock Text="Loading..."
-                       Foreground="#FFB5BAC1"
-                       FontSize="14"
-                       HorizontalAlignment="Center"
-                       Margin="0,12,0,0" />
-        </StackPanel>
+        <!-- Until the core produces its first view tree: the launch screen
+             again, exactly as the system showed it (the manifest's splash
+             image on its colour, with the status bar hidden), so that the
+             logo simply stays until Discord is there. -->
+        <Grid x:Name="LoadingPanel" Background="#FF5865F2">
+            <Image Source="ms-appx:///Assets/SplashScreen.png" Stretch="UniformToFill"
+                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+        </Grid>
     </Grid>
 </Page>

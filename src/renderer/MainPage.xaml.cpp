@@ -20,6 +20,10 @@ void MainPage::OnPageLoaded(Object^ sender, RoutedEventArgs^ e)
 {
     if (m_initialized) return;
 
+    /* the launch screen stays, without a status bar, until the first tree
+       is drawn (azimuth.cpp brings the bar back) */
+    try { Windows::UI::ViewManagement::StatusBar::GetForCurrentView()->HideAsync(); } catch (...) { }
+
     phx_settings_attach(reinterpret_cast<void *>(this), reinterpret_cast<void *>(OverlayPanel));
     azimuth_init(reinterpret_cast<void *>(RootPanel));
 
