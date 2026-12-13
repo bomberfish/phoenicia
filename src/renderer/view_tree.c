@@ -1305,7 +1305,17 @@ static void dump_node(FILE *out, int32_t id, int depth, int max_depth)
             else if (p->tag == WV_F64) fprintf(out, " %u:f=%g", p->key, p->v.f64);
             else if (p->tag == WV_STR) fprintf(out, " %u:s=%.24s", p->key, p->v.str.data ? p->v.str.data : "");
             else if (p->tag == WV_RECT) fprintf(out, " %u:r=%g,%g,%g,%g", p->key, p->v.rect[0], p->v.rect[1], p->v.rect[2], p->v.rect[3]);
-            else if (p->tag == WV_ARR) fprintf(out, " %u:a[%d]", p->key, (int)p->v.arr.count);
+            else if (p->tag == WV_ARR) {
+                int32_t si;
+                fprintf(out, " %u:a[%d", p->key, (int)p->v.arr.count);
+                for (si = 0; si < p->v.arr.count && si < 4; si++)
+                    if (p->v.arr.strings && p->v.arr.strings[si]) fprintf(out, ",%.24s", p->v.arr.strings[si]);
+                if (p->v.arr.nwords > 0 && p->v.arr.words) {
+                    fprintf(out, "|%d:", (int)p->v.arr.nwords);
+                    for (si = 0; si < p->v.arr.nwords && si < 6; si++) fprintf(out, "%s%x", si ? "," : "", (unsigned)p->v.arr.words[si]);
+                }
+                fprintf(out, "]");
+            }
             else                  fprintf(out, " %u:t%u", p->key, p->tag);
         }
         fprintf(out, " }");
