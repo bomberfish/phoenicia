@@ -251,6 +251,71 @@ static jobject textmetrics_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 /* Null handler — returns NULL (no reply) for unsupported modules     */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Haptics (31)                                                       */
+/* ------------------------------------------------------------------ */
+
+#ifdef _WIN32
+#include "wp_haptics.h"
+#else
+static void wp_haptic(const char *name) { (void)name; }
+static void wp_haptic_pattern(const int *a, const int *f, const double *s, int n)
+{ (void)a; (void)f; (void)s; (void)n; }
+#endif
+
+/* perform {name}: one of Leyline's named effects.  pattern {events}: a
+ * list of {time ms, intensity 0..1, duration ms (50 when left out)}, as
+ * modules/m0.java plays it.  Neither is answered. */
+static jobject haptics_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
+{
+    WireArena arena;
+    Wv decoded;
+    int32_t i, k;
+    (void)env; (void)ctx;
+
+    wire_arena_init(&arena, 4096);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &decoded) != 0 || decoded.tag != WV_OBJ) {
+        wire_arena_free(&arena);
+        return NULL;
+    }
+    for (i = 0; i < decoded.v.obj.n; i++) {
+        const Wv *v = &decoded.v.obj.vals[i];
+        if (hdr->method == 136 && v->tag == WV_STR) {
+            char name[64];
+            int32_t len = v->v.str.len < 63 ? v->v.str.len : 63;
+            memcpy(name, v->v.str.data, (size_t)len);
+            name[len] = 0;
+            wp_haptic(name);
+            break;
+        }
+        if (hdr->method == 135 && v->tag == WV_ARR) {
+            int at[32], dur[32], n = 0;
+            double strength[32];
+            for (k = 0; k < v->v.arr.n && n < 32; k++) {
+                const Wv *e = &v->v.arr.items[k];
+                int32_t j, ints = 0;
+                if (e->tag != WV_OBJ) continue;
+                at[n] = 0; dur[n] = 50; strength[n] = 1.0;
+                for (j = 0; j < e->v.obj.n; j++) {
+                    const Wv *f = &e->v.obj.vals[j];
+                    /* the fields by their types: the time comes first of the
+                       whole numbers, the duration second */
+                    if (f->tag == WV_F64) strength[n] = f->v.f64;
+                    else if (f->tag == WV_I32 || f->tag == WV_I64) {
+                        int val = f->tag == WV_I32 ? f->v.i32 : (int)f->v.i64;
+                        if (ints++ == 0) at[n] = val; else dur[n] = val;
+                    }
+                }
+                n++;
+            }
+            wp_haptic_pattern(at, dur, strength, n);
+            break;
+        }
+    }
+    wire_arena_free(&arena);
+    return NULL;
+}
+
 static jobject null_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
     (void)env; (void)hdr; (void)ctx;
@@ -296,7 +361,7 @@ void host_stubs_register(void)
     bridge_register_module(MODULE_SHARE,            null_handler, NULL);
     bridge_register_module(MODULE_SMS_CONSENT,      null_handler, NULL);
     bridge_register_module(MODULE_CONTACTS,         null_handler, NULL);
-    bridge_register_module(MODULE_HAPTICS,          null_handler, NULL);
+    bridge_register_module(MODULE_HAPTICS,          haptics_handler, NULL);
     bridge_register_module(MODULE_LIVE_ACTIVITY,    null_handler, NULL);
     bridge_register_module(MODULE_LOTTIE,           null_handler, NULL);
     bridge_register_module(MODULE_MEDIA,            null_handler, NULL);

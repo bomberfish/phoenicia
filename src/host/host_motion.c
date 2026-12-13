@@ -39,6 +39,14 @@
 
 extern void host_log(const char *msg);
 
+/* A named haptic effect, on the phone's motor. */
+#ifdef _WIN32
+#include "wp_haptics.h"
+#define host_haptic(name) wp_haptic(name)
+#else
+#define host_haptic(name) ((void)(name))
+#endif
+
 #ifdef _WIN32
 #include <windows.h>
 extern void *wp_dlsym(void *handle, const char *name);
@@ -373,8 +381,22 @@ static int take_result(const int32_t *r, int32_t n, int32_t *next_ms)
     nplace = AT(i + 2);                 /* portal placements, 7 words each */
     if (nplace < 0) nplace = 0;
     i += 3 + nplace * 7;
-    nhap = AT(i);                       /* haptics */
+    nhap = AT(i);                       /* haptics: indices into the names of oh/b0.java */
     if (nhap < 0) nhap = 0;
+    for (k = 0; k < nhap && i + 1 + k < n; k++) {
+        static const char *const names[] = {
+            "impactLight", "impactMedium", "impactHeavy", "notificationError", "dragAndDropStart",
+            "dragAndDropEnd", "dragAndDropMove", "soft", "selection", "rigid", "notificationSuccess",
+            "notificationWarning", "confirm", "reject", "gestureStart", "gestureEnd", "segmentTick",
+            "segmentFrequentTick", "toggleOn", "toggleOff", "clockTick", "contextClick",
+            "keyboardPress", "keyboardRelease", "keyboardTap", "longPress", "textHandleMove",
+            "virtualKey", "virtualKeyRelease", "effectClick", "effectDoubleClick",
+            "effectHeavyClick", "effectTick", "threshold"
+        };
+        int32_t which = AT(i + 1 + k);
+        if (which >= 0 && which < (int32_t)(sizeof(names) / sizeof(names[0])))
+            host_haptic(names[which]);
+    }
     i += 1 + nhap;
     /* r[i]: repeated writes the engine skipped */
     ntracks = AT(i + 1);                /* keyframe tracks for the platform (offload) */

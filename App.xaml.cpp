@@ -19,6 +19,7 @@ using namespace Windows::UI::Xaml;
 using namespace Windows::UI::Xaml::Controls;
 
 extern "C" void host_log(const char *msg);
+extern "C" void wp_haptics_stop(void);
 
 static void write_crash_log(const char *msg)
 {
@@ -229,6 +230,7 @@ void App::OnSuspending(Object^ sender, SuspendingEventArgs^ e)
        guest behind a stale UI after every resume. */
     auto deferral = e->SuspendingOperation->GetDeferral();
     write_crash_log("OnSuspending");
+    wp_haptics_stop();
     host_log("[app] suspending (host keeps its state)");
     deferral->Complete();
 }

@@ -10,6 +10,7 @@
 #include "pch.h"
 #include "settings.h"
 #include "azimuth.h"
+#include "wp_haptics.h"
 
 using namespace Platform;
 using namespace Windows::Foundation;
@@ -26,6 +27,7 @@ static volatile LONG s_phone_accent = 1;
 static volatile LONG s_rounding = 3;
 static volatile LONG s_system_emoji = 1;
 static volatile LONG s_avatars_follow = 0;
+static volatile LONG s_haptics = 0;
 static uint32_t      s_accent_argb = 0xFF5865F2;
 
 /* Where the choices are kept.  (Earlier builds used "discordFont" and
@@ -37,6 +39,7 @@ static uint32_t      s_accent_argb = 0xFF5865F2;
 #define KEY_ROUNDING     "corners.rounding"
 #define KEY_SYSTEM_EMOJI "emoji.system"
 #define KEY_AVATARS_FOLLOW "avatars.follow"
+#define KEY_HAPTICS "haptics.on"
 
 static Panel^     s_overlay;
 static UIElement^ s_view;       /* the settings page while it is open */
@@ -191,6 +194,14 @@ static void set_rounding(int choice)
     azimuth_restyle();
 }
 
+static void set_haptics(bool on)
+{
+    InterlockedExchange(&s_haptics, on ? 1 : 0);
+    write_flag(KEY_HAPTICS, on);
+    wp_haptics_enable(on ? 1 : 0);
+    if (on) wp_haptic("effectClick");       /* what it feels like */
+}
+
 static void set_avatars_follow(bool on)
 {
     InterlockedExchange(&s_avatars_follow, on ? 1 : 0);
@@ -269,6 +280,9 @@ static void open_view(void)
     add_steps(list, "Rounded corners",
                "How round the corners of cards, buttons and pictures are. With less or more, circles and pills stay as they are; with none, everything is square.",
                rounding, 4, chosen, set_rounding);
+    add_toggle(list, "Vibration",
+               "On, the phone gives a short buzz where Discord's own apps give haptic feedback: a long press, a swipe to reply reaching its mark, a switch flipped. Off by default; switching it on gives one buzz as a sample.",
+               s_haptics != 0, set_haptics);
     add_toggle(list, "Avatars follow the corners",
                "Off, profile pictures stay round whatever is chosen above. On, they take that setting too, and avatar decorations, which are drawn to sit around a round picture, are left out where it makes the pictures less than round.",
                s_avatars_follow != 0, set_avatars_follow);
@@ -330,6 +344,8 @@ extern "C" void phx_settings_attach(void *page, void *overlay)
     InterlockedExchange(&s_phone_accent, read_flag(KEY_PHONE_ACCENT, true) ? 1 : 0);
     InterlockedExchange(&s_system_emoji, read_flag(KEY_SYSTEM_EMOJI, true) ? 1 : 0);
     InterlockedExchange(&s_avatars_follow, read_flag(KEY_AVATARS_FOLLOW, false) ? 1 : 0);
+    InterlockedExchange(&s_haptics, read_flag(KEY_HAPTICS, false) ? 1 : 0);
+    wp_haptics_enable(s_haptics != 0);
     {
         int mode = read_int(KEY_ROUNDING, 3);
         InterlockedExchange(&s_rounding, mode >= 0 && mode <= 3 ? mode : 3);
