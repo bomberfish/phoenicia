@@ -32,6 +32,7 @@ static volatile LONG s_system_emoji = 1;
 static volatile LONG s_avatars_follow = 0;
 static volatile LONG s_haptics = 0;
 static volatile LONG s_voice = -1;      /* not read yet */
+static volatile LONG s_egl = -1;        /* not read yet */
 static volatile LONG s_links_browser = 0;
 static uint32_t      s_accent_argb = 0xFF5865F2;
 
@@ -46,6 +47,7 @@ static uint32_t      s_accent_argb = 0xFF5865F2;
 #define KEY_AVATARS_FOLLOW "avatars.follow"
 #define KEY_HAPTICS "haptics.on"
 #define KEY_VOICE "voice.engine"
+#define KEY_EGL "video.egl"
 #define KEY_LINKS_BROWSER "links.browser"
 
 static Panel^     s_overlay;
@@ -183,6 +185,18 @@ static void set_voice(bool on)
 {
     InterlockedExchange(&s_voice, on ? 1 : 0);
     write_flag(KEY_VOICE, on);
+}
+
+/* Video through OpenGL (ANGLE): read once, when the guest is loaded. */
+extern "C" int phx_setting_egl(void)
+{
+    if (s_egl < 0) InterlockedExchange(&s_egl, read_flag(KEY_EGL, false) ? 1 : 0);
+    return s_egl > 0;
+}
+
+static void set_egl(bool on)
+{
+    write_flag(KEY_EGL, on);       /* from the next launch */
 }
 
 static int read_int(String^ key, int fallback)
@@ -405,6 +419,9 @@ static void open_view(void)
     add_toggle(list, "Voice (experimental)",
                "On, Discord's own voice engine is started with the app, for voice channels and calls: the microphone, the speaker, and end-to-end encryption. Calls last while the app is on screen. Off by default, as it is new and may not work at all. Takes effect the next time the app is opened.",
                phx_setting_voice() != 0, set_voice);
+    add_toggle(list, "Video through OpenGL (untested)",
+               "On, video the engine draws itself (screen shares) goes through OpenGL ES, as on Android, translated to Direct3D by ANGLE. Needs ANGLE's libEGL.dll and libGLESv2.dll for Windows Phone 8.1 in the app package; without them, or with this off, screen shares are drawn by the app directly. Untested. Takes effect the next time the app is opened.",
+               phx_setting_egl() != 0, set_egl);
     scroll->Content = list;
     Grid::SetRow(scroll, 1);
     root->Children->Append(scroll);

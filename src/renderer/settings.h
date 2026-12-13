@@ -38,6 +38,9 @@ int phx_setting_avatars_follow(void);
  * Read at launch; a change is for the next one. */
 int phx_setting_voice(void);
 
+/* Video through OpenGL (ANGLE), untested; read once. */
+int phx_setting_egl(void);
+
 /* A link to open outside the app: a web link is copied to the clipboard
  * (the default) or sent to the phone's browser ("Open links in the
  * browser"); any other kind goes to the phone.  Any thread; UTF-8. */
