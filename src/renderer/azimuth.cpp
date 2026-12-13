@@ -1721,6 +1721,8 @@ struct ListState {
     int32_t       skip;         /* rows of the window that are not made yet, above the ones that are */
     uint32_t      goto_serial;  /* the node's ScrollTo request that was last taken up */
     bool          goto_due;     /* it is still to be carried out */
+    int           goto_tries;   /* times it was carried out on a guess, its row not being laid out */
+    ULONGLONG     goto_at;      /* when it was asked for: one left over is dropped */
     bool          at_top;       /* when the rows last changed, the view was at the very top */
     bool          tracked;      /* the motion engine follows this list's scrolling (viewMotion) */
     float         told_offset;  /* the offset it was last told, or -1 */
@@ -1930,9 +1932,27 @@ static void list_tell_offset(int32_t id, ListState &L)
    be one the guest has not sent: then the place is reckoned from the
    height of the rows that are here, the guest sends the rows for it, and
    the view is held on them as on any other change of window. */
+/* The guest's ScrollTo for a list: a row, and where in the view it is to
+   be ("start", "center", "end", or "visible": moved no further than it
+   takes).  It is carried out on a layout that is current: after the pass
+   that brought it if that pass changed nothing in the list, otherwise
+   after the layout that follows (list_settle).  Carried out before, it
+   measured the new rows by what the old ones had left behind, and a jump
+   to the newest message could land anywhere, upwards included.
+
+   A row that is not laid out yet is aimed at by the average row's height;
+   the request then stays, and is carried out again after the next layouts
+   until its row is there (Leyline too scrolls first and aligns "after
+   layout").  The last row of a list that keeps to its end is simply the
+   end: the list is pinned there again, as when it was opened, and stays
+   so while its rows are made. */
 static void list_goto(int32_t id, Realized &r, ListState &L)
 {
     if (!L.goto_due) return;
+    if (GetTickCount64() - L.goto_at > 3000) {  /* its moment has passed */
+        L.goto_due = false;
+        return;
+    }
     double vh = L.sv->ViewportHeight;
     if (!(vh > 0)) return;                  /* not laid out yet: later */
     int32_t index = -1;
@@ -1949,10 +1969,30 @@ static void list_goto(int32_t id, Realized &r, ListState &L)
         after = node->scroll_to.end_offset;
     }
     view_tree_unlock();
-    L.goto_due = false;
-    if (index < 0) return;
+    if (index < 0) {
+        L.goto_due = false;
+        return;
+    }
+    char lb[160];
+    double now = L.sv->VerticalOffset, to;
+
+    if (L.stick_end && index >= L.count - 1 && align != 1) {
+        L.goto_due = false;
+        L.pinned = true;
+        L.has_anchor = false;
+        to = L.sv->ScrollableHeight;
+        /* at once, not by an animation: while one runs the view is not at
+           its end, and rows arriving then would unpin it */
+        if (now < to - 0.5) L.sv->ChangeView(nullptr, to, nullptr, true);
+        _snprintf(lb, sizeof(lb), "[azimuth] list %d scrolls to its last row %d: to the end, offset %.0f -> %.0f",
+                  (int)id, (int)index, now, to);
+        lb[sizeof(lb) - 1] = 0;
+        host_log(lb);
+        return;
+    }
 
     double est = L.est > 1 ? L.est : 48, top, height = est;
+    bool laid = false;                      /* the row is here, with a size */
     if (index < L.first) {
         top = L.outer->Margin.Top + index * est;
     } else {
@@ -1962,11 +2002,19 @@ static void list_goto(int32_t id, Realized &r, ListState &L)
         for (int32_t i = 0; i < here && L.first + i <= index; i++) {
             auto fe = dynamic_cast<FrameworkElement^>(r.container->Children->GetAt((unsigned)i));
             double h = fe && fe->ActualHeight > 0 ? fe_outer_height(fe) : est;
-            if (L.first + i == index) height = h; else top += h;
+            if (L.first + i == index) {
+                height = h;
+                laid = fe && fe->ActualHeight > 0;
+            } else {
+                top += h;
+            }
         }
         if (index >= L.first + here) top += (index - L.first - here) * est;
     }
-    double now = L.sv->VerticalOffset, to;
+    /* done with once its row has been aimed at for what it is, or after a
+       few guesses */
+    if (laid || ++L.goto_tries >= 6) L.goto_due = false;
+
     if (align == 1) to = top - (vh - height) / 2;
     else if (align == 2) to = top + height + after - vh;
     else if (align == 3) {
@@ -1977,9 +2025,9 @@ static void list_goto(int32_t id, Realized &r, ListState &L)
     if (to < 0) to = 0;
     L.pinned = false;
     L.has_anchor = false;
-    L.sv->ChangeView(nullptr, to, nullptr, !animated);
-    char lb[140];
-    _snprintf(lb, sizeof(lb), "[azimuth] list %d scrolls to row %d: offset %.0f -> %.0f", (int)id, (int)index, now, to);
+    if (fabs(to - now) >= 0.5) L.sv->ChangeView(nullptr, to, nullptr, !animated);
+    _snprintf(lb, sizeof(lb), "[azimuth] list %d scrolls to row %d (%s): offset %.0f -> %.0f", (int)id, (int)index,
+              laid ? "laid out" : "by a guess", now, to);
     lb[sizeof(lb) - 1] = 0;
     host_log(lb);
 }
@@ -2077,6 +2125,8 @@ static void list_create(int32_t id, Realized &r)
     L.skip = 0;
     L.goto_serial = 0;
     L.goto_due = false;
+    L.goto_tries = 0;
+    L.goto_at = 0;
     L.at_top = true;
     L.tracked = false;
     L.told_offset = -1;
@@ -3876,6 +3926,8 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
         if (lit != s_lists.end() && lit->second.goto_serial != node->scroll_to.serial) {
             lit->second.goto_serial = node->scroll_to.serial;
             lit->second.goto_due = true;
+            lit->second.goto_tries = 0;
+            lit->second.goto_at = GetTickCount64();
             s_goto.push_back(id);           /* carried out when the pass is over */
         }
     }
@@ -4682,7 +4734,10 @@ static void do_render(void)
                 auto lit = s_lists.find(ids[i]);
                 auto rit = s_nodes.find(ids[i]);
                 try {
-                    if (lit != s_lists.end() && rit != s_nodes.end()) list_goto(ids[i], rit->second, lit->second);
+                    /* now, if this pass left the list's layout as it was;
+                       else after the layout to come (list_settle) */
+                    if (lit != s_lists.end() && rit != s_nodes.end() && !lit->second.settle)
+                        list_goto(ids[i], rit->second, lit->second);
                 } catch (...) { }
             }
         }
