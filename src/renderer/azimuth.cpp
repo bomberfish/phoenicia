@@ -275,6 +275,7 @@ struct Realized {
     Panel^     container;   /* where its children go; null for a leaf */
     Panel^     parent;      /* the panel currently holding el, or null */
     Control^   input;       /* input: the TextBox/PasswordBox inside el */
+    TextBlock^ label;       /* text with a background: the TextBlock inside el */
     viewkind_t vk;
     bool       secure;      /* input: it is a PasswordBox */
     uint32_t   gen;
@@ -623,6 +624,8 @@ static void apply_spans(TextBlock^ tb, const VtProp *p, int32_t nid, bool caps, 
     }
 }
 
+static bool text_boxed(const ViewNode *node);
+
 /* Leyline's text defaults: white, 14, weight 400, no line limit.
    fresh: the TextBlock is new, and what XAML already has is not set. */
 static void apply_text(TextBlock^ tb, const ViewNode *node, bool fresh)
@@ -693,6 +696,54 @@ static void apply_text(TextBlock^ tb, const ViewNode *node, bool fresh)
     }
     double opacity = prop_number(node, PROP_OPACITY, &v) ? v : 1.0;
     if (!fresh || opacity != 1.0) tb->Opacity = opacity;
+    /* its padding, unless it is in a box that takes it */
+    if (!text_boxed(node)) {
+        Thickness pad = get_thickness(node, PROP_PADDING);
+        if (!fresh || pad.Left > 0 || pad.Top > 0 || pad.Right > 0 || pad.Bottom > 0) tb->Padding = pad;
+    }
+}
+
+/* A text may have a background, with rounded corners and padding: a
+   mention count is the number on a red pill.  (Leyline's text view draws
+   its own.) */
+static bool text_boxed(const ViewNode *node)
+{
+    return find_prop(node, PROP_BACKGROUND) != NULL;
+}
+
+static double corner(double r, const ViewNode *node);
+
+/* The box of such a text: the node's background, corners, padding and
+   size, which a plain text leaves alone. */
+static void apply_text_box(Border^ box, TextBlock^ tb, const ViewNode *node, bool fresh)
+{
+    double v;
+    box->Background = prop_brush(node, PROP_BACKGROUND);
+    double radius = (prop_number(node, RK_RADIUS, &v) && v > 0) ? corner(v, node) : 0;
+    if (!fresh || radius > 0) {
+        CornerRadius cr;
+        cr.TopLeft = cr.TopRight = cr.BottomRight = cr.BottomLeft = radius;
+        box->CornerRadius = cr;
+    }
+    Thickness pad = get_thickness(node, PROP_PADDING);
+    if (!fresh || pad.Left > 0 || pad.Top > 0 || pad.Right > 0 || pad.Bottom > 0) box->Padding = pad;
+    if (prop_number(node, PROP_WIDTH, &v) && v > 0) box->Width = v;
+    else if (!fresh) box->ClearValue(FrameworkElement::WidthProperty);
+    if (prop_number(node, PROP_HEIGHT, &v) && v > 0) box->Height = v;
+    else if (!fresh) box->ClearValue(FrameworkElement::HeightProperty);
+    double least = (prop_number(node, RK_MIN_WIDTH, &v) && v > 0) ? v : 0;
+    if (!fresh || least > 0) box->MinWidth = least;
+    least = (prop_number(node, RK_MIN_HEIGHT, &v) && v > 0) ? v : 0;
+    if (!fresh || least > 0) box->MinHeight = least;
+    /* the text's own opacity is the box's */
+    double opacity = prop_number(node, PROP_OPACITY, &v) ? v : 1.0;
+    if (opacity != 1.0) tb->Opacity = 1.0;
+    if (!fresh || opacity != 1.0) box->Opacity = opacity;
+    HorizontalAlignment ha = HorizontalAlignment::Left;
+    if (prop_is(node, RK_TEXT_ALIGN, "center")) ha = HorizontalAlignment::Center;
+    else if (prop_is(node, RK_TEXT_ALIGN, "end") || prop_is(node, RK_TEXT_ALIGN, "right"))
+        ha = HorizontalAlignment::Right;
+    tb->HorizontalAlignment = ha;
 }
 
 /* ---- How round corners are (a setting) ----
@@ -2424,6 +2475,7 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
     r.container = nullptr;
     r.parent = nullptr;
     r.input = nullptr;
+    r.label = nullptr;
     r.vk = vk;
     r.secure = false;
     r.clip_token.Value = 0;
@@ -2434,7 +2486,18 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
            a StackPanel or a Grid, whichever they need */
         r.el = ref new Border();
     } else if (is_text_kind(vk)) {
-        r.el = ref new TextBlock();
+        auto tb = ref new TextBlock();
+        if (text_boxed(node)) {
+            /* a TextBlock paints nothing behind its text: the box is a
+               Border around it */
+            auto box = ref new Border();
+            tb->VerticalAlignment = VerticalAlignment::Center;
+            box->Child = tb;
+            r.label = tb;
+            r.el = box;
+        } else {
+            r.el = tb;
+        }
     } else if (is_layer_kind(vk)) {
         /* a z-stack: a Grid for the layers, in a Border for what a Grid
            cannot have (padding, rounded corners, a border) */
@@ -2546,7 +2609,12 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
     if (is_flow_kind(vk) || is_layer_kind(vk)) {
         apply_view(safe_cast<Border^>(r.el), node, fresh);
     } else if (is_text_kind(vk)) {
-        apply_text(safe_cast<TextBlock^>(r.el), node, fresh);
+        if (r.label) {
+            apply_text(r.label, node, fresh);
+            apply_text_box(safe_cast<Border^>(r.el), r.label, node, fresh);
+        } else {
+            apply_text(safe_cast<TextBlock^>(r.el), node, fresh);
+        }
     } else if (vk == PVK_NAVIGATOR) {
         apply_panel_bg(safe_cast<Panel^>(r.el), node);
         r.el->Opacity = prop_number(node, PROP_OPACITY, &opacity) ? opacity : 1.0;
@@ -2616,7 +2684,7 @@ static void apply_motion(const ViewNode *node, Realized &r)
         border->CornerRadius = cr;
     }
     if (m_has(m, 12)) {
-        if (auto tb = dynamic_cast<TextBlock^>(r.el))
+        if (auto tb = r.label ? r.label : dynamic_cast<TextBlock^>(r.el))
             tb->Foreground = brush_argb((uint32_t)m->bits[12]);
     }
     /* a tint: only shapes take one a frame at a time, a bitmap keeps the
@@ -3277,6 +3345,7 @@ static void phx_row_kid(std::vector<Kid> &kids)
         made.container = nullptr;
         made.parent = nullptr;
         made.input = nullptr;
+        made.label = nullptr;
         made.vk = PVK_VIEW;
         made.secure = false;
         made.gen = made.props_rev = made.children_rev = made.motion_rev = 0;
@@ -3426,6 +3495,10 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
         /* a TextBox cannot turn into a PasswordBox */
         if (!stale && vk == PVK_INPUT && old.props_rev != node->props_rev &&
             old.secure != (view_tree_node_bool(node, PROP_SECURE) != 0))
+            stale = true;
+        /* nor a TextBlock into a text in a box */
+        if (!stale && is_text_kind(vk) && old.props_rev != node->props_rev &&
+            (old.label != nullptr) != text_boxed(node))
             stale = true;
         if (stale) {
             discard_node(id);
@@ -4265,6 +4338,7 @@ extern "C" void azimuth_restyle(void)
                 it->second.props_rev = 0;
                 /* spans and drawables are skipped when unchanged: forget what they show */
                 if (auto fe = dynamic_cast<FrameworkElement^>(it->second.el)) fe->Tag = nullptr;
+                if (it->second.label) it->second.label->Tag = nullptr;
             }
             s_walk_all = true;      /* nothing in the tree changed, and everything is to be looked at */
             do_render();
