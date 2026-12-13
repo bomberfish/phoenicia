@@ -3779,9 +3779,11 @@ struct SheetHost {
     Windows::UI::Xaml::Shapes::Rectangle^ scrim;
     int32_t  parent_id;     /* the node whose child the sheet is */
     uint32_t pass;          /* the pass it was last met in */
+    bool     panel;         /* it is a panel (the voice panel) */
 };
 static std::map<int32_t, SheetHost> s_sheets;
 static Grid^ s_sheet_layer = nullptr;
+static void sheet_snap_request(void);
 
 /* The sheet's element goes into its host rather than into its parent. */
 static void sheet_place(int32_t id, int32_t parent_id, const ViewNode *node, Realized &r)
@@ -3816,8 +3818,17 @@ static void sheet_place(int32_t id, int32_t parent_id, const ViewNode *node, Rea
     SheetHost &H = it->second;
     H.parent_id = parent_id;
     H.pass = s_pass;
-    auto scrim = prop_brush(node, RK_SCRIM_COLOR);
-    H.scrim->Fill = scrim ? scrim : brush_argb(0x99000000);
+    H.panel = view_tree_node_bool(node, 340) != 0;
+    /* A panel (the voice panel) fills the screen with its own background and
+       keeps a clear scrim that still catches taps so the screen under it is
+       not touched; an ordinary sheet dims what is behind it.  (Leyline:
+       overlays/l2.java, t2.java:357.) */
+    if (H.panel) {
+        H.scrim->Fill = brush_argb(0x00000000);
+    } else {
+        auto scrim = prop_brush(node, RK_SCRIM_COLOR);
+        H.scrim->Fill = scrim ? scrim : brush_argb(0x99000000);
+    }
     if (r.parent != H.host) {
         if (r.parent) remove_from_panel(r.parent, r.el);
         H.host->Children->Append(r.el);
@@ -3827,9 +3838,18 @@ static void sheet_place(int32_t id, int32_t parent_id, const ViewNode *node, Rea
     auto fe = dynamic_cast<FrameworkElement^>(r.el);
     if (fe) {
         fe->HorizontalAlignment = HorizontalAlignment::Stretch;
-        fe->VerticalAlignment = VerticalAlignment::Bottom;
         double room = s_root_panel ? s_root_panel->ActualHeight : 0;
-        if (room > 100) fe->MaxHeight = room - 56;      /* the screen under it still shows at the top */
+        if (H.panel) {
+            /* the panel's content is a column that fills: it needs a definite
+               height, not just a cap, or it collapses to nothing (which left
+               the call screen blank).  maxH = screen, no 56 px gap. */
+            fe->VerticalAlignment = VerticalAlignment::Stretch;
+            if (room > 100) { fe->Height = room; fe->MaxHeight = room; }
+        } else {
+            fe->VerticalAlignment = VerticalAlignment::Bottom;
+            fe->Height = std::numeric_limits<double>::quiet_NaN();   /* wrap */
+            if (room > 100) fe->MaxHeight = room - 56;      /* the screen under it still shows at the top */
+        }
     }
     H.host->Visibility = view_tree_node_bool(node, RK_HIDDEN) ? Windows::UI::Xaml::Visibility::Collapsed
                                                              : Windows::UI::Xaml::Visibility::Visible;
@@ -3877,6 +3897,8 @@ static void sheets_settle(int32_t root_id)
             s_sheet_layer->Children->Append(H.host);
     }
     for (size_t i = 0; i < closed.size(); i++) s_sheets.erase(closed[i]);
+    for (auto it = s_sheets.begin(); it != s_sheets.end(); ++it)
+        if (it->second.panel) { sheet_snap_request(); break; }
     /* the layer sits over the tree, under the press feedback */
     if (s_sheet_layer && s_root_panel) {
         unsigned int idx = 0;
@@ -4376,10 +4398,11 @@ static void st_start(void)
 #endif /* AZIMUTH_SELFTEST */
 
 /* ---- Snapshots (diagnostic) ----
- * Every 20 s for the first two minutes: a screenshot (snap_N.bmp) and a
- * view tree dump (tree_N.txt) in LocalFolder, to see what is on screen. */
+ * A screenshot (snap_N.bmp) and a view tree dump (tree_N.txt) in
+ * LocalFolder, to see what is on screen.  Taken while a panel sheet (the
+ * voice panel) is up; with AZIMUTH_SNAPSHOTS also every 20 s for the first
+ * two minutes. */
 /* #define AZIMUTH_SNAPSHOTS 1 */
-#ifdef AZIMUTH_SNAPSHOTS
 static std::string local_path(const char *name)
 {
     std::string p = to_utf8(Windows::Storage::ApplicationData::Current->LocalFolder->Path);
@@ -4422,6 +4445,18 @@ static void snapshot(int n)
         view_tree_lock();
         fprintf(f, "renderer root=%d elements=%u\n", (int)s_root_id, (unsigned)s_nodes.size());
         view_tree_dump(f);
+        /* what the nodes of each sheet came to on screen */
+        for (auto sh = s_sheets.begin(); sh != s_sheets.end(); ++sh) {
+            fprintf(f, "\nsheet %d: its layer is %.0fx%.0f\n", (int)sh->first,
+                    sh->second.host->ActualWidth, sh->second.host->ActualHeight);
+            for (auto it = s_nodes.begin(); it != s_nodes.end(); ++it) {
+                if (!node_reachable(it->first, sh->first)) continue;
+                auto fe = dynamic_cast<FrameworkElement^>(it->second.el);
+                if (!fe) continue;
+                fprintf(f, "  %d: %.0fx%.0f%s opacity %.2f\n", (int)it->first, fe->ActualWidth, fe->ActualHeight,
+                        fe->Visibility == Windows::UI::Xaml::Visibility::Collapsed ? " collapsed" : "", fe->Opacity);
+            }
+        }
         view_tree_unlock();
         fclose(f);
     }
@@ -4452,6 +4487,31 @@ static void snapshot(int n)
     });
 }
 
+/* A panel sheet is up: picture it shortly, and again as it changes (at most
+   ten a launch, four seconds apart). */
+static void sheet_snap_request(void)
+{
+    static int taken = 0;
+    static bool pending = false;
+    static ULONGLONG last = 0;
+    ULONGLONG now = GetTickCount64();
+    if (pending || taken >= 10 || (last && now - last < 4000)) return;
+    pending = true;
+    auto timer = ref new DispatcherTimer();
+    Windows::Foundation::TimeSpan ts;
+    ts.Duration = 12000000;     /* 1.2 s: after the pass has been laid out and drawn */
+    timer->Interval = ts;
+    timer->Tick += ref new Windows::Foundation::EventHandler<Object^>(
+        [timer](Object^, Object^) {
+            timer->Stop();
+            pending = false;
+            last = GetTickCount64();
+            try { snapshot(50 + ++taken); } catch (...) { host_log("[azimuth] snapshot threw"); }
+        });
+    timer->Start();
+}
+
+#ifdef AZIMUTH_SNAPSHOTS
 static void snapshots_start(void)
 {
     static bool started = false;
