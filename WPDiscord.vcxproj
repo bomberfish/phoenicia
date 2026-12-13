@@ -435,6 +435,7 @@
     <ClCompile Include="src\platform\wp_audio.cpp" />
     <ClCompile Include="src\platform\wp_toast.cpp" />
     <ClCompile Include="src\platform\wp_voip_probe.cpp" />
+    <ClCompile Include="src\platform\wp_h264_probe.cpp" />
     <ClCompile Include="src\platform\wp_voiceplay.cpp" />
     <ClCompile Include="src\platform\wp_http.cpp" />
     <ClCompile Include="src\platform\wp_media.cpp" />

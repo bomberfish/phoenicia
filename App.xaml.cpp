@@ -21,6 +21,7 @@ using namespace Windows::UI::Xaml::Controls;
 extern "C" void host_log(const char *msg);
 extern "C" void wp_haptics_stop(void);
 extern "C" void wp_voip_probe(void);
+extern "C" void wp_h264_probe(void);
 
 static void write_crash_log(const char *msg)
 {
@@ -204,6 +205,7 @@ void App::OnLaunched(LaunchActivatedEventArgs^ e)
            phone's VoIP host won't grant a Runtime app a call context.  See
            wp_voip_probe.cpp. */
         /* wp_voip_probe(); */
+        /* wp_h264_probe(); */
     }
 }
 
