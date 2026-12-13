@@ -196,6 +196,8 @@ void App::OnLaunched(LaunchActivatedEventArgs^ e)
         StartPhoenixHost();
         /* files a store set up by an earlier version lacks */
         apk_assets_top_up();
+        /* the photo drawer's listing, before it is first opened */
+        wp_media_prewarm();
     }
 }
 

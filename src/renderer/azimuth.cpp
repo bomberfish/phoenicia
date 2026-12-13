@@ -1137,40 +1137,50 @@ static bool res_into(Border^ box, const char *src, bool has_tint, uint32_t tint,
 
 /* ---- Pictures from the phone: picked://<handle> ----
  * The system's own thumbnail of the file behind a MediaPicker handle
- * (wp_media.h).  A grid of them is heavy for the phone, so:
- *  - a tile of the photo grid asks for the kind of thumbnail the phone's
- *    own picture grids show (small, and cut to a fixed shape), at the size
- *    of the tile; any other picture, and a tile for which the phone has no
- *    such thumbnail, asks as before (the whole picture, in its own shape);
- *  - only a few are being made at a time, in the order they were asked for,
- *    and one whose cell has gone or shows another picture by its turn is
- *    not made at all;
- *  - those made are kept, so a cell that scrolls back has its picture at
- *    once.
- * All of it runs on the UI thread. */
+ * (wp_media.h).  A grid of them is heavy for the phone.  Measured on the
+ * Lumia 1020: a thumbnail at the size of a grid tile (about 360 px asked
+ * for) took half a second, three at a time, since the phone has to open
+ * the photo to make one that large.  So a tile is filled twice:
+ *  - first with the thumbnail the phone's own picture grids show, at the
+ *    size it keeps them in (190 px wide), which it mostly has ready;
+ *  - then, once every tile waiting has had that, with one at the tile's
+ *    real size, one picture at a time, for the tiles still on screen.
+ * A picture that is not a grid tile, and a tile for which the phone has
+ * no such thumbnail, is asked for whole, in its own shape, as before.
+ * Only a few are being made at a time, in the order they were asked for,
+ * and one whose cell has gone or shows another picture by its turn is not
+ * made at all.  Those made are kept, so a cell that scrolls back has its
+ * picture at once.  All of it runs on the UI thread. */
 
 struct ThumbWait {
     std::string handle;
     unsigned    px;
+    unsigned    sharp_px;       /* the tile's real size, to follow a quick one; 0 for none */
     bool        plain;          /* the whole picture, in its own shape */
+    bool        later;          /* the second filling */
     Platform::WeakReference box;
     String^     tag;
+    ULONGLONG   asked;
 };
 static std::map<std::string, Imaging::BitmapImage^> s_thumbs;
 static std::deque<std::string> s_thumb_keys;        /* of s_thumbs, oldest first */
 static std::deque<ThumbWait>   s_thumb_queue;
+static std::deque<ThumbWait>   s_thumb_later;       /* second fillings, when the queue is empty */
 static int s_thumb_busy;
-static int s_thumb_made, s_thumb_plain;             /* since the queue was last empty, for the log */
-static ULONGLONG s_thumb_since;
+/* since the queues were last empty, for the log: how many of each kind,
+   and how long they took in all */
+static int s_thumb_made[3];
+static ULONGLONG s_thumb_ms[3], s_thumb_since;
 #define THUMBS_AT_ONCE 3
-#define THUMBS_KEPT    72       /* about 170 KB each at the grid's size */
+#define THUMBS_KEPT    160      /* about 100 KB a quick one, 250 KB a sharp one */
+#define THUMB_QUICK_PX 190      /* what the phone keeps for its own grids */
 
-static std::string thumb_key(const ThumbWait &w)
+static std::string thumb_key(const std::string &handle, unsigned px)
 {
-    char px[16];
-    _snprintf(px, sizeof(px), "|%u", w.px);
-    px[sizeof(px) - 1] = 0;
-    return w.handle + px;
+    char tail[16];
+    _snprintf(tail, sizeof(tail), "|%u", px);
+    tail[sizeof(tail) - 1] = 0;
+    return handle + tail;
 }
 
 static void thumb_show(const ThumbWait &w, Imaging::BitmapImage^ bmp)
@@ -1191,71 +1201,109 @@ static void thumb_keep(const std::string &key, Imaging::BitmapImage^ bmp)
     }
 }
 
+static void thumb_pump(void);
+
+static void thumb_report(void)
+{
+    if (s_thumb_busy != 0 || !s_thumb_queue.empty() || !s_thumb_later.empty()) return;
+    int all = s_thumb_made[0] + s_thumb_made[1] + s_thumb_made[2];
+    if (all == 0) return;
+    char lb[220];
+    _snprintf(lb, sizeof(lb),
+              "[media] thumbnails in %u ms: %d quick (%u ms each), %d sharp (%u ms each), %d whole pictures (%u ms each)",
+              (unsigned)(GetTickCount64() - s_thumb_since),
+              s_thumb_made[0], s_thumb_made[0] ? (unsigned)(s_thumb_ms[0] / s_thumb_made[0]) : 0,
+              s_thumb_made[1], s_thumb_made[1] ? (unsigned)(s_thumb_ms[1] / s_thumb_made[1]) : 0,
+              s_thumb_made[2], s_thumb_made[2] ? (unsigned)(s_thumb_ms[2] / s_thumb_made[2]) : 0);
+    lb[sizeof(lb) - 1] = 0;
+    host_log(lb);
+    for (int k = 0; k < 3; k++) { s_thumb_made[k] = 0; s_thumb_ms[k] = 0; }
+}
+
+/* Ask the phone for one thumbnail.  False if it was not asked for after all. */
+static bool thumb_start(const ThumbWait &w)
+{
+    auto box = w.box.Resolve<Border>();
+    if (!box || String::CompareOrdinal(dynamic_cast<String^>(box->Tag), w.tag) != 0)
+        return false;                   /* scrolled away since it was asked for */
+    std::string key = thumb_key(w.handle, w.px);
+    auto hit = s_thumbs.find(key);
+    if (hit != s_thumbs.end()) {        /* made for another cell in the meantime */
+        thumb_show(w, hit->second);
+        return false;
+    }
+    auto file = wp_media_storage_file(w.handle.c_str());
+    if (!file) return false;
+    Windows::Foundation::IAsyncOperation<Windows::Storage::FileProperties::StorageItemThumbnail^>^ asked = nullptr;
+    try {
+        if (w.plain)
+            asked = file->GetThumbnailAsync(Windows::Storage::FileProperties::ThumbnailMode::SingleItem, w.px);
+        else
+            /* "resize": at the size asked for, not that size times the
+               screen's scale, which is what the phone does unasked */
+            asked = file->GetThumbnailAsync(Windows::Storage::FileProperties::ThumbnailMode::PicturesView, w.px,
+                                            Windows::Storage::FileProperties::ThumbnailOptions::ResizeThumbnail);
+    } catch (...) {
+        asked = nullptr;
+    }
+    if (asked == nullptr) return false;
+    s_thumb_busy++;
+    ThumbWait job = w;
+    job.asked = GetTickCount64();
+    concurrency::create_task(asked)
+    .then([job, key](concurrency::task<Windows::Storage::FileProperties::StorageItemThumbnail^> t) {
+        s_thumb_busy--;
+        bool made = false;
+        try {
+            auto thumb = t.get();
+            /* an icon is what the phone gives when it has no picture of
+               that kind for the file */
+            if (thumb != nullptr && thumb->Size > 0 &&
+                (job.plain || thumb->Type == Windows::Storage::FileProperties::ThumbnailType::Image)) {
+                auto bmp = ref new Imaging::BitmapImage();
+                bmp->SetSource(thumb);
+                thumb_keep(key, bmp);
+                thumb_show(job, bmp);
+                made = true;
+                int kind = job.plain ? 2 : job.later ? 1 : 0;
+                s_thumb_made[kind]++;
+                s_thumb_ms[kind] += GetTickCount64() - job.asked;
+            }
+        } catch (...) {
+        }
+        if (made && !job.plain && !job.later && job.sharp_px > job.px) {
+            /* the quick one is up: a sharp one in its own time */
+            ThumbWait again = job;
+            again.px = job.sharp_px;
+            again.sharp_px = 0;
+            again.later = true;
+            s_thumb_later.push_back(again);
+        } else if (!made && !job.plain) {
+            ThumbWait again = job;
+            again.plain = true;
+            again.later = false;
+            again.px = job.sharp_px > job.px ? job.sharp_px : job.px;
+            again.sharp_px = 0;
+            s_thumb_queue.push_front(again);
+        }
+        thumb_pump();
+        thumb_report();
+    }, concurrency::task_continuation_context::use_current());
+    return true;
+}
+
 static void thumb_pump(void)
 {
     while (s_thumb_busy < THUMBS_AT_ONCE && !s_thumb_queue.empty()) {
         ThumbWait w = s_thumb_queue.front();
         s_thumb_queue.pop_front();
-        auto box = w.box.Resolve<Border>();
-        if (!box || String::CompareOrdinal(dynamic_cast<String^>(box->Tag), w.tag) != 0)
-            continue;                   /* scrolled away since it was asked for */
-        std::string key = thumb_key(w);
-        auto hit = s_thumbs.find(key);
-        if (hit != s_thumbs.end()) {    /* made for another cell in the meantime */
-            thumb_show(w, hit->second);
-            continue;
-        }
-        auto file = wp_media_storage_file(w.handle.c_str());
-        if (!file) continue;
-        Windows::Foundation::IAsyncOperation<Windows::Storage::FileProperties::StorageItemThumbnail^>^ asked = nullptr;
-        try {
-            if (w.plain)
-                asked = file->GetThumbnailAsync(Windows::Storage::FileProperties::ThumbnailMode::SingleItem, w.px);
-            else
-                /* "resize": at the size asked for, not that size times the
-                   screen's scale, which is what the phone does unasked */
-                asked = file->GetThumbnailAsync(Windows::Storage::FileProperties::ThumbnailMode::PicturesView, w.px,
-                                                Windows::Storage::FileProperties::ThumbnailOptions::ResizeThumbnail);
-        } catch (...) {
-            asked = nullptr;
-        }
-        if (asked == nullptr) continue;
-        s_thumb_busy++;
-        concurrency::create_task(asked)
-        .then([w, key](concurrency::task<Windows::Storage::FileProperties::StorageItemThumbnail^> t) {
-            s_thumb_busy--;
-            bool made = false;
-            try {
-                auto thumb = t.get();
-                /* an icon is what the phone gives when it has no picture of
-                   that kind for the file */
-                if (thumb != nullptr && thumb->Size > 0 &&
-                    (w.plain || thumb->Type == Windows::Storage::FileProperties::ThumbnailType::Image)) {
-                    auto bmp = ref new Imaging::BitmapImage();
-                    bmp->SetSource(thumb);
-                    thumb_keep(key, bmp);
-                    thumb_show(w, bmp);
-                    made = true;
-                    s_thumb_made++;
-                    if (w.plain) s_thumb_plain++;
-                }
-            } catch (...) {
-            }
-            if (!made && !w.plain) {
-                ThumbWait again = w;
-                again.plain = true;
-                s_thumb_queue.push_front(again);
-            }
-            thumb_pump();
-            if (s_thumb_busy == 0 && s_thumb_queue.empty() && s_thumb_made > 0) {
-                char lb[120];
-                _snprintf(lb, sizeof(lb), "[media] thumbnails: %d made (%d of them whole pictures) in %u ms",
-                          s_thumb_made, s_thumb_plain, (unsigned)(GetTickCount64() - s_thumb_since));
-                lb[sizeof(lb) - 1] = 0;
-                host_log(lb);
-                s_thumb_made = s_thumb_plain = 0;
-            }
-        }, concurrency::task_continuation_context::use_current());
+        thumb_start(w);
+    }
+    /* the second fillings: when nothing waits for its first, one at a time */
+    while (s_thumb_busy == 0 && s_thumb_queue.empty() && !s_thumb_later.empty()) {
+        ThumbWait w = s_thumb_later.front();
+        s_thumb_later.pop_front();
+        thumb_start(w);
     }
 }
 
@@ -1388,21 +1436,45 @@ static void apply_image(Border^ box, const ViewNode *node, bool fresh)
         ThumbWait ask;
         ask.handle = src;
         ask.plain = !tile;
+        ask.later = false;
+        ask.sharp_px = 0;
+        ask.asked = 0;
+        ask.box = Platform::WeakReference(box);
+        ask.tag = tag;
         if (tile) {
             /* that kind of thumbnail is about 190 wide and 130 high whatever
                the picture's shape: its short side has to cover the tile */
-            ask.px = (unsigned)(side * 190 / 130 + 0.5);
+            unsigned sharp = (unsigned)(side * 190 / 130 + 0.5);
+            auto best = s_thumbs.find(thumb_key(ask.handle, sharp));
+            if (best != s_thumbs.end()) {
+                brush->ImageSource = best->second;
+                return;
+            }
+            ask.px = sharp < THUMB_QUICK_PX ? sharp : THUMB_QUICK_PX;
+            ask.sharp_px = sharp;
+            auto quick = s_thumbs.find(thumb_key(ask.handle, ask.px));
+            if (quick != s_thumbs.end()) {
+                /* the quick one is kept: up at once, and the sharp one follows */
+                brush->ImageSource = quick->second;
+                if (sharp > ask.px) {
+                    ask.px = sharp;
+                    ask.sharp_px = 0;
+                    ask.later = true;
+                    s_thumb_later.push_back(ask);
+                    thumb_pump();
+                }
+                return;
+            }
         } else {
             ask.px = side >= 64 ? (unsigned)side : 256;
+            auto hit = s_thumbs.find(thumb_key(ask.handle, ask.px));
+            if (hit != s_thumbs.end()) {
+                brush->ImageSource = hit->second;
+                return;
+            }
         }
-        ask.box = Platform::WeakReference(box);
-        ask.tag = tag;
-        auto hit = s_thumbs.find(thumb_key(ask));
-        if (hit != s_thumbs.end()) {
-            brush->ImageSource = hit->second;
-            return;
-        }
-        if (s_thumb_busy == 0 && s_thumb_queue.empty() && s_thumb_made == 0)
+        if (s_thumb_busy == 0 && s_thumb_queue.empty() && s_thumb_later.empty() &&
+            s_thumb_made[0] + s_thumb_made[1] + s_thumb_made[2] == 0)
             s_thumb_since = GetTickCount64();
         s_thumb_queue.push_back(ask);
         thumb_pump();

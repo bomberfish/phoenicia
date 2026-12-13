@@ -46,6 +46,10 @@ void wp_media_library(int32_t id, int max, wp_media_files_cb cb, void *ctx);
 typedef void (*wp_media_changed_cb)(void *ctx);
 void wp_media_watch(wp_media_changed_cb cb, void *ctx);
 
+/* List the library ahead of its first use, in the background, a few
+ * seconds from now.  Once per run. */
+void wp_media_prewarm(void);
+
 /* The library may have changed while the app was away (a photo taken): the
  * next call lists it anew instead of answering from the kept listing. */
 void wp_media_library_stale(void);

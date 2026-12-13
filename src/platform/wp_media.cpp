@@ -307,6 +307,7 @@ static void list_library(int want, std::vector<LibItem> &out)
     } catch (Exception^) {
         head = nullptr;
     }
+    unsigned ms_listed = (unsigned)(GetTickCount64() - t0);
 
     if (head == nullptr) {
         /* No listing by date at all: every file by name, sorted here by the
@@ -388,6 +389,8 @@ static void list_library(int want, std::vector<LibItem> &out)
         }
     }
 
+    unsigned ms_chosen = (unsigned)(GetTickCount64() - t0);
+
     /* The size is all the grid needs of a picture.  Its width and height
        are left out: the phone finds them by opening the file, one file at
        a time, and Leyline leaves them out too when it has none. */
@@ -417,12 +420,13 @@ static void list_library(int want, std::vector<LibItem> &out)
     _snprintf_s(lb, sizeof(lb), _TRUNCATE,
                 "[media] library: %d picture(s) listed newest first, of %u file(s) (%s); "
                 "the phone's order by date is %s (%d up, %d down); "
-                "first %.40s %s (file made %s), last %.40s %s; %u ms",
+                "first %.40s %s (file made %s), last %.40s %s; %u ms (the listing %u, its order %u, the sizes %u)",
                 (int)out.size(), seen, how,
                 head == nullptr ? "not had" : newest_first ? "newest first" : "oldest first", up, down,
                 out.empty() ? "-" : out.front().rec.name, first, made,
                 out.empty() ? "-" : out.back().rec.name, last,
-                (unsigned)(GetTickCount64() - t0));
+                (unsigned)(GetTickCount64() - t0), ms_listed, ms_chosen - ms_listed,
+                (unsigned)(GetTickCount64() - t0) - ms_chosen);
     host_log(lb);
 }
 
@@ -523,6 +527,38 @@ extern "C" void wp_media_library(int32_t id, int max, wp_media_files_cb cb, void
             out.clear();
         }
         cb(id, status, out.empty() ? NULL : out.data(), (int)out.size(), NULL, ctx);
+    });
+}
+
+/* The library is listed ahead of its first use, a little after the app has
+   started and on a thread of the pool: the listing takes the phone some
+   seconds, and they are better spent before the photo drawer is opened
+   than while the user looks at an empty one. */
+extern "C" void wp_media_prewarm(void)
+{
+    static volatile LONG s_once;
+    if (InterlockedExchange(&s_once, 1)) return;
+    create_task([]() {
+        /* not while the app is still starting */
+        HANDLE never = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
+        if (never) {
+            WaitForSingleObjectEx(never, 8000, FALSE);
+            CloseHandle(never);
+        }
+        lock();
+        bool need = !s_lib_valid && !s_lib_checking;
+        if (need) s_lib_checking = true;
+        unlock();
+        if (!need) return;
+        try {
+            std::vector<LibItem> now;
+            list_library(100, now);
+            keep_listing(now, 100);
+        } catch (...) {
+        }
+        lock();
+        s_lib_checking = false;
+        unlock();
     });
 }
 
