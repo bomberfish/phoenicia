@@ -3793,13 +3793,25 @@ static void sheet_place(int32_t id, int32_t parent_id, const ViewNode *node, Rea
         H.scrim = ref new Windows::UI::Xaml::Shapes::Rectangle();
         H.scrim->Tapped += ref new TappedEventHandler(
             [id](Object^, TappedRoutedEventArgs^ e) {
-                host_overlay_dismiss(id);
                 e->Handled = true;
+                if (host_overlay_dismiss(id) < 0) {
+                    /* a sheet whose node is gone should not be here at all */
+                    auto gone = s_sheets.find(id);
+                    unsigned int idx = 0;
+                    if (gone != s_sheets.end()) {
+                        if (s_sheet_layer && s_sheet_layer->Children->IndexOf(gone->second.host, &idx))
+                            s_sheet_layer->Children->RemoveAt(idx);
+                        s_sheets.erase(gone);
+                    }
+                }
             });
         H.host->Children->Append(H.scrim);
         H.parent_id = parent_id;
         H.pass = 0;
         it = s_sheets.insert(std::make_pair(id, H)).first;
+        fprintf(stderr, "[azimuth] sheet %d opened under %d: %d children, hidden=%d fullscreen=%d panel=%d\n",
+                (int)id, (int)parent_id, (int)node->nchildren, view_tree_node_bool(node, RK_HIDDEN),
+                view_tree_node_bool(node, 219), view_tree_node_bool(node, 340));
     }
     SheetHost &H = it->second;
     H.parent_id = parent_id;
@@ -3856,6 +3868,7 @@ static void sheets_settle(int32_t root_id)
             }
             if (s_sheet_layer && s_sheet_layer->Children->IndexOf(H.host, &idx))
                 s_sheet_layer->Children->RemoveAt(idx);
+            fprintf(stderr, "[azimuth] sheet %d closed\n", (int)it->first);
             closed.push_back(it->first);
             continue;
         }

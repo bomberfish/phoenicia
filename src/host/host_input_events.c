@@ -439,6 +439,7 @@ void host_list_event(int32_t list_id, const char *name)
 #define KEY_BACK          87
 #define KEY_DISMISS       149
 #define KEY_DISMISSIBLE   152
+#define KEY_SCRIM_TAP     656
 #define KEY_INDEX         252
 #define KEY_NAVIGATE      604
 #define KEY_BLOCKS_BACK   843
@@ -530,15 +531,27 @@ static int overlay_dismissible(const ViewNode *o)
 int host_overlay_dismiss(int32_t node_id)
 {
     const ViewNode *o;
+    const char *what;
     int told = 0;
     view_tree_lock();
     o = view_tree_get(node_id);
-    if (o && overlay_dismissible(o) && view_tree_node_has_event(o, "dismiss")) {
-        send_empty_view_event(node_id, KEY_DISMISS);
+    if (!o) {
+        what = "the node is gone";
+        told = -1;
+    } else if (view_tree_node_has_event(o, "scrimTap")) {
+        /* the guest asked to hear of the tap and decides for itself */
+        send_empty_view_event(node_id, KEY_SCRIM_TAP);
+        what = "scrimTap";
         told = 1;
+    } else if (overlay_dismissible(o)) {
+        send_empty_view_event(node_id, KEY_DISMISS);
+        what = "dismiss";
+        told = 1;
+    } else {
+        what = "not dismissible";
     }
     view_tree_unlock();
-    fprintf(stderr, "[input] scrim of overlay %d tapped%s\n", (int)node_id, told ? ": dismiss" : "");
+    fprintf(stderr, "[input] scrim of overlay %d tapped: %s\n", (int)node_id, what);
     return told;
 }
 
