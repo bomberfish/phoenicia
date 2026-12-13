@@ -622,3 +622,41 @@ int host_back_pressed(void)
     }
     return 0;
 }
+
+/* ---- a video view's events (host_video.c) ----
+ * videoSize {width, height} when the engine's tile learns the picture's
+ * size, firstFrame {} when it first shows one; each only if the node
+ * asked for it, as Leyline's video view does. */
+#define KEY_VIDEO_SIZE    677
+#define KEY_FIRST_FRAME   749
+#define KEY_WIDTH         553
+#define KEY_HEIGHT        235
+
+void host_video_view_event(int32_t node_id, int first_frame, int width, int height)
+{
+    const ViewNode *o;
+    int wanted;
+    view_tree_lock();
+    o = view_tree_get(node_id);
+    wanted = o && view_tree_node_has_event(o, first_frame ? "firstFrame" : "videoSize");
+    view_tree_unlock();
+    if (!wanted) return;
+    if (first_frame) {
+        send_empty_view_event(node_id, KEY_FIRST_FRAME);
+    } else {
+        WireWriter payload;
+        uint8_t *pbuf;
+        size_t plen;
+        ww_init(&payload);
+        ww_object(&payload, 2);
+        ww_u16(&payload, KEY_WIDTH);
+        ww_integer(&payload, width);
+        ww_u16(&payload, KEY_HEIGHT);
+        ww_integer(&payload, height);
+        pbuf = ww_take(&payload, &plen);
+        if (pbuf) {
+            send_view_event(node_id, KEY_VIDEO_SIZE, pbuf, plen);
+            free(pbuf);
+        }
+    }
+}

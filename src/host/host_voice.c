@@ -60,6 +60,10 @@ extern const char *phoenix_host_data_path(void);
 extern jobject host_voicemsg_call(JNIEnv *env, const FrameHdr *hdr, const Wv *args);
 extern void host_voicemsg_engine_event(const char *kind, const char *json);
 
+/* host_video.c: the engine's video tiles */
+extern void host_video_engine_made(jlong engine);
+extern void host_video_engine_event(const char *kind, const char *json);
+
 #ifdef _WIN32
 #include <windows.h>
 extern void *wp_dlsym(void *handle, const char *name);
@@ -275,6 +279,9 @@ static int json_flag(const char *json, const char *key)
 static void on_engine_event(const char *kind, const char *json)
 {
     char lb[400];
+    /* the video tiles' and the engine's state, whatever is logged below */
+    if (!strcmp(kind, "host") || !strncmp(kind, "video_", 6))
+        host_video_engine_event(kind, json);
     int plain = !strcmp(kind, "linked_media") || !strcmp(kind, "voice_permission") ||
                 !strcmp(kind, "audio_restarted") || !strcmp(kind, "host") ||
                 !strcmp(kind, "other_audio_ducking") || !strcmp(kind, "effects");
@@ -297,7 +304,8 @@ static void on_engine_event(const char *kind, const char *json)
         char cause[48] = "device_rebuilt";
         json_text(json, "cause", cause, sizeof(cause));
         voice_event("audioRestarted", K_CAUSE, cause, 0, 0, NULL, 0, 0, NULL, 0);
-    } else if (!strncmp(kind, "voice_recording_", 16)) {
+    }
+    if (!strncmp(kind, "voice_recording_", 16)) {
         host_voicemsg_engine_event(kind, json);
     } else if (!strcmp(kind, "host_event") && !V.told_pipe) {
         V.told_pipe = 1;
@@ -347,6 +355,9 @@ int host_voice_usable(void)
 {
     return V.usable;
 }
+
+void *host_voice_app_lib(void) { return V.usable ? V.lib : NULL; }
+jlong host_voice_engine_handle(void) { return V.engine; }
 
 void *host_voice_native(const char *name)
 {
@@ -515,6 +526,8 @@ static jlong engine_make(void)
         snprintf(lb, sizeof(lb), "[voice] the engine did not take its configuration: %.220s", err);
         host_log(lb);
     }
+    /* the video tiles, before the engine starts, as Android makes them */
+    host_video_engine_made(h);
     err = text_of(env, start(env, media_class(env), h));
     if (err) {
         char lb[300];
@@ -601,8 +614,16 @@ static jobject capabilities(JNIEnv *env, const FrameHdr *hdr)
     ww_u16(&w, 879); ww_bool(&w, feat & 1);         /* sidechainCompression */
     ww_u16(&w, 880); ww_bool(&w, 0);                /* videoBackgroundFilter */
     ww_u16(&w, 6049); ww_bool(&w, 0);               /* videoBackgroundAnimated */
-    /* the body is the codec list, which is for video: none */
-    return reply_take(env, hdr, &w, "[]");
+    /* the body is the video codec list: the engine's own, now that it can
+       decode H.264 on this phone */
+    {
+        fn_s_j codecs = h ? (fn_s_j)native("nativeCodecCapabilities") : NULL;
+        const char *list = codecs ? text_of(env, codecs(env, media_class(env), h)) : NULL;
+        char lb[300];
+        snprintf(lb, sizeof(lb), "[voice] video codecs: %.240s", list ? list : "(none)");
+        host_log(lb);
+        return reply_take(env, hdr, &w, list ? list : "[]");
+    }
 }
 
 static char *arg_text(const Wv *obj, uint16_t key)
@@ -675,6 +696,57 @@ static void rank_regions(const Wv *args)
         host_send_event(EV_RTC_LATENCY, a, al, NULL, 0);
         free(a);
     }
+}
+
+/* Voice.engine: an engine op the guest sends through the host, answered
+   at once (Leyline's voice/g6.u).  The render rules for video
+   (set_video_presence) go to the engine's own setter; anything else is an
+   engine op, whose answer is the reply's body. */
+static jobject engine_pipe(JNIEnv *env, const FrameHdr *hdr)
+{
+    WireWriter w;
+    char *body;
+    const char *answer = "{}";
+    jlong h = engine();
+    body = (char *)malloc(hdr->body_len + 1);
+    if (!body) return NULL;
+    if (hdr->body_len) memcpy(body, hdr->body, hdr->body_len);
+    body[hdr->body_len] = 0;
+    {
+        static int s_told;
+        if (s_told++ < 20) {
+            char lb[260];
+            snprintf(lb, sizeof(lb), "[voice] Voice.engine %.200s", body);
+            host_log(lb);
+        }
+    }
+    if (h && strstr(body, "\"set_video_presence\"")) {
+        const char *rules = strstr(body, "\"rules\"");
+        fn_i_js presence = (fn_i_js)native("nativeSetVideoPresence");
+        if (rules && presence) {
+            /* the value after "rules": up to the object's last brace */
+            /* {"set_video_presence":{"rules":R}}: R is what is left once
+               the two objects' closing braces are cut off */
+            const char *v = strchr(rules + 7, ':');
+            char *end = strrchr(body, '}');
+            if (end) *end = 0;
+            end = strrchr(body, '}');
+            if (v && end && end > v) {
+                *end = 0;
+                v++;
+                while (*v == ' ') v++;
+                presence(env, media_class(env), h, (*env)->NewStringUTF(env, v));
+            }
+        }
+    } else if (h && !strstr(body, "\"set_voice_monitor\"")) {
+        fn_s_js call = (fn_s_js)native("nativeCall");
+        const char *a = call ? text_of(env, call(env, media_class(env), h, (*env)->NewStringUTF(env, body))) : NULL;
+        if (a) answer = a;
+    }
+    free(body);
+    ww_init(&w);
+    ww_object(&w, 0);
+    return reply_take(env, hdr, &w, answer);
 }
 
 static jobject voice_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
@@ -787,10 +859,12 @@ static jobject voice_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
         }
         free(text);
         break;
+    case M_ENGINE:
+        reply = engine_pipe(env, hdr);
+        break;
     case M_CONNECT:
     case M_OP:
     case M_CLOSE:
-    case M_ENGINE:
         if (!V.told_pipe) {
             V.told_pipe = 1;
             say("[voice] the guest called the JSON pipe (method %ld): it did not link to the engine, "
