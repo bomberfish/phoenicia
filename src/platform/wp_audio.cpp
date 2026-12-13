@@ -82,7 +82,14 @@ static HRESULT open_client(bool capture, int purpose, ComPtr<IAudioClient2> &out
 {
     String^ id;
     try {
-        AudioDeviceRole role = purpose == WP_AUDIO_CALL ? AudioDeviceRole::Communications : AudioDeviceRole::Default;
+        /* The call's playback is a communications stream on the communications
+           endpoint, like the microphone: a communications capture stream makes
+           Windows duck every other ("Other") playback, which silenced the call
+           when the speaker was opened as media.  As a communications stream it
+           is the call, not something ducked by it.  AudioRoutingManager then
+           puts it on the loudspeaker or the earpiece (see set_audio_route). */
+        AudioDeviceRole role = (!capture || purpose == WP_AUDIO_CALL)
+                                   ? AudioDeviceRole::Communications : AudioDeviceRole::Default;
         id = capture ? MediaDevice::GetDefaultAudioCaptureId(role) : MediaDevice::GetDefaultAudioRenderId(role);
     } catch (Exception^ e) {
         return e->HResult;
@@ -316,6 +323,26 @@ static void stream_close(Stream &S)
     S.on_render = NULL;
 }
 
+/* Put the call on the loudspeaker (loud) or the earpiece.  Only works while a
+   communications stream is running and with ID_CAP_VOIP; it is set after the
+   render stream has started, as Microsoft's guidance requires. */
+static void set_audio_route(bool loud)
+{
+    using namespace Windows::Phone::Media::Devices;
+    try {
+        AudioRoutingManager^ mgr = AudioRoutingManager::GetDefault();
+        if (!mgr) { host_log("[audio] no AudioRoutingManager"); return; }
+        mgr->SetAudioEndpoint(loud ? AudioRoutingEndpoint::Speakerphone
+                                   : AudioRoutingEndpoint::Earpiece);
+        char lb[96];
+        _snprintf(lb, sizeof(lb), "[audio] route: %s", loud ? "the loudspeaker" : "the earpiece");
+        lb[sizeof(lb) - 1] = 0;
+        host_log(lb);
+    } catch (Exception^ e) {
+        say("[audio] the route could not be set (hr=%08lx)", e->HResult);
+    }
+}
+
 static int stream_open(Stream &S, bool capture, int rate, int purpose)
 {
     const char *what = capture ? "microphone" : "speaker";
@@ -330,7 +357,7 @@ static int stream_open(Stream &S, bool capture, int rate, int purpose)
     AudioClientProperties props;
     memset(&props, 0, sizeof(props));
     props.cbSize = sizeof(props);
-    props.eCategory = purpose == WP_AUDIO_CALL ? AudioCategory_Communications : AudioCategory_Other;
+    props.eCategory = (!capture || purpose == WP_AUDIO_CALL) ? AudioCategory_Communications : AudioCategory_Other;
     hr = S.client->SetClientProperties(&props);
     if (FAILED(hr)) say("[audio] the stream's category was not taken (hr=%08lx)", hr);
 
@@ -378,6 +405,9 @@ static int stream_open(Stream &S, bool capture, int rate, int purpose)
         lb[sizeof(lb) - 1] = 0;
         host_log(lb);
     }
+    /* loud by default (WP_AUDIO_MEDIA), the earpiece when the guest asked for
+       it (WP_AUDIO_CALL); the microphone leaves the route alone */
+    if (!capture) set_audio_route(purpose != WP_AUDIO_CALL);
     return 0;
 }
 
