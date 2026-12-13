@@ -23,6 +23,7 @@ ap.add_argument('--limit', type=int, default=0)
 ap.add_argument('--seed', type=int, default=1)
 ap.add_argument('--only', default='')
 ap.add_argument('--reps', type=int, default=1)
+ap.add_argument('--shard', default='', help='i/n: every n-th distinct word starting at i')
 ap.add_argument('--lib', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'liba2t.dylib'))
 ap.add_argument('-v', action='store_true')
 args = ap.parse_args()
@@ -200,6 +201,8 @@ for i in range(0, len(d), 8):
 items = sorted(seen.items(), key=lambda kv: kv[1])
 if args.only:
     ow = int(args.only, 16); items = [(w, va) for w, va in items if w == ow]
+if args.shard:
+    si, sn = map(int, args.shard.split('/')); items = items[si::sn]
 if args.limit: 
     random.Random(args.seed).shuffle(items); items = items[:args.limit]
 print('distinct words:', len(items))
