@@ -26,6 +26,7 @@
 #include <collection.h>
 #include <string>
 #include <map>
+#include <set>
 #include <memory>
 #include <vector>
 #include <math.h>
@@ -903,6 +904,53 @@ static void res_load(const std::string &key, const std::string &path, bool has_t
     }, concurrency::task_continuation_context::use_current());
 }
 
+/* Drawables the store does not hold.  It holds bitmaps only, and some of
+   Discord's icons are Android vector drawables; the few that matter are
+   drawn here from their outlines, in a 24 x 24 box as theirs.  The shape
+   is the image's child, filled with the tint. */
+static const struct { const char *name; const wchar_t *data; } k_vectors[] = {
+    { "ic_circle_fill",  L"M12,0 A12,12 0 1 1 11.99,0 Z" },
+    /* the arrow of swipe to reply */
+    { "ic_swipe_reply",  L"M10,9 V5 L3,12 L10,19 V14.9 C15,14.9 18.5,16.5 21,20 C20,15 17,10 10,9 Z" },
+};
+
+static Shapes::Path^ vector_of(Border^ box)
+{
+    auto vb = dynamic_cast<Viewbox^>(box->Child);
+    auto canvas = vb ? dynamic_cast<Canvas^>(vb->Child) : nullptr;
+    return canvas && canvas->Children->Size ? dynamic_cast<Shapes::Path^>(canvas->Children->GetAt(0)) : nullptr;
+}
+
+static void res_missing(Border^ box, const char *src, bool has_tint, uint32_t tint)
+{
+    static std::set<std::string> s_told;
+    const wchar_t *data = nullptr;
+    if (strncmp(src, "res://", 6) == 0)
+        for (size_t i = 0; i < sizeof(k_vectors) / sizeof(k_vectors[0]); i++)
+            if (strcmp(src + 6, k_vectors[i].name) == 0) data = k_vectors[i].data;
+    if (!data) {
+        if (s_told.size() < 200 && s_told.insert(src).second) {
+            char lb[200];
+            _snprintf(lb, sizeof(lb), "[azimuth] drawable not in the store: %.150s", src);
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+        }
+        return;
+    }
+    try {
+        std::wstring xaml =
+            L"<Viewbox xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Stretch='Uniform'>"
+            L"<Canvas Width='24' Height='24'><Path Data='";
+        xaml += data;
+        xaml += L"'/></Canvas></Viewbox>";
+        auto vb = safe_cast<Viewbox^>(Windows::UI::Xaml::Markup::XamlReader::Load(ref new String(xaml.c_str())));
+        box->Child = vb;
+        if (auto path = vector_of(box)) path->Fill = brush_argb(has_tint ? tint : 0xFFFFFFFFu);
+    } catch (...) {
+        host_log("[azimuth] vector drawable not made");
+    }
+}
+
 /* Shows a res:// or emoji:// source in the image's brush.  Returns false
    if src is neither. */
 static bool res_into(Border^ box, const char *src, bool has_tint, uint32_t tint,
@@ -940,8 +988,11 @@ static bool res_into(Border^ box, const char *src, bool has_tint, uint32_t tint,
     if (nat_h) box->Height = h_dp > 0 ? h_dp : 0;
     if (nat_w && w_dp > 0) nat_w = false;
     if (nat_h && h_dp > 0) nat_h = false;
-    if (!path[0])
-        return true;        /* not in the store */
+    if (box->Child) box->Child = nullptr;
+    if (!path[0]) {         /* not in the store */
+        res_missing(box, src, has_tint, tint);
+        return true;
+    }
 
     auto hit = s_res_cache.find(key);
     if (hit != s_res_cache.end()) {
@@ -1031,7 +1082,9 @@ static void apply_image(Border^ box, const ViewNode *node)
         box->Child = tb;
         return;
     }
-    if (box->Child != nullptr) box->Child = nullptr;
+    /* a glyph goes; a drawn shape stays while the source is a drawable */
+    if (box->Child != nullptr && (!vector_of(box) || !src || strncmp(src, "res://", 6) != 0))
+        box->Child = nullptr;
     if (src && apply_res_image(box, node, src, !has_w && !fill_w, !has_h && !fill_h))
         return;
     if (src && strncmp(src, "picked://", 9) == 0) {
@@ -2384,6 +2437,12 @@ static void apply_motion(const ViewNode *node, Realized &r)
         if (auto tb = dynamic_cast<TextBlock^>(r.el))
             tb->Foreground = brush_argb((uint32_t)m->bits[12]);
     }
+    /* a tint: only shapes take one a frame at a time, a bitmap keeps the
+       tint it was coloured with */
+    if (m_has(m, 11) && border && r.vk == PVK_IMAGE) {
+        if (auto path = vector_of(border))
+            path->Fill = brush_argb(themed((uint32_t)m->bits[11]));
+    }
     if (m_has(m, 10) && border && box)
         border->BorderBrush = brush_argb((uint32_t)m->bits[10]);
     if ((m_has(m, 17) || m_has(m, 27)) && border && box) {
@@ -2591,6 +2650,22 @@ static void base_slot(UIElement^ el, const ViewNode *c, viewkind_t vk, Thickness
         m = get_thickness(c, PROP_MARGIN);
     m.Left += extra.Left; m.Top += extra.Top;
     m.Right += extra.Right; m.Bottom += extra.Bottom;
+    /* An overlaid child may hang over its parent's edge (the swipe-to-reply
+       icon starts past the end of its strip and is slid in).  Android draws
+       all of it; XAML cuts an element that is larger than the room its
+       margins leave it.  A negative margin on the far side leaves room for
+       its whole size without moving it. */
+    if (child_absolute(c)) {
+        double size;
+        if (prop_number(c, PROP_WIDTH, &size) && size > 0) {
+            if (ha == HorizontalAlignment::Left) m.Right -= size;
+            else if (ha == HorizontalAlignment::Right) m.Left -= size;
+        }
+        if (prop_number(c, PROP_HEIGHT, &size) && size > 0) {
+            if (va == VerticalAlignment::Top) m.Bottom -= size;
+            else if (va == VerticalAlignment::Bottom) m.Top -= size;
+        }
+    }
     fe->Margin = m;
     fe->Visibility = view_tree_node_bool(c, RK_HIDDEN) ? Windows::UI::Xaml::Visibility::Collapsed
                                                        : Windows::UI::Xaml::Visibility::Visible;
