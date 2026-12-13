@@ -1,6 +1,6 @@
 #include "msvc_compat.h"
 /*
- * bionic_pthread.c — Bionic pthread → Windows threading shim.
+ * borg_pthread.c — Bionic pthread → Windows threading shim.
  *
  * Maps Bionic pthread types (which have different struct layouts than POSIX)
  * to Windows synchronization primitives via an indirection table.
@@ -8,8 +8,8 @@
  * Target: ARM (armv7), MSVC (VS2013), Windows Phone 8.1
  */
 
-#include "bionic_pthread.h"
-#include "bionic_libc.h"
+#include "borg_pthread.h"
+#include "borg_libc.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -21,7 +21,7 @@
  *
  * Bionic mutex/cond/rwlock are tiny inline structs (1-10 int32s).
  * We can't fit Windows objects in there, so we use a slot table:
- * the first int32 of each bionic object stores a slot index into
+ * the first int32 of each borg object stores a slot index into
  * our internal arrays.
  * ====================================================================== */
 
@@ -39,7 +39,7 @@
 /* --- Mutex internals --- */
 typedef struct {
     CRITICAL_SECTION cs;
-    int              type;      /* BIONIC_MUTEX_NORMAL / RECURSIVE / ERRORCHECK */
+    int              type;      /* BORG_MUTEX_NORMAL / RECURSIVE / ERRORCHECK */
     int              in_use;
     DWORD            owner_tid; /* for errorcheck */
     int              lock_count;
@@ -80,7 +80,7 @@ static void free_mutex_slot(int idx)
     LeaveCriticalSection(&g_mutex_table_lock);
 }
 
-static int get_mutex_index(bionic_pthread_mutex_t *m)
+static int get_mutex_index(borg_pthread_mutex_t *m)
 {
     int32_t val = (*m)[0];
     if ((val & SLOT_MASK) == SLOT_MAGIC)
@@ -88,11 +88,11 @@ static int get_mutex_index(bionic_pthread_mutex_t *m)
     return -1;
 }
 
-static int lazy_init_mutex(bionic_pthread_mutex_t *m)
+static int lazy_init_mutex(borg_pthread_mutex_t *m)
 {
-    int type = ((*m)[0] & BIONIC_MUTEX_TYPE_MASK) >> BIONIC_MUTEX_TYPE_SHIFT;
+    int type = ((*m)[0] & BORG_MUTEX_TYPE_MASK) >> BORG_MUTEX_TYPE_SHIFT;
     int idx = alloc_mutex_slot();
-    if (idx < 0) return BIONIC_ENOMEM;
+    if (idx < 0) return BORG_ENOMEM;
 
     InitializeCriticalSectionEx(&g_mutexes[idx].cs, 4000, 0);
     g_mutexes[idx].type = type;
@@ -217,16 +217,16 @@ static CRITICAL_SECTION g_tls_table_lock;
  * Mutex implementation
  * ====================================================================== */
 
-int bionic_pthread_mutex_init(bionic_pthread_mutex_t *mutex,
-                              const bionic_pthread_mutexattr_t *attr)
+int borg_pthread_mutex_init(borg_pthread_mutex_t *mutex,
+                              const borg_pthread_mutexattr_t *attr)
 {
-    int type = BIONIC_MUTEX_NORMAL;
+    int type = BORG_MUTEX_NORMAL;
     int idx;
 
     if (attr) type = (int)(*attr);
 
     idx = alloc_mutex_slot();
-    if (idx < 0) return BIONIC_ENOMEM;
+    if (idx < 0) return BORG_ENOMEM;
 
     InitializeCriticalSectionEx(&g_mutexes[idx].cs, 4000, 0);
     g_mutexes[idx].type = type;
@@ -237,7 +237,7 @@ int bionic_pthread_mutex_init(bionic_pthread_mutex_t *mutex,
     return 0;
 }
 
-int bionic_pthread_mutex_destroy(bionic_pthread_mutex_t *mutex)
+int borg_pthread_mutex_destroy(borg_pthread_mutex_t *mutex)
 {
     int idx = get_mutex_index(mutex);
     if (idx < 0) return 0;
@@ -248,7 +248,7 @@ int bionic_pthread_mutex_destroy(bionic_pthread_mutex_t *mutex)
     return 0;
 }
 
-int bionic_pthread_mutex_lock(bionic_pthread_mutex_t *mutex)
+int borg_pthread_mutex_lock(borg_pthread_mutex_t *mutex)
 {
     int idx = get_mutex_index(mutex);
     if (idx < 0) {
@@ -257,9 +257,9 @@ int bionic_pthread_mutex_lock(bionic_pthread_mutex_t *mutex)
         idx = get_mutex_index(mutex);
     }
 
-    if (g_mutexes[idx].type == BIONIC_MUTEX_ERRORCHECK) {
+    if (g_mutexes[idx].type == BORG_MUTEX_ERRORCHECK) {
         if (g_mutexes[idx].owner_tid == GetCurrentThreadId())
-            return BIONIC_EDEADLK;
+            return BORG_EDEADLK;
     }
 
     EnterCriticalSection(&g_mutexes[idx].cs);
@@ -268,7 +268,7 @@ int bionic_pthread_mutex_lock(bionic_pthread_mutex_t *mutex)
     return 0;
 }
 
-int bionic_pthread_mutex_trylock(bionic_pthread_mutex_t *mutex)
+int borg_pthread_mutex_trylock(borg_pthread_mutex_t *mutex)
 {
     int idx = get_mutex_index(mutex);
     if (idx < 0) {
@@ -278,12 +278,12 @@ int bionic_pthread_mutex_trylock(bionic_pthread_mutex_t *mutex)
     }
 
     if (!TryEnterCriticalSection(&g_mutexes[idx].cs))
-        return BIONIC_EBUSY;
+        return BORG_EBUSY;
 
-    if (g_mutexes[idx].type == BIONIC_MUTEX_NORMAL &&
+    if (g_mutexes[idx].type == BORG_MUTEX_NORMAL &&
         g_mutexes[idx].lock_count > 0) {
         LeaveCriticalSection(&g_mutexes[idx].cs);
-        return BIONIC_EBUSY;
+        return BORG_EBUSY;
     }
 
     g_mutexes[idx].owner_tid = GetCurrentThreadId();
@@ -291,14 +291,14 @@ int bionic_pthread_mutex_trylock(bionic_pthread_mutex_t *mutex)
     return 0;
 }
 
-int bionic_pthread_mutex_unlock(bionic_pthread_mutex_t *mutex)
+int borg_pthread_mutex_unlock(borg_pthread_mutex_t *mutex)
 {
     int idx = get_mutex_index(mutex);
-    if (idx < 0) return BIONIC_EINVAL;
+    if (idx < 0) return BORG_EINVAL;
 
-    if (g_mutexes[idx].type == BIONIC_MUTEX_ERRORCHECK) {
+    if (g_mutexes[idx].type == BORG_MUTEX_ERRORCHECK) {
         if (g_mutexes[idx].owner_tid != GetCurrentThreadId())
-            return BIONIC_EPERM;
+            return BORG_EPERM;
     }
 
     g_mutexes[idx].lock_count--;
@@ -308,25 +308,25 @@ int bionic_pthread_mutex_unlock(bionic_pthread_mutex_t *mutex)
     return 0;
 }
 
-int bionic_pthread_mutexattr_init(bionic_pthread_mutexattr_t *attr)
+int borg_pthread_mutexattr_init(borg_pthread_mutexattr_t *attr)
 {
-    *attr = BIONIC_MUTEX_NORMAL;
+    *attr = BORG_MUTEX_NORMAL;
     return 0;
 }
 
-int bionic_pthread_mutexattr_destroy(bionic_pthread_mutexattr_t *attr)
+int borg_pthread_mutexattr_destroy(borg_pthread_mutexattr_t *attr)
 {
     (void)attr;
     return 0;
 }
 
-int bionic_pthread_mutexattr_settype(bionic_pthread_mutexattr_t *attr, int type)
+int borg_pthread_mutexattr_settype(borg_pthread_mutexattr_t *attr, int type)
 {
     *attr = (long)type;
     return 0;
 }
 
-int bionic_pthread_mutexattr_gettype(const bionic_pthread_mutexattr_t *attr, int *type)
+int borg_pthread_mutexattr_gettype(const borg_pthread_mutexattr_t *attr, int *type)
 {
     *type = (int)*attr;
     return 0;
@@ -336,21 +336,21 @@ int bionic_pthread_mutexattr_gettype(const bionic_pthread_mutexattr_t *attr, int
  * Condition variable implementation
  * ====================================================================== */
 
-int bionic_pthread_cond_init(bionic_pthread_cond_t *cond,
-                             const bionic_pthread_condattr_t *attr)
+int borg_pthread_cond_init(borg_pthread_cond_t *cond,
+                             const borg_pthread_condattr_t *attr)
 {
     int idx;
     (void)attr;
 
     idx = alloc_cond_slot();
-    if (idx < 0) return BIONIC_ENOMEM;
+    if (idx < 0) return BORG_ENOMEM;
 
     InitializeConditionVariable(&g_conds[idx].cv);
     (*cond)[0] = SLOT_MAGIC | (int32_t)idx;
     return 0;
 }
 
-int bionic_pthread_cond_destroy(bionic_pthread_cond_t *cond)
+int borg_pthread_cond_destroy(borg_pthread_cond_t *cond)
 {
     int32_t val = (*cond)[0];
     if ((val & SLOT_MASK) == SLOT_MAGIC) {
@@ -363,21 +363,21 @@ int bionic_pthread_cond_destroy(bionic_pthread_cond_t *cond)
     return 0;
 }
 
-int bionic_pthread_cond_wait(bionic_pthread_cond_t *cond,
-                             bionic_pthread_mutex_t *mutex)
+int borg_pthread_cond_wait(borg_pthread_cond_t *cond,
+                             borg_pthread_mutex_t *mutex)
 {
     int cidx, midx;
     int32_t val = (*cond)[0];
 
     if ((val & SLOT_MASK) != SLOT_MAGIC) {
-        int err = bionic_pthread_cond_init(cond, NULL);
+        int err = borg_pthread_cond_init(cond, NULL);
         if (err) return err;
         val = (*cond)[0];
     }
 
     cidx = val & INDEX_MASK;
     midx = get_mutex_index(mutex);
-    if (midx < 0) return BIONIC_EINVAL;
+    if (midx < 0) return BORG_EINVAL;
 
     g_mutexes[midx].lock_count--;
     if (g_mutexes[midx].lock_count == 0)
@@ -390,9 +390,9 @@ int bionic_pthread_cond_wait(bionic_pthread_cond_t *cond,
     return 0;
 }
 
-int bionic_pthread_cond_timedwait(bionic_pthread_cond_t *cond,
-                                  bionic_pthread_mutex_t *mutex,
-                                  const struct bionic_timespec *abstime)
+int borg_pthread_cond_timedwait(borg_pthread_cond_t *cond,
+                                  borg_pthread_mutex_t *mutex,
+                                  const struct borg_timespec *abstime)
 {
     int cidx, midx;
     int32_t val = (*cond)[0];
@@ -400,14 +400,14 @@ int bionic_pthread_cond_timedwait(bionic_pthread_cond_t *cond,
     BOOL ok;
 
     if ((val & SLOT_MASK) != SLOT_MAGIC) {
-        int err = bionic_pthread_cond_init(cond, NULL);
+        int err = borg_pthread_cond_init(cond, NULL);
         if (err) return err;
         val = (*cond)[0];
     }
 
     cidx = val & INDEX_MASK;
     midx = get_mutex_index(mutex);
-    if (midx < 0) return BIONIC_EINVAL;
+    if (midx < 0) return BORG_EINVAL;
 
     /* Convert absolute time to relative ms */
     {
@@ -437,11 +437,11 @@ int bionic_pthread_cond_timedwait(bionic_pthread_cond_t *cond,
     g_mutexes[midx].lock_count++;
 
     if (!ok && GetLastError() == ERROR_TIMEOUT)
-        return BIONIC_ETIMEDOUT;
+        return BORG_ETIMEDOUT;
     return 0;
 }
 
-int bionic_pthread_cond_signal(bionic_pthread_cond_t *cond)
+int borg_pthread_cond_signal(borg_pthread_cond_t *cond)
 {
     int32_t val = (*cond)[0];
     if ((val & SLOT_MASK) != SLOT_MAGIC) return 0;
@@ -449,7 +449,7 @@ int bionic_pthread_cond_signal(bionic_pthread_cond_t *cond)
     return 0;
 }
 
-int bionic_pthread_cond_broadcast(bionic_pthread_cond_t *cond)
+int borg_pthread_cond_broadcast(borg_pthread_cond_t *cond)
 {
     int32_t val = (*cond)[0];
     if ((val & SLOT_MASK) != SLOT_MAGIC) return 0;
@@ -457,13 +457,13 @@ int bionic_pthread_cond_broadcast(bionic_pthread_cond_t *cond)
     return 0;
 }
 
-int bionic_pthread_condattr_init(bionic_pthread_condattr_t *attr)
+int borg_pthread_condattr_init(borg_pthread_condattr_t *attr)
 {
     *attr = 0;
     return 0;
 }
 
-int bionic_pthread_condattr_destroy(bionic_pthread_condattr_t *attr)
+int borg_pthread_condattr_destroy(borg_pthread_condattr_t *attr)
 {
     (void)attr;
     return 0;
@@ -473,20 +473,20 @@ int bionic_pthread_condattr_destroy(bionic_pthread_condattr_t *attr)
  * RWLock implementation (uses SRWLOCK, available since Windows 8)
  * ====================================================================== */
 
-int bionic_pthread_rwlock_init(bionic_pthread_rwlock_t *rwlock, const void *attr)
+int borg_pthread_rwlock_init(borg_pthread_rwlock_t *rwlock, const void *attr)
 {
     int idx;
     (void)attr;
 
     idx = alloc_rwlock_slot();
-    if (idx < 0) return BIONIC_ENOMEM;
+    if (idx < 0) return BORG_ENOMEM;
 
     InitializeSRWLock(&g_rwlocks[idx].lock);
     (*rwlock)[0] = SLOT_MAGIC | (int32_t)idx;
     return 0;
 }
 
-int bionic_pthread_rwlock_destroy(bionic_pthread_rwlock_t *rwlock)
+int borg_pthread_rwlock_destroy(borg_pthread_rwlock_t *rwlock)
 {
     int32_t val = (*rwlock)[0];
     if ((val & SLOT_MASK) == SLOT_MAGIC) {
@@ -499,52 +499,52 @@ int bionic_pthread_rwlock_destroy(bionic_pthread_rwlock_t *rwlock)
     return 0;
 }
 
-static int get_or_init_rwlock(bionic_pthread_rwlock_t *rwlock)
+static int get_or_init_rwlock(borg_pthread_rwlock_t *rwlock)
 {
     int32_t val = (*rwlock)[0];
     if ((val & SLOT_MASK) != SLOT_MAGIC) {
-        int err = bionic_pthread_rwlock_init(rwlock, NULL);
+        int err = borg_pthread_rwlock_init(rwlock, NULL);
         if (err) return -1;
         val = (*rwlock)[0];
     }
     return val & INDEX_MASK;
 }
 
-int bionic_pthread_rwlock_rdlock(bionic_pthread_rwlock_t *rwlock)
+int borg_pthread_rwlock_rdlock(borg_pthread_rwlock_t *rwlock)
 {
     int idx = get_or_init_rwlock(rwlock);
-    if (idx < 0) return BIONIC_ENOMEM;
+    if (idx < 0) return BORG_ENOMEM;
     AcquireSRWLockShared(&g_rwlocks[idx].lock);
     return 0;
 }
 
-int bionic_pthread_rwlock_tryrdlock(bionic_pthread_rwlock_t *rwlock)
+int borg_pthread_rwlock_tryrdlock(borg_pthread_rwlock_t *rwlock)
 {
     int idx = get_or_init_rwlock(rwlock);
-    if (idx < 0) return BIONIC_ENOMEM;
-    return TryAcquireSRWLockShared(&g_rwlocks[idx].lock) ? 0 : BIONIC_EBUSY;
+    if (idx < 0) return BORG_ENOMEM;
+    return TryAcquireSRWLockShared(&g_rwlocks[idx].lock) ? 0 : BORG_EBUSY;
 }
 
-int bionic_pthread_rwlock_wrlock(bionic_pthread_rwlock_t *rwlock)
+int borg_pthread_rwlock_wrlock(borg_pthread_rwlock_t *rwlock)
 {
     int idx = get_or_init_rwlock(rwlock);
-    if (idx < 0) return BIONIC_ENOMEM;
+    if (idx < 0) return BORG_ENOMEM;
     AcquireSRWLockExclusive(&g_rwlocks[idx].lock);
     return 0;
 }
 
-int bionic_pthread_rwlock_trywrlock(bionic_pthread_rwlock_t *rwlock)
+int borg_pthread_rwlock_trywrlock(borg_pthread_rwlock_t *rwlock)
 {
     int idx = get_or_init_rwlock(rwlock);
-    if (idx < 0) return BIONIC_ENOMEM;
-    return TryAcquireSRWLockExclusive(&g_rwlocks[idx].lock) ? 0 : BIONIC_EBUSY;
+    if (idx < 0) return BORG_ENOMEM;
+    return TryAcquireSRWLockExclusive(&g_rwlocks[idx].lock) ? 0 : BORG_EBUSY;
 }
 
-int bionic_pthread_rwlock_unlock(bionic_pthread_rwlock_t *rwlock)
+int borg_pthread_rwlock_unlock(borg_pthread_rwlock_t *rwlock)
 {
     int idx;
     int32_t val = (*rwlock)[0];
-    if ((val & SLOT_MASK) != SLOT_MAGIC) return BIONIC_EINVAL;
+    if ((val & SLOT_MASK) != SLOT_MAGIC) return BORG_EINVAL;
     idx = val & INDEX_MASK;
 
     /*
@@ -574,8 +574,8 @@ static DWORD WINAPI thread_entry(LPVOID param)
     return 0;
 }
 
-int bionic_pthread_create(bionic_pthread_t *thread,
-                          const bionic_pthread_attr_t *attr,
+int borg_pthread_create(borg_pthread_t *thread,
+                          const borg_pthread_attr_t *attr,
                           void *(*start_routine)(void*),
                           void *arg)
 {
@@ -594,7 +594,7 @@ int bionic_pthread_create(bionic_pthread_t *thread,
     }
     LeaveCriticalSection(&g_thread_table_lock);
 
-    if (idx >= MAX_THREADS) return BIONIC_EAGAIN;
+    if (idx >= MAX_THREADS) return BORG_EAGAIN;
 
     g_threads[idx].start_routine = start_routine;
     g_threads[idx].arg = arg;
@@ -613,7 +613,7 @@ int bionic_pthread_create(bionic_pthread_t *thread,
 
     if (!g_threads[idx].handle) {
         g_threads[idx].in_use = 0;
-        return BIONIC_EAGAIN;
+        return BORG_EAGAIN;
     }
 
     {
@@ -624,15 +624,15 @@ int bionic_pthread_create(bionic_pthread_t *thread,
                  (unsigned)(stack_size >> 10), (unsigned)(attr ? attr->stack_size >> 10 : 0));
         host_log(lb);
     }
-    *thread = (bionic_pthread_t)idx;
+    *thread = (borg_pthread_t)idx;
     return 0;
 }
 
-int bionic_pthread_join(bionic_pthread_t thread, void **retval)
+int borg_pthread_join(borg_pthread_t thread, void **retval)
 {
     int idx = (int)thread;
     if (idx < 0 || idx >= MAX_THREADS || !g_threads[idx].in_use)
-        return BIONIC_ESRCH;
+        return BORG_ESRCH;
 
     WaitForSingleObjectEx(g_threads[idx].handle, INFINITE, FALSE);
 
@@ -646,49 +646,49 @@ int bionic_pthread_join(bionic_pthread_t thread, void **retval)
     return 0;
 }
 
-int bionic_pthread_detach(bionic_pthread_t thread)
+int borg_pthread_detach(borg_pthread_t thread)
 {
     int idx = (int)thread;
     if (idx < 0 || idx >= MAX_THREADS || !g_threads[idx].in_use)
-        return BIONIC_ESRCH;
+        return BORG_ESRCH;
 
     g_threads[idx].detached = 1;
     return 0;
 }
 
-bionic_pthread_t bionic_pthread_self(void)
+borg_pthread_t borg_pthread_self(void)
 {
     DWORD tid = GetCurrentThreadId();
     int i;
     for (i = 0; i < MAX_THREADS; i++) {
         if (g_threads[i].in_use && g_threads[i].tid == tid)
-            return (bionic_pthread_t)i;
+            return (borg_pthread_t)i;
     }
     /* Main thread or external thread — return a sentinel */
-    return (bionic_pthread_t)-1;
+    return (borg_pthread_t)-1;
 }
 
-int bionic_pthread_equal(bionic_pthread_t t1, bionic_pthread_t t2)
+int borg_pthread_equal(borg_pthread_t t1, borg_pthread_t t2)
 {
     return t1 == t2;
 }
 
-void bionic_pthread_exit(void *retval)
+void borg_pthread_exit(void *retval)
 {
-    bionic_pthread_t self = bionic_pthread_self();
+    borg_pthread_t self = borg_pthread_self();
     if ((int)self >= 0 && (int)self < MAX_THREADS)
         g_threads[(int)self].retval = retval;
     ExitThread(0);
 }
 
-int bionic_pthread_setname_np(bionic_pthread_t thread, const char *name)
+int borg_pthread_setname_np(borg_pthread_t thread, const char *name)
 {
     /* TODO: SetThreadDescription is Win10+ only. Stub for WP8.1. */
     (void)thread; (void)name;
     return 0;
 }
 
-int bionic_pthread_getname_np(bionic_pthread_t thread, char *name, size_t len)
+int borg_pthread_getname_np(borg_pthread_t thread, char *name, size_t len)
 {
     (void)thread;
     if (len > 0) name[0] = '\0';
@@ -697,47 +697,47 @@ int bionic_pthread_getname_np(bionic_pthread_t thread, char *name, size_t len)
 
 /* --- attr --- */
 
-int bionic_pthread_attr_init(bionic_pthread_attr_t *attr)
+int borg_pthread_attr_init(borg_pthread_attr_t *attr)
 {
     memset(attr, 0, sizeof(*attr));
     attr->stack_size = 1024 * 1024;  /* 1 MB default */
     return 0;
 }
 
-int bionic_pthread_attr_destroy(bionic_pthread_attr_t *attr)
+int borg_pthread_attr_destroy(borg_pthread_attr_t *attr)
 {
     (void)attr;
     return 0;
 }
 
-int bionic_pthread_attr_setstacksize(bionic_pthread_attr_t *attr, size_t stacksize)
+int borg_pthread_attr_setstacksize(borg_pthread_attr_t *attr, size_t stacksize)
 {
     attr->stack_size = (uint32_t)stacksize;
     return 0;
 }
 
-int bionic_pthread_attr_getstacksize(const bionic_pthread_attr_t *attr, size_t *stacksize)
+int borg_pthread_attr_getstacksize(const borg_pthread_attr_t *attr, size_t *stacksize)
 {
     *stacksize = attr->stack_size;
     return 0;
 }
 
-#define BIONIC_PTHREAD_CREATE_JOINABLE 0
-#define BIONIC_PTHREAD_CREATE_DETACHED 1
+#define BORG_PTHREAD_CREATE_JOINABLE 0
+#define BORG_PTHREAD_CREATE_DETACHED 1
 
-int bionic_pthread_attr_setdetachstate(bionic_pthread_attr_t *attr, int state)
+int borg_pthread_attr_setdetachstate(borg_pthread_attr_t *attr, int state)
 {
-    if (state == BIONIC_PTHREAD_CREATE_DETACHED)
+    if (state == BORG_PTHREAD_CREATE_DETACHED)
         attr->flags |= 1;
     else
         attr->flags &= ~1u;
     return 0;
 }
 
-int bionic_pthread_attr_getdetachstate(const bionic_pthread_attr_t *attr, int *state)
+int borg_pthread_attr_getdetachstate(const borg_pthread_attr_t *attr, int *state)
 {
-    *state = (attr->flags & 1) ? BIONIC_PTHREAD_CREATE_DETACHED
-                               : BIONIC_PTHREAD_CREATE_JOINABLE;
+    *state = (attr->flags & 1) ? BORG_PTHREAD_CREATE_DETACHED
+                               : BORG_PTHREAD_CREATE_JOINABLE;
     return 0;
 }
 
@@ -747,7 +747,7 @@ int bionic_pthread_attr_getdetachstate(const bionic_pthread_attr_t *attr, int *s
 
 static CRITICAL_SECTION g_once_lock;
 
-int bionic_pthread_once(bionic_pthread_once_t *once_control,
+int borg_pthread_once(borg_pthread_once_t *once_control,
                         void (*init_routine)(void))
 {
     /* Bionic once: 0 = not started, 1 = done */
@@ -766,7 +766,7 @@ int bionic_pthread_once(bionic_pthread_once_t *once_control,
  * TLS keys
  * ====================================================================== */
 
-int bionic_pthread_key_create(bionic_pthread_key_t *key,
+int borg_pthread_key_create(borg_pthread_key_t *key,
                               void (*destructor)(void*))
 {
     int idx;
@@ -779,7 +779,7 @@ int bionic_pthread_key_create(bionic_pthread_key_t *key,
             if (g_tls_keys[idx].tls_index == TLS_OUT_OF_INDEXES) {
                 g_tls_keys[idx].in_use = 0;
                 LeaveCriticalSection(&g_tls_table_lock);
-                return BIONIC_EAGAIN;
+                return BORG_EAGAIN;
             }
             *key = idx;
             LeaveCriticalSection(&g_tls_table_lock);
@@ -787,13 +787,13 @@ int bionic_pthread_key_create(bionic_pthread_key_t *key,
         }
     }
     LeaveCriticalSection(&g_tls_table_lock);
-    return BIONIC_EAGAIN;
+    return BORG_EAGAIN;
 }
 
-int bionic_pthread_key_delete(bionic_pthread_key_t key)
+int borg_pthread_key_delete(borg_pthread_key_t key)
 {
     if (key < 0 || key >= MAX_TLS_KEYS || !g_tls_keys[key].in_use)
-        return BIONIC_EINVAL;
+        return BORG_EINVAL;
 
     TlsFree(g_tls_keys[key].tls_index);
 
@@ -803,25 +803,25 @@ int bionic_pthread_key_delete(bionic_pthread_key_t key)
     return 0;
 }
 
-void *bionic_pthread_getspecific(bionic_pthread_key_t key)
+void *borg_pthread_getspecific(borg_pthread_key_t key)
 {
     if (key < 0 || key >= MAX_TLS_KEYS || !g_tls_keys[key].in_use)
         return NULL;
     return TlsGetValue(g_tls_keys[key].tls_index);
 }
 
-int bionic_pthread_setspecific(bionic_pthread_key_t key, const void *value)
+int borg_pthread_setspecific(borg_pthread_key_t key, const void *value)
 {
     if (key < 0 || key >= MAX_TLS_KEYS || !g_tls_keys[key].in_use)
-        return BIONIC_EINVAL;
-    return TlsSetValue(g_tls_keys[key].tls_index, (LPVOID)value) ? 0 : BIONIC_ENOMEM;
+        return BORG_EINVAL;
+    return TlsSetValue(g_tls_keys[key].tls_index, (LPVOID)value) ? 0 : BORG_ENOMEM;
 }
 
 /* ======================================================================
  * Semaphore implementation
  * ====================================================================== */
 
-int bionic_sem_init(bionic_sem_t *sem, int pshared, unsigned int value)
+int borg_sem_init(borg_sem_t *sem, int pshared, unsigned int value)
 {
     int idx;
     (void)pshared;
@@ -842,7 +842,7 @@ int bionic_sem_init(bionic_sem_t *sem, int pshared, unsigned int value)
     return 0;
 }
 
-int bionic_sem_destroy(bionic_sem_t *sem)
+int borg_sem_destroy(borg_sem_t *sem)
 {
     uint32_t val = sem->count;
     if ((val & SLOT_MASK) == (uint32_t)SLOT_MAGIC) {
@@ -855,7 +855,7 @@ int bionic_sem_destroy(bionic_sem_t *sem)
     return 0;
 }
 
-int bionic_sem_wait(bionic_sem_t *sem)
+int borg_sem_wait(borg_sem_t *sem)
 {
     uint32_t val = sem->count;
     int idx;
@@ -867,7 +867,7 @@ int bionic_sem_wait(bionic_sem_t *sem)
     return -1;
 }
 
-int bionic_sem_trywait(bionic_sem_t *sem)
+int borg_sem_trywait(borg_sem_t *sem)
 {
     uint32_t val = sem->count;
     int idx;
@@ -877,12 +877,12 @@ int bionic_sem_trywait(bionic_sem_t *sem)
     if (WaitForSingleObjectEx(g_sems[idx].h, 0, FALSE) == WAIT_OBJECT_0)
         return 0;
 
-    *bionic___errno() = BIONIC_EAGAIN;
+    *borg___errno() = BORG_EAGAIN;
     return -1;
 }
 
-int bionic_sem_timedwait(bionic_sem_t *sem,
-                         const struct bionic_timespec *abs_timeout)
+int borg_sem_timedwait(borg_sem_t *sem,
+                         const struct borg_timespec *abs_timeout)
 {
     uint32_t val = sem->count;
     int idx;
@@ -907,11 +907,11 @@ int bionic_sem_timedwait(bionic_sem_t *sem,
     if (WaitForSingleObjectEx(g_sems[idx].h, ms, FALSE) == WAIT_OBJECT_0)
         return 0;
 
-    *bionic___errno() = BIONIC_ETIMEDOUT;
+    *borg___errno() = BORG_ETIMEDOUT;
     return -1;
 }
 
-int bionic_sem_post(bionic_sem_t *sem)
+int borg_sem_post(borg_sem_t *sem)
 {
     uint32_t val = sem->count;
     int idx;
@@ -921,7 +921,7 @@ int bionic_sem_post(bionic_sem_t *sem)
     return ReleaseSemaphore(g_sems[idx].h, 1, NULL) ? 0 : -1;
 }
 
-int bionic_sem_getvalue(bionic_sem_t *sem, int *sval)
+int borg_sem_getvalue(borg_sem_t *sem, int *sval)
 {
     /* No direct way to query semaphore count on Windows */
     (void)sem;
@@ -934,8 +934,8 @@ int bionic_sem_getvalue(bionic_sem_t *sem, int *sval)
  * Uses WaitOnAddress (available since Windows 8 / WP8.1)
  * ====================================================================== */
 
-int bionic___futex_wait(volatile void *ftx, int val,
-                        const struct bionic_timespec *timeout)
+int borg___futex_wait(volatile void *ftx, int val,
+                        const struct borg_timespec *timeout)
 {
     DWORD ms = INFINITE;
     BOOL ok;
@@ -947,12 +947,12 @@ int bionic___futex_wait(volatile void *ftx, int val,
     ok = WaitOnAddress((volatile VOID*)ftx, &val, sizeof(int), ms);
     if (!ok) {
         if (GetLastError() == ERROR_TIMEOUT)
-            return BIONIC_ETIMEDOUT;
+            return BORG_ETIMEDOUT;
     }
     return 0;
 }
 
-int bionic___futex_wake(volatile void *ftx, int count)
+int borg___futex_wake(volatile void *ftx, int count)
 {
     if (count == 1)
         WakeByAddressSingle((PVOID)ftx);
@@ -965,7 +965,7 @@ int bionic___futex_wake(volatile void *ftx, int count)
  * Initialization
  * ====================================================================== */
 
-void bionic_pthread_init(void)
+void borg_pthread_init(void)
 {
     InitializeCriticalSectionEx(&g_mutex_table_lock, 0, 0);
     InitializeCriticalSectionEx(&g_cond_table_lock, 0, 0);

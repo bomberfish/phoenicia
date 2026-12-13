@@ -1,10 +1,10 @@
 #include "msvc_compat.h"
 /*
- * bionic_loader.c — ARM/ARM64 ELF loader for Windows.
+ * borg_loader.c — ARM/ARM64 ELF loader for Windows.
  * Loads .so files, applies relocations, resolves symbols against shim tables.
  * Target: MSVC (VS2013), ARM/ARM64.
  */
-#include "bionic_loader.h"
+#include "borg_loader.h"
 #include "arm2thumb.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -712,7 +712,7 @@ static int apply_android_rel(elf_soinfo_t *si, const uint8_t *packed,
     g_reloc_skipped = 0;
 
     /*
-     * APS2 format (AOSP bionic/linker/linker_reloc_iterators.h):
+     * APS2 format (AOSP borg/linker/linker_reloc_iterators.h):
      * EVERY value in the stream is SLEB128, not ULEB128. Offset deltas
      * are signed and do go negative (e.g. when the packer starts a new
      * run of relocations at a lower address), so decoding them unsigned
@@ -2333,7 +2333,7 @@ void *wp_dlsym(void *handle, const char *name)
  * (the package's Assets directory).
  * ======================================================================== */
 
-#define GUEST_RTLD_DEFAULT ((void*)(uintptr_t)0xffffffff)   /* LP32 bionic */
+#define GUEST_RTLD_DEFAULT ((void*)(uintptr_t)0xffffffff)   /* LP32 borg */
 #define GUEST_RTLD_NEXT    ((void*)(uintptr_t)0xfffffffe)
 
 static char g_guest_dlerror[300];

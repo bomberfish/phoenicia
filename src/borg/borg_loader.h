@@ -1,10 +1,10 @@
 /*
- * bionic_loader.h — ARM ELF loader for Windows Phone 8.1.
+ * borg_loader.h — ARM ELF loader for Windows Phone 8.1.
  * Loads armeabi-v7a .so files, performs relocations, resolves
- * symbols against the Bionic shim tables.
+ * symbols against borg's tables.
  */
-#ifndef BIONIC_LOADER_H
-#define BIONIC_LOADER_H
+#ifndef BORG_LOADER_H
+#define BORG_LOADER_H
 
 #include <stdint.h>
 #include <stddef.h>
@@ -31,7 +31,7 @@ int elf_dlclose(elf_soinfo_t *handle);
 void elf_a2t_log_stats(void);
 
 /* Diagnostic: while a long guest call runs on this thread, log where it is
- * every few seconds (see elf_watch_begin in bionic_loader.c). */
+ * every few seconds (see elf_watch_begin in borg_loader.c). */
 void elf_watch_begin(const char *label);
 void elf_watch_end(void);
 
@@ -228,4 +228,4 @@ typedef struct {
 }
 #endif
 
-#endif /* BIONIC_LOADER_H */
+#endif /* BORG_LOADER_H */

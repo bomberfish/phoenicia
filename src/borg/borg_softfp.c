@@ -1,6 +1,6 @@
 #include "msvc_compat.h"
 /*
- * bionic_softfp.c — ABI-correct overrides for the Bionic shim.
+ * borg_softfp.c — ABI-correct overrides for borg, the Bionic shim.
  *
  * 1. Soft-float calling convention.
  *    Android armeabi-v7a code is built -mfloat-abi=softfp: float/double
@@ -20,14 +20,14 @@
  * 3. A handful of small libc imports that had no shim at all.
  *
  * Everything here is registered with elf_register_symbol(), which the
- * loader consults BEFORE the static tables in bionic_symbols.c, so these
+ * loader consults BEFORE the static tables in borg_symbols.c, so these
  * definitions win over the older entries of the same name.
  */
 
-#include "bionic_symbols.h"
-#include "bionic_loader.h"
-#include "bionic_libc.h"
-#include "bionic_libc_ext.h"
+#include "borg_symbols.h"
+#include "borg_loader.h"
+#include "borg_libc.h"
+#include "borg_libc_ext.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -61,58 +61,58 @@ static __inline uint32_t f2u(float f)  { uint32_t u; memcpy(&u, &f, sizeof(u)); 
     static uint32_t sf_##name(uint32_t a, uint32_t b) { return f2u(fn(u2f(a), u2f(b))); }
 
 /* double f(double) */
-SF_D_D(log,   bionic_log)
-SF_D_D(log2,  bionic_log2)
-SF_D_D(exp,   bionic_exp)
-SF_D_D(sqrt,  bionic_sqrt)
-SF_D_D(ceil,  bionic_ceil)
-SF_D_D(floor, bionic_floor)
-SF_D_D(round, bionic_round)
-SF_D_D(fabs,  bionic_fabs)
-SF_D_D(acos,  bionic_acos)
-SF_D_D(cos,   bionic_cos)
-SF_D_D(sin,   bionic_sin)
-SF_D_D(exp2,  bionic_exp2)
-SF_D_D(expm1, bionic_expm1)
-SF_D_D(log10, bionic_log10)
+SF_D_D(log,   borg_log)
+SF_D_D(log2,  borg_log2)
+SF_D_D(exp,   borg_exp)
+SF_D_D(sqrt,  borg_sqrt)
+SF_D_D(ceil,  borg_ceil)
+SF_D_D(floor, borg_floor)
+SF_D_D(round, borg_round)
+SF_D_D(fabs,  borg_fabs)
+SF_D_D(acos,  borg_acos)
+SF_D_D(cos,   borg_cos)
+SF_D_D(sin,   borg_sin)
+SF_D_D(exp2,  borg_exp2)
+SF_D_D(expm1, borg_expm1)
+SF_D_D(log10, borg_log10)
 SF_D_D(tan,   tan)
 
 /* double f(double, double) */
-SF_D_DD(pow,   bionic_pow)
-SF_D_DD(atan2, bionic_atan2)
-SF_D_DD(hypot, bionic_hypot)
+SF_D_DD(pow,   borg_pow)
+SF_D_DD(atan2, borg_atan2)
+SF_D_DD(hypot, borg_hypot)
 
 /* float f(float) */
-SF_F_F(logf,   bionic_logf)
-SF_F_F(expf,   bionic_expf)
-SF_F_F(sqrtf,  bionic_sqrtf)
-SF_F_F(ceilf,  bionic_ceilf)
-SF_F_F(floorf, bionic_floorf)
-SF_F_F(roundf, bionic_roundf)
-SF_F_F(fabsf,  bionic_fabsf)
-SF_F_F(atanf,  bionic_atanf)
-SF_F_F(cosf,   bionic_cosf)
-SF_F_F(sinf,   bionic_sinf)
-SF_F_F(exp2f,  bionic_exp2f)
-SF_F_F(log10f, bionic_log10f)
-SF_F_F(log2f,  bionic_log2f)
-SF_F_F(tanf,   bionic_tanf)
-SF_F_F(tanhf,  bionic_tanhf)
+SF_F_F(logf,   borg_logf)
+SF_F_F(expf,   borg_expf)
+SF_F_F(sqrtf,  borg_sqrtf)
+SF_F_F(ceilf,  borg_ceilf)
+SF_F_F(floorf, borg_floorf)
+SF_F_F(roundf, borg_roundf)
+SF_F_F(fabsf,  borg_fabsf)
+SF_F_F(atanf,  borg_atanf)
+SF_F_F(cosf,   borg_cosf)
+SF_F_F(sinf,   borg_sinf)
+SF_F_F(exp2f,  borg_exp2f)
+SF_F_F(log10f, borg_log10f)
+SF_F_F(log2f,  borg_log2f)
+SF_F_F(tanf,   borg_tanf)
+SF_F_F(tanhf,  borg_tanhf)
 SF_F_F(acosf,  acosf)
 
 /* float f(float, float) */
-SF_F_FF(atan2f, bionic_atan2f)
-SF_F_FF(hypotf, bionic_hypotf)
-SF_F_FF(powf,   bionic_powf)
+SF_F_FF(atan2f, borg_atan2f)
+SF_F_FF(hypotf, borg_hypotf)
+SF_F_FF(powf,   borg_powf)
 
 static void sf_sincos(uint64_t x, double *sinp, double *cosp)
 {
-    bionic_sincos(u2d(x), sinp, cosp);
+    borg_sincos(u2d(x), sinp, cosp);
 }
 
 static void sf_sincosf(uint32_t x, float *sinp, float *cosp)
 {
-    bionic_sincosf(u2f(x), sinp, cosp);
+    borg_sincosf(u2f(x), sinp, cosp);
 }
 
 static long sf_lrintf(uint32_t x)
@@ -124,12 +124,12 @@ static long sf_lrintf(uint32_t x)
 
 static uint64_t sf_strtod(const char *nptr, char **endptr)
 {
-    return d2u(bionic_strtod(nptr, endptr));
+    return d2u(borg_strtod(nptr, endptr));
 }
 
 static uint32_t sf_strtof(const char *nptr, char **endptr)
 {
-    return f2u(bionic_strtof(nptr, endptr));
+    return f2u(borg_strtof(nptr, endptr));
 }
 
 /* long double is 64-bit on 32-bit ARM Android */
@@ -154,7 +154,7 @@ static void log_with_caller(const char *what, void *ret_addr)
 static void diag_abort(void)
 {
     log_with_caller("abort() called - terminating process", _ReturnAddress());
-    bionic_abort();
+    borg_abort();
 }
 
 static void diag_android_set_abort_message(const char *msg)
@@ -173,7 +173,7 @@ static void diag_assert2(const char *file, int line, const char *func, const cha
     lb[sizeof(lb) - 1] = 0;
     host_log(lb);
     log_with_caller("__assert2 - terminating process", _ReturnAddress());
-    bionic_abort();
+    borg_abort();
 }
 
 static void guest_log_line(int prio, const char *tag, const char *text)
@@ -233,7 +233,7 @@ static void misc_freelocale(void *loc) { (void)loc; }
 static void *misc_uselocale(void *loc) { (void)loc; return &g_c_locale_token; }
 
 /* Bionic's struct lconv (all pointers first, then chars). */
-struct bionic_lconv {
+struct borg_lconv {
     char *decimal_point, *thousands_sep, *grouping, *int_curr_symbol;
     char *currency_symbol, *mon_decimal_point, *mon_thousands_sep;
     char *mon_grouping, *positive_sign, *negative_sign;
@@ -243,9 +243,9 @@ struct bionic_lconv {
     char int_n_sep_by_space, int_p_sign_posn, int_n_sign_posn;
 };
 
-static struct bionic_lconv *misc_localeconv(void)
+static struct borg_lconv *misc_localeconv(void)
 {
-    static struct bionic_lconv lc;
+    static struct borg_lconv lc;
     static char dot[] = ".";
     static char empty[] = "";
     lc.decimal_point = dot;
@@ -336,7 +336,7 @@ static int misc_android_setsocknetwork(unsigned long long network, int fd)
 
 #define OVR(name, fn) elf_register_symbol(name, (void*)(fn))
 
-void bionic_register_abi_overrides(void)
+void borg_register_abi_overrides(void)
 {
     /* soft-float wrappers */
     OVR("log", sf_log);       OVR("log2", sf_log2);     OVR("exp", sf_exp);

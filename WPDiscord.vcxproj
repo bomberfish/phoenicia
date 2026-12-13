@@ -44,7 +44,7 @@
     <ClCompile>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-      <AdditionalIncludeDirectories>src;src\bridge;src\host;src\renderer;src\platform;src\shim;src\setup;src\test;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>src;src\bridge;src\host;src\renderer;src\platform;src\borg;src\setup;src\test;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>_DEBUG;_WIN32;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ForcedIncludeFiles>$(ProjectDir)src\host\host_stderr.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
       <Optimization>Disabled</Optimization>
@@ -58,7 +58,7 @@
     <ClCompile>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-      <AdditionalIncludeDirectories>src;src\bridge;src\host;src\renderer;src\platform;src\shim;src\setup;src\test;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>src;src\bridge;src\host;src\renderer;src\platform;src\borg;src\setup;src\test;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>NDEBUG;_WIN32;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ForcedIncludeFiles>$(ProjectDir)src\host\host_stderr.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
       <Optimization>MaxSpeed</Optimization>
@@ -98,7 +98,7 @@
     <Image Include="Assets\SplashScreen.scale-240.png" />
   </ItemGroup>
 
-  <!-- ARM ELF guest libraries (loaded at runtime by bionic_loader) -->
+  <!-- ARM ELF guest libraries (loaded at runtime by borg_loader) -->
   <ItemGroup>
     <None Include="Assets\liblibdiscord_wasm_host.so">
       <DeploymentContent>true</DeploymentContent>
@@ -261,69 +261,69 @@
     <ClInclude Include="src\host\experiment_rewrite.h" />
   </ItemGroup>
 
-  <!-- Bionic shim layer (C) -->
+  <!-- borg: the Bionic shim layer (C) -->
   <ItemGroup>
-    <ClCompile Include="src\shim\bionic_libc.c">
+    <ClCompile Include="src\borg\borg_libc.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
-    <ClCompile Include="src\shim\bionic_pthread.c">
+    <ClCompile Include="src\borg\borg_pthread.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
-    <ClCompile Include="src\shim\bionic_io.c">
+    <ClCompile Include="src\borg\borg_io.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
-    <ClCompile Include="src\shim\bionic_net.c">
+    <ClCompile Include="src\borg\borg_net.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
-    <ClCompile Include="src\shim\bionic_time.c">
+    <ClCompile Include="src\borg\borg_time.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
-    <ClCompile Include="src\shim\bionic_loader.c">
+    <ClCompile Include="src\borg\borg_loader.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
-    <ClCompile Include="src\shim\bionic_symbols.c">
+    <ClCompile Include="src\borg\borg_symbols.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
-    <ClInclude Include="src\shim\bionic_libc.h" />
-    <ClInclude Include="src\shim\bionic_pthread.h" />
-    <ClInclude Include="src\shim\bionic_io.h" />
-    <ClInclude Include="src\shim\bionic_net.h" />
-    <ClInclude Include="src\shim\bionic_time.h" />
-    <ClInclude Include="src\shim\bionic_loader.h" />
-    <ClInclude Include="src\shim\bionic_symbols.h" />
-    <ClInclude Include="src\shim\bionic_types.h" />
-    <ClCompile Include="src\shim\bionic_libc_ext.c">
+    <ClInclude Include="src\borg\borg_libc.h" />
+    <ClInclude Include="src\borg\borg_pthread.h" />
+    <ClInclude Include="src\borg\borg_io.h" />
+    <ClInclude Include="src\borg\borg_net.h" />
+    <ClInclude Include="src\borg\borg_time.h" />
+    <ClInclude Include="src\borg\borg_loader.h" />
+    <ClInclude Include="src\borg\borg_symbols.h" />
+    <ClInclude Include="src\borg\borg_types.h" />
+    <ClCompile Include="src\borg\borg_libc_ext.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
-    <ClInclude Include="src\shim\bionic_libc_ext.h" />
-    <ClCompile Include="src\shim\arm2thumb.c">
+    <ClInclude Include="src\borg\borg_libc_ext.h" />
+    <ClCompile Include="src\borg\arm2thumb.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
-    <ClInclude Include="src\shim\arm2thumb.h" />
-    <ClCompile Include="src\shim\bionic_softfp.c">
+    <ClInclude Include="src\borg\arm2thumb.h" />
+    <ClCompile Include="src\borg\borg_softfp.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
-    <ClInclude Include="src\shim\msvc_compat.h" />
+    <ClInclude Include="src\borg\msvc_compat.h" />
   </ItemGroup>
 
   <!-- XAML renderer (C for tree, C++/CX for XAML) -->

@@ -47,7 +47,7 @@ if [ "$SKIP_SYNC" -eq 0 ] && [ "$SKIP_BUILD" -eq 0 ]; then
     ssh "$VM_HOST" 'mkdir C:\tmp\phoenicia_sync 2>NUL & echo OK'
 
     # Sync all source directories
-    for dir in bridge host renderer platform shim setup test; do
+    for dir in bridge host renderer platform borg setup test; do
         if [ -d "src/$dir" ]; then
             scp -r src/$dir/* "$VM_HOST:C:\\tmp\\phoenicia_sync\\" 2>/dev/null || true
         fi

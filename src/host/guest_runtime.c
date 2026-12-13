@@ -8,7 +8,7 @@
  * during nativeCreateLinked — we do NOT dlopen it ourselves.
  *
  * JNI_OnLoad is exported by libapp.so but resolved through the host .so's
- * dependency chain (bionic_dlopen handles NEEDED transitively on real ARM;
+ * dependency chain (borg_dlopen handles NEEDED transitively on real ARM;
  * on WP8.1 our ELF loader must do the same).
  *
  * Entry points use leyline_bridge naming (current APK), with fallback to
@@ -28,14 +28,14 @@ extern void host_log(const char *msg);
 /* Platform-specific dynamic loader */
 #ifdef _WIN32
 #include <windows.h>
-/* On WP8.1, our shim/bionic_loader.c provides these */
+/* On WP8.1, our borg/borg_loader.c provides these */
 extern void *wp_load_elf(const char *path);
 extern void *wp_dlsym(void *handle, const char *name);
 #define DL_OPEN(path)      wp_load_elf(path)
 #define DL_SYM(h, name)    wp_dlsym(h, name)
 #define DL_ERROR()          "load failed"
 #else
-/* dev builds: use bionic-translation or system dlopen */
+/* dev builds: use borg-translation or system dlopen */
 #include <dlfcn.h>
 #define DL_OPEN(path)      dlopen(path, RTLD_NOW)
 #define DL_SYM(h, name)    dlsym(h, name)

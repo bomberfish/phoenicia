@@ -1,17 +1,17 @@
 #include "msvc_compat.h"
 /*
- * bionic_symbols.c — Master symbol registration for the Bionic shim.
+ * borg_symbols.c — Master symbol registration for borg, the Bionic shim.
  * Maps symbol names (as they appear in the .so's import table) to
  * our shim function addresses.
  */
 
-#include "bionic_symbols.h"
-#include "bionic_libc.h"
-#include "bionic_libc_ext.h"
-#include "bionic_pthread.h"
-#include "bionic_io.h"
-#include "bionic_net.h"
-#include "bionic_time.h"
+#include "borg_symbols.h"
+#include "borg_libc.h"
+#include "borg_libc_ext.h"
+#include "borg_pthread.h"
+#include "borg_io.h"
+#include "borg_net.h"
+#include "borg_time.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -28,114 +28,114 @@
 
 static const elf_symbol_entry_t libc_symbols[] = {
     /* errno */
-    SYM("__errno",              bionic___errno),
+    SYM("__errno",              borg___errno),
 
     /* properties */
     SYM("__system_property_get", __system_property_get),
 
     /* process/thread identity */
-    SYM("getpid",   bionic_getpid),
-    SYM("gettid",   bionic_gettid),
-    SYM("tgkill",   bionic_tgkill),
+    SYM("getpid",   borg_getpid),
+    SYM("gettid",   borg_gettid),
+    SYM("tgkill",   borg_tgkill),
 
     /* stat */
-    SYM("stat",     bionic_stat),
-    SYM("stat64",   bionic_stat),
-    SYM("lstat",    bionic_lstat),
-    SYM("lstat64",  bionic_lstat),
-    SYM("fstat",    bionic_fstat),
-    SYM("fstat64",  bionic_fstat),
+    SYM("stat",     borg_stat),
+    SYM("stat64",   borg_stat),
+    SYM("lstat",    borg_lstat),
+    SYM("lstat64",  borg_lstat),
+    SYM("fstat",    borg_fstat),
+    SYM("fstat64",  borg_fstat),
 
     /* string */
-    SYM("strlcpy",     bionic_strlcpy),
-    SYM("strlcat",     bionic_strlcat),
-    SYM("strndup",     bionic_strndup),
-    SYM("memcpy",      bionic_memcpy),
-    SYM("memmove",     bionic_memmove),
-    SYM("memset",      bionic_memset),
-    SYM("memcmp",      bionic_memcmp),
-    SYM("strlen",      bionic_strlen),
-    SYM("strcpy",      bionic_strcpy),
-    SYM("strncpy",     bionic_strncpy),
-    SYM("strcat",      bionic_strcat),
-    SYM("strcmp",       bionic_strcmp),
-    SYM("strncmp",     bionic_strncmp),
-    SYM("strchr",      bionic_strchr),
-    SYM("strrchr",     bionic_strrchr),
-    SYM("strstr",      bionic_strstr),
-    SYM("strdup",      bionic_strdup),
-    SYM("strerror",    bionic_strerror),
-    SYM("strcasecmp",  bionic_strcasecmp),
-    SYM("strncasecmp", bionic_strncasecmp),
+    SYM("strlcpy",     borg_strlcpy),
+    SYM("strlcat",     borg_strlcat),
+    SYM("strndup",     borg_strndup),
+    SYM("memcpy",      borg_memcpy),
+    SYM("memmove",     borg_memmove),
+    SYM("memset",      borg_memset),
+    SYM("memcmp",      borg_memcmp),
+    SYM("strlen",      borg_strlen),
+    SYM("strcpy",      borg_strcpy),
+    SYM("strncpy",     borg_strncpy),
+    SYM("strcat",      borg_strcat),
+    SYM("strcmp",       borg_strcmp),
+    SYM("strncmp",     borg_strncmp),
+    SYM("strchr",      borg_strchr),
+    SYM("strrchr",     borg_strrchr),
+    SYM("strstr",      borg_strstr),
+    SYM("strdup",      borg_strdup),
+    SYM("strerror",    borg_strerror),
+    SYM("strcasecmp",  borg_strcasecmp),
+    SYM("strncasecmp", borg_strncasecmp),
 
     /* memory */
-    SYM("malloc",          bionic_malloc),
-    SYM("calloc",          bionic_calloc),
-    SYM("realloc",         bionic_realloc),
-    SYM("free",            bionic_free),
-    SYM("memalign",        bionic_memalign),
-    SYM("posix_memalign",  bionic_posix_memalign),
+    SYM("malloc",          borg_malloc),
+    SYM("calloc",          borg_calloc),
+    SYM("realloc",         borg_realloc),
+    SYM("free",            borg_free),
+    SYM("memalign",        borg_memalign),
+    SYM("posix_memalign",  borg_posix_memalign),
 
     /* stdio */
-    SYM("printf",          bionic_printf),
-    SYM("fprintf",         bionic_fprintf),
-    SYM("snprintf",        bionic_snprintf),
-    SYM("vsnprintf",       bionic_vsnprintf),
-    SYM("__fortify_chk",   bionic_snprintf),  /* __*_chk variants */
-    SYM("sscanf",          bionic_sscanf),
+    SYM("printf",          borg_printf),
+    SYM("fprintf",         borg_fprintf),
+    SYM("snprintf",        borg_snprintf),
+    SYM("vsnprintf",       borg_vsnprintf),
+    SYM("__fortify_chk",   borg_snprintf),  /* __*_chk variants */
+    SYM("sscanf",          borg_sscanf),
 
     /* math */
-    SYM("log",    bionic_log),
-    SYM("log2",   bionic_log2),
-    SYM("exp",    bionic_exp),
-    SYM("pow",    bionic_pow),
-    SYM("sqrt",   bionic_sqrt),
-    SYM("ceil",   bionic_ceil),
-    SYM("floor",  bionic_floor),
-    SYM("round",  bionic_round),
-    SYM("fabs",   bionic_fabs),
-    SYM("logf",   bionic_logf),
-    SYM("expf",   bionic_expf),
-    SYM("sqrtf",  bionic_sqrtf),
-    SYM("ceilf",  bionic_ceilf),
-    SYM("floorf", bionic_floorf),
-    SYM("roundf", bionic_roundf),
-    SYM("fabsf",  bionic_fabsf),
+    SYM("log",    borg_log),
+    SYM("log2",   borg_log2),
+    SYM("exp",    borg_exp),
+    SYM("pow",    borg_pow),
+    SYM("sqrt",   borg_sqrt),
+    SYM("ceil",   borg_ceil),
+    SYM("floor",  borg_floor),
+    SYM("round",  borg_round),
+    SYM("fabs",   borg_fabs),
+    SYM("logf",   borg_logf),
+    SYM("expf",   borg_expf),
+    SYM("sqrtf",  borg_sqrtf),
+    SYM("ceilf",  borg_ceilf),
+    SYM("floorf", borg_floorf),
+    SYM("roundf", borg_roundf),
+    SYM("fabsf",  borg_fabsf),
 
     /* setjmp */
-    SYM("setjmp",     bionic_setjmp),
-    SYM("_setjmp",    bionic__setjmp),
-    SYM("sigsetjmp",  bionic_sigsetjmp),
-    SYM("longjmp",    bionic_longjmp),
-    SYM("siglongjmp", bionic_longjmp),
+    SYM("setjmp",     borg_setjmp),
+    SYM("_setjmp",    borg__setjmp),
+    SYM("sigsetjmp",  borg_sigsetjmp),
+    SYM("longjmp",    borg_longjmp),
+    SYM("siglongjmp", borg_longjmp),
 
     /* locale */
-    SYM("setlocale",  bionic_setlocale),
-    SYM("uselocale",  bionic_uselocale),
+    SYM("setlocale",  borg_setlocale),
+    SYM("uselocale",  borg_uselocale),
 
     /* sort / search / conversion */
-    SYM("qsort",    bionic_qsort),
-    SYM("bsearch",  bionic_bsearch),
-    SYM("atoi",     bionic_atoi),
-    SYM("atol",     bionic_atol),
-    SYM("strtol",   bionic_strtol),
-    SYM("strtoul",  bionic_strtoul),
-    SYM("strtoll",  bionic_strtoll),
-    SYM("strtoull", bionic_strtoull),
-    SYM("strtod",   bionic_strtod),
+    SYM("qsort",    borg_qsort),
+    SYM("bsearch",  borg_bsearch),
+    SYM("atoi",     borg_atoi),
+    SYM("atol",     borg_atol),
+    SYM("strtol",   borg_strtol),
+    SYM("strtoul",  borg_strtoul),
+    SYM("strtoll",  borg_strtoll),
+    SYM("strtoull", borg_strtoull),
+    SYM("strtod",   borg_strtod),
 
     /* abort / exit */
-    SYM("abort",   bionic_abort),
-    SYM("_exit",   bionic__exit),
+    SYM("abort",   borg_abort),
+    SYM("_exit",   borg__exit),
 
     /* env */
-    SYM("getenv",  bionic_getenv),
-    SYM("setenv",  bionic_setenv),
+    SYM("getenv",  borg_getenv),
+    SYM("setenv",  borg_setenv),
 
     /* random */
-    SYM("random",  bionic_random),
-    SYM("rand",    bionic_rand),
-    SYM("srand",   bionic_srand),
+    SYM("random",  borg_random),
+    SYM("rand",    borg_rand),
+    SYM("srand",   borg_srand),
 };
 
 /* ======================================================================
@@ -144,74 +144,74 @@ static const elf_symbol_entry_t libc_symbols[] = {
 
 static const elf_symbol_entry_t pthread_symbols[] = {
     /* mutex */
-    SYM("pthread_mutex_init",        bionic_pthread_mutex_init),
-    SYM("pthread_mutex_destroy",     bionic_pthread_mutex_destroy),
-    SYM("pthread_mutex_lock",        bionic_pthread_mutex_lock),
-    SYM("pthread_mutex_trylock",     bionic_pthread_mutex_trylock),
-    SYM("pthread_mutex_unlock",      bionic_pthread_mutex_unlock),
-    SYM("pthread_mutexattr_init",    bionic_pthread_mutexattr_init),
-    SYM("pthread_mutexattr_destroy", bionic_pthread_mutexattr_destroy),
-    SYM("pthread_mutexattr_settype", bionic_pthread_mutexattr_settype),
-    SYM("pthread_mutexattr_gettype", bionic_pthread_mutexattr_gettype),
+    SYM("pthread_mutex_init",        borg_pthread_mutex_init),
+    SYM("pthread_mutex_destroy",     borg_pthread_mutex_destroy),
+    SYM("pthread_mutex_lock",        borg_pthread_mutex_lock),
+    SYM("pthread_mutex_trylock",     borg_pthread_mutex_trylock),
+    SYM("pthread_mutex_unlock",      borg_pthread_mutex_unlock),
+    SYM("pthread_mutexattr_init",    borg_pthread_mutexattr_init),
+    SYM("pthread_mutexattr_destroy", borg_pthread_mutexattr_destroy),
+    SYM("pthread_mutexattr_settype", borg_pthread_mutexattr_settype),
+    SYM("pthread_mutexattr_gettype", borg_pthread_mutexattr_gettype),
 
     /* condvar */
-    SYM("pthread_cond_init",        bionic_pthread_cond_init),
-    SYM("pthread_cond_destroy",     bionic_pthread_cond_destroy),
-    SYM("pthread_cond_wait",        bionic_pthread_cond_wait),
-    SYM("pthread_cond_timedwait",   bionic_pthread_cond_timedwait),
-    SYM("pthread_cond_signal",      bionic_pthread_cond_signal),
-    SYM("pthread_cond_broadcast",   bionic_pthread_cond_broadcast),
-    SYM("pthread_condattr_init",    bionic_pthread_condattr_init),
-    SYM("pthread_condattr_destroy", bionic_pthread_condattr_destroy),
+    SYM("pthread_cond_init",        borg_pthread_cond_init),
+    SYM("pthread_cond_destroy",     borg_pthread_cond_destroy),
+    SYM("pthread_cond_wait",        borg_pthread_cond_wait),
+    SYM("pthread_cond_timedwait",   borg_pthread_cond_timedwait),
+    SYM("pthread_cond_signal",      borg_pthread_cond_signal),
+    SYM("pthread_cond_broadcast",   borg_pthread_cond_broadcast),
+    SYM("pthread_condattr_init",    borg_pthread_condattr_init),
+    SYM("pthread_condattr_destroy", borg_pthread_condattr_destroy),
 
     /* rwlock */
-    SYM("pthread_rwlock_init",       bionic_pthread_rwlock_init),
-    SYM("pthread_rwlock_destroy",    bionic_pthread_rwlock_destroy),
-    SYM("pthread_rwlock_rdlock",     bionic_pthread_rwlock_rdlock),
-    SYM("pthread_rwlock_tryrdlock",  bionic_pthread_rwlock_tryrdlock),
-    SYM("pthread_rwlock_wrlock",     bionic_pthread_rwlock_wrlock),
-    SYM("pthread_rwlock_trywrlock",  bionic_pthread_rwlock_trywrlock),
-    SYM("pthread_rwlock_unlock",     bionic_pthread_rwlock_unlock),
+    SYM("pthread_rwlock_init",       borg_pthread_rwlock_init),
+    SYM("pthread_rwlock_destroy",    borg_pthread_rwlock_destroy),
+    SYM("pthread_rwlock_rdlock",     borg_pthread_rwlock_rdlock),
+    SYM("pthread_rwlock_tryrdlock",  borg_pthread_rwlock_tryrdlock),
+    SYM("pthread_rwlock_wrlock",     borg_pthread_rwlock_wrlock),
+    SYM("pthread_rwlock_trywrlock",  borg_pthread_rwlock_trywrlock),
+    SYM("pthread_rwlock_unlock",     borg_pthread_rwlock_unlock),
 
     /* thread */
-    SYM("pthread_create",          bionic_pthread_create),
-    SYM("pthread_join",            bionic_pthread_join),
-    SYM("pthread_detach",          bionic_pthread_detach),
-    SYM("pthread_self",            bionic_pthread_self),
-    SYM("pthread_equal",           bionic_pthread_equal),
-    SYM("pthread_exit",            bionic_pthread_exit),
-    SYM("pthread_setname_np",      bionic_pthread_setname_np),
-    SYM("pthread_getname_np",      bionic_pthread_getname_np),
+    SYM("pthread_create",          borg_pthread_create),
+    SYM("pthread_join",            borg_pthread_join),
+    SYM("pthread_detach",          borg_pthread_detach),
+    SYM("pthread_self",            borg_pthread_self),
+    SYM("pthread_equal",           borg_pthread_equal),
+    SYM("pthread_exit",            borg_pthread_exit),
+    SYM("pthread_setname_np",      borg_pthread_setname_np),
+    SYM("pthread_getname_np",      borg_pthread_getname_np),
 
     /* attr */
-    SYM("pthread_attr_init",           bionic_pthread_attr_init),
-    SYM("pthread_attr_destroy",        bionic_pthread_attr_destroy),
-    SYM("pthread_attr_setstacksize",   bionic_pthread_attr_setstacksize),
-    SYM("pthread_attr_getstacksize",   bionic_pthread_attr_getstacksize),
-    SYM("pthread_attr_setdetachstate", bionic_pthread_attr_setdetachstate),
-    SYM("pthread_attr_getdetachstate", bionic_pthread_attr_getdetachstate),
+    SYM("pthread_attr_init",           borg_pthread_attr_init),
+    SYM("pthread_attr_destroy",        borg_pthread_attr_destroy),
+    SYM("pthread_attr_setstacksize",   borg_pthread_attr_setstacksize),
+    SYM("pthread_attr_getstacksize",   borg_pthread_attr_getstacksize),
+    SYM("pthread_attr_setdetachstate", borg_pthread_attr_setdetachstate),
+    SYM("pthread_attr_getdetachstate", borg_pthread_attr_getdetachstate),
 
     /* once */
-    SYM("pthread_once",  bionic_pthread_once),
+    SYM("pthread_once",  borg_pthread_once),
 
     /* TLS */
-    SYM("pthread_key_create",   bionic_pthread_key_create),
-    SYM("pthread_key_delete",   bionic_pthread_key_delete),
-    SYM("pthread_getspecific",  bionic_pthread_getspecific),
-    SYM("pthread_setspecific",  bionic_pthread_setspecific),
+    SYM("pthread_key_create",   borg_pthread_key_create),
+    SYM("pthread_key_delete",   borg_pthread_key_delete),
+    SYM("pthread_getspecific",  borg_pthread_getspecific),
+    SYM("pthread_setspecific",  borg_pthread_setspecific),
 
     /* semaphore */
-    SYM("sem_init",      bionic_sem_init),
-    SYM("sem_destroy",   bionic_sem_destroy),
-    SYM("sem_wait",      bionic_sem_wait),
-    SYM("sem_trywait",   bionic_sem_trywait),
-    SYM("sem_timedwait", bionic_sem_timedwait),
-    SYM("sem_post",      bionic_sem_post),
-    SYM("sem_getvalue",  bionic_sem_getvalue),
+    SYM("sem_init",      borg_sem_init),
+    SYM("sem_destroy",   borg_sem_destroy),
+    SYM("sem_wait",      borg_sem_wait),
+    SYM("sem_trywait",   borg_sem_trywait),
+    SYM("sem_timedwait", borg_sem_timedwait),
+    SYM("sem_post",      borg_sem_post),
+    SYM("sem_getvalue",  borg_sem_getvalue),
 
     /* futex */
-    SYM("__futex_wait",  bionic___futex_wait),
-    SYM("__futex_wake",  bionic___futex_wake),
+    SYM("__futex_wait",  borg___futex_wait),
+    SYM("__futex_wake",  borg___futex_wake),
 };
 
 /* ======================================================================
@@ -219,52 +219,52 @@ static const elf_symbol_entry_t pthread_symbols[] = {
  * ====================================================================== */
 
 static const elf_symbol_entry_t io_symbols[] = {
-    SYM("open",       bionic_open),
-    SYM("open64",     bionic_open),
-    SYM("close",      bionic_close),
-    SYM("read",       bionic_read),
-    SYM("write",      bionic_write),
-    SYM("lseek",      bionic_lseek),
-    SYM("lseek64",    bionic_lseek64),
-    SYM("ftruncate",  bionic_ftruncate),
-    SYM("fsync",      bionic_fsync),
-    SYM("fdatasync",  bionic_fdatasync),
-    SYM("dup",        bionic_dup),
-    SYM("dup2",       bionic_dup2),
-    SYM("fcntl",      bionic_fcntl),
-    SYM("ioctl",      bionic_ioctl),
-    SYM("pipe",       bionic_pipe),
-    SYM("pipe2",      bionic_pipe),  /* pipe2 flags ignored */
-    SYM("writev",     bionic_writev),
-    SYM("readv",      bionic_readv),
+    SYM("open",       borg_open),
+    SYM("open64",     borg_open),
+    SYM("close",      borg_close),
+    SYM("read",       borg_read),
+    SYM("write",      borg_write),
+    SYM("lseek",      borg_lseek),
+    SYM("lseek64",    borg_lseek64),
+    SYM("ftruncate",  borg_ftruncate),
+    SYM("fsync",      borg_fsync),
+    SYM("fdatasync",  borg_fdatasync),
+    SYM("dup",        borg_dup),
+    SYM("dup2",       borg_dup2),
+    SYM("fcntl",      borg_fcntl),
+    SYM("ioctl",      borg_ioctl),
+    SYM("pipe",       borg_pipe),
+    SYM("pipe2",      borg_pipe),  /* pipe2 flags ignored */
+    SYM("writev",     borg_writev),
+    SYM("readv",      borg_readv),
 
-    SYM("access",     bionic_access),
-    SYM("unlink",     bionic_unlink),
-    SYM("rename",     bionic_rename),
-    SYM("mkdir",      bionic_mkdir),
-    SYM("rmdir",      bionic_rmdir),
-    SYM("getcwd",     bionic_getcwd),
-    SYM("chdir",      bionic_chdir),
-    SYM("chmod",      bionic_chmod),
-    SYM("link",       bionic_link),
-    SYM("symlink",    bionic_symlink),
-    SYM("readlink",   bionic_readlink),
-    SYM("realpath",   bionic_realpath),
+    SYM("access",     borg_access),
+    SYM("unlink",     borg_unlink),
+    SYM("rename",     borg_rename),
+    SYM("mkdir",      borg_mkdir),
+    SYM("rmdir",      borg_rmdir),
+    SYM("getcwd",     borg_getcwd),
+    SYM("chdir",      borg_chdir),
+    SYM("chmod",      borg_chmod),
+    SYM("link",       borg_link),
+    SYM("symlink",    borg_symlink),
+    SYM("readlink",   borg_readlink),
+    SYM("realpath",   borg_realpath),
 
-    SYM("opendir",    bionic_opendir),
-    SYM("readdir",    bionic_readdir),
-    SYM("closedir",   bionic_closedir),
-    SYM("rewinddir",  bionic_rewinddir),
+    SYM("opendir",    borg_opendir),
+    SYM("readdir",    borg_readdir),
+    SYM("closedir",   borg_closedir),
+    SYM("rewinddir",  borg_rewinddir),
 
-    SYM("mmap",       bionic_mmap),
-    SYM("mmap2",      bionic_mmap),
-    SYM("mmap64",     bionic_mmap64),
-    SYM("munmap",     bionic_munmap),
-    SYM("mprotect",   bionic_mprotect),
-    SYM("msync",      bionic_msync),
+    SYM("mmap",       borg_mmap),
+    SYM("mmap2",      borg_mmap),
+    SYM("mmap64",     borg_mmap64),
+    SYM("munmap",     borg_munmap),
+    SYM("mprotect",   borg_mprotect),
+    SYM("msync",      borg_msync),
 
-    SYM("poll",       bionic_poll),
-    SYM("isatty",     bionic_isatty),
+    SYM("poll",       borg_poll),
+    SYM("isatty",     borg_isatty),
 };
 
 /* ======================================================================
@@ -272,30 +272,30 @@ static const elf_symbol_entry_t io_symbols[] = {
  * ====================================================================== */
 
 static const elf_symbol_entry_t net_symbols[] = {
-    SYM("socket",       bionic_socket),
-    SYM("connect",      bionic_connect),
-    SYM("bind",         bionic_bind),
-    SYM("listen",       bionic_listen),
-    SYM("accept",       bionic_accept),
-    SYM("send",         bionic_send),
-    SYM("recv",         bionic_recv),
-    SYM("sendto",       bionic_sendto),
-    SYM("recvfrom",     bionic_recvfrom),
-    SYM("shutdown",     bionic_shutdown),
-    SYM("setsockopt",   bionic_setsockopt),
-    SYM("getsockopt",   bionic_getsockopt),
-    SYM("getsockname",  bionic_getsockname),
-    SYM("getpeername",  bionic_getpeername),
-    SYM("getaddrinfo",  bionic_getaddrinfo),
-    SYM("freeaddrinfo", bionic_freeaddrinfo),
-    SYM("gai_strerror", bionic_gai_strerror),
-    SYM("gethostbyname",bionic_gethostbyname),
-    SYM("htonl",        bionic_htonl),
-    SYM("htons",        bionic_htons),
-    SYM("ntohl",        bionic_ntohl),
-    SYM("ntohs",        bionic_ntohs),
-    SYM("inet_pton",    bionic_inet_pton),
-    SYM("inet_ntop",    bionic_inet_ntop),
+    SYM("socket",       borg_socket),
+    SYM("connect",      borg_connect),
+    SYM("bind",         borg_bind),
+    SYM("listen",       borg_listen),
+    SYM("accept",       borg_accept),
+    SYM("send",         borg_send),
+    SYM("recv",         borg_recv),
+    SYM("sendto",       borg_sendto),
+    SYM("recvfrom",     borg_recvfrom),
+    SYM("shutdown",     borg_shutdown),
+    SYM("setsockopt",   borg_setsockopt),
+    SYM("getsockopt",   borg_getsockopt),
+    SYM("getsockname",  borg_getsockname),
+    SYM("getpeername",  borg_getpeername),
+    SYM("getaddrinfo",  borg_getaddrinfo),
+    SYM("freeaddrinfo", borg_freeaddrinfo),
+    SYM("gai_strerror", borg_gai_strerror),
+    SYM("gethostbyname",borg_gethostbyname),
+    SYM("htonl",        borg_htonl),
+    SYM("htons",        borg_htons),
+    SYM("ntohl",        borg_ntohl),
+    SYM("ntohs",        borg_ntohs),
+    SYM("inet_pton",    borg_inet_pton),
+    SYM("inet_ntop",    borg_inet_ntop),
 };
 
 /* ======================================================================
@@ -303,19 +303,19 @@ static const elf_symbol_entry_t net_symbols[] = {
  * ====================================================================== */
 
 static const elf_symbol_entry_t time_symbols[] = {
-    SYM("clock_gettime",  bionic_clock_gettime),
-    SYM("clock_getres",   bionic_clock_getres),
-    SYM("gettimeofday",   bionic_gettimeofday),
-    SYM("time",           bionic_time),
-    SYM("nanosleep",      bionic_nanosleep),
-    SYM("usleep",         bionic_usleep),
-    SYM("sleep",          bionic_sleep),
-    SYM("gmtime",         bionic_gmtime),
-    SYM("gmtime_r",       bionic_gmtime_r),
-    SYM("localtime",      bionic_localtime),
-    SYM("localtime_r",    bionic_localtime_r),
-    SYM("mktime",         bionic_mktime),
-    SYM("strftime",       bionic_strftime),
+    SYM("clock_gettime",  borg_clock_gettime),
+    SYM("clock_getres",   borg_clock_getres),
+    SYM("gettimeofday",   borg_gettimeofday),
+    SYM("time",           borg_time),
+    SYM("nanosleep",      borg_nanosleep),
+    SYM("usleep",         borg_usleep),
+    SYM("sleep",          borg_sleep),
+    SYM("gmtime",         borg_gmtime),
+    SYM("gmtime_r",       borg_gmtime_r),
+    SYM("localtime",      borg_localtime),
+    SYM("localtime_r",    borg_localtime_r),
+    SYM("mktime",         borg_mktime),
+    SYM("strftime",       borg_strftime),
 };
 
 /* ======================================================================
@@ -480,7 +480,7 @@ static const elf_symbol_entry_t cxx_symbols[] = {
     SYM("__cxa_atexit",        stub_cxa_atexit),
     SYM("__cxa_finalize",      stub_cxa_finalize),
     SYM("__register_atfork",   stub_register_atfork),
-    SYM("exit",                bionic__exit),
+    SYM("exit",                borg__exit),
     SYM("__sF",                g_sF),
 };
 
@@ -491,13 +491,13 @@ static const elf_symbol_entry_t cxx_symbols[] = {
 static int stub_openat(int dirfd, const char *path, int flags, ...)
 {
     (void)dirfd; (void)flags;
-    return bionic_open(path, flags);
+    return borg_open(path, flags);
 }
 
 static int stub_unlinkat(int dirfd, const char *path, int flags)
 {
     (void)dirfd; (void)flags;
-    return bionic_unlink(path);
+    return borg_unlink(path);
 }
 
 static int stub_dirfd(void *dir)
@@ -538,7 +538,7 @@ static int stub_prctl(int option, ...)
 extern void host_log(const char *msg);
 
 static long sys_futex(volatile int *uaddr, int op, int val,
-                      const struct bionic_timespec *ts)
+                      const struct borg_timespec *ts)
 {
     int cmd = op & 0x7F;                 /* strip FUTEX_PRIVATE_FLAG */
     int realtime = (op & 0x100) != 0;    /* FUTEX_CLOCK_REALTIME */
@@ -547,28 +547,28 @@ static long sys_futex(volatile int *uaddr, int op, int val,
         DWORD ms = INFINITE;
         int expected = val;
         if (*uaddr != val) {
-            *bionic___errno() = BIONIC_EAGAIN;
+            *borg___errno() = BORG_EAGAIN;
             return -1;
         }
         if (ts) {
             double rel_ms;
             if (cmd == 9) {              /* absolute deadline */
-                struct bionic_timespec now;
-                bionic_clock_gettime(realtime ? 0 : 1, &now);
+                struct borg_timespec now;
+                borg_clock_gettime(realtime ? 0 : 1, &now);
                 rel_ms = ((double)ts->tv_sec - (double)now.tv_sec) * 1000.0 +
                          ((double)ts->tv_nsec - (double)now.tv_nsec) / 1000000.0;
             } else {
                 rel_ms = (double)ts->tv_sec * 1000.0 + (double)ts->tv_nsec / 1000000.0;
             }
             if (rel_ms <= 0.0) {
-                *bionic___errno() = BIONIC_ETIMEDOUT;
+                *borg___errno() = BORG_ETIMEDOUT;
                 return -1;
             }
             ms = rel_ms > 4000000000.0 ? 0xFFFFFFFEu : (DWORD)(rel_ms + 0.999);
         }
         if (!WaitOnAddress((volatile VOID*)uaddr, &expected, sizeof(int), ms)) {
             if (GetLastError() == ERROR_TIMEOUT) {
-                *bionic___errno() = BIONIC_ETIMEDOUT;
+                *borg___errno() = BORG_ETIMEDOUT;
                 return -1;
             }
         }
@@ -582,7 +582,7 @@ static long sys_futex(volatile int *uaddr, int op, int val,
            wake more waiters. */
         return 0;
     }
-    *bionic___errno() = BIONIC_ENOSYS;
+    *borg___errno() = BORG_ENOSYS;
     return -1;
 }
 
@@ -600,13 +600,13 @@ static long stub_syscall(long number, ...)
     switch (number) {
     case SYS_ARM_futex:
         return sys_futex((volatile int*)a[0], (int)a[1], (int)a[2],
-                         (const struct bionic_timespec*)a[3]);
+                         (const struct borg_timespec*)a[3]);
     case SYS_ARM_gettid:
-        return (long)bionic_gettid();
+        return (long)borg_gettid();
     case SYS_ARM_getpid:
         return (long)GetCurrentProcessId();
     case SYS_ARM_getrandom:
-        return (long)bionic_getrandom((void*)a[0], (size_t)a[1], (unsigned int)a[2]);
+        return (long)borg_getrandom((void*)a[0], (size_t)a[1], (unsigned int)a[2]);
     default:
         if (s_logged < 40) {
             char lb[160];
@@ -615,7 +615,7 @@ static long stub_syscall(long number, ...)
                      number, a[0], a[1], a[2]);
             host_log(lb);
         }
-        *bionic___errno() = BIONIC_ENOSYS;
+        *borg___errno() = BORG_ENOSYS;
         return -1;
     }
 }
@@ -672,7 +672,7 @@ static int stub_ALooper_pollAll(int timeout, int *outFd, int *outEvents,
                                  void **outData)
 {
     (void)outFd; (void)outEvents; (void)outData;
-    if (timeout > 0) bionic_usleep((unsigned)(timeout * 1000));
+    if (timeout > 0) borg_usleep((unsigned)(timeout * 1000));
     return -3;
 }
 
@@ -715,14 +715,14 @@ static const elf_symbol_entry_t android_symbols[] = {
  * ====================================================================== */
 
 static const elf_symbol_entry_t fortify_symbols[] = {
-    SYM("__memcpy_chk",      bionic___memcpy_chk),
-    SYM("__memset_chk",      bionic___memset_chk),
-    SYM("__strlen_chk",      bionic___strlen_chk),
-    SYM("__open_2",           bionic___open_2),
-    SYM("__read_chk",         bionic___read_chk),
-    SYM("__write_chk",        bionic___write_chk),
-    SYM("__vsnprintf_chk",    bionic___vsnprintf_chk),
-    SYM("__stack_chk_fail",   bionic___stack_chk_fail),
+    SYM("__memcpy_chk",      borg___memcpy_chk),
+    SYM("__memset_chk",      borg___memset_chk),
+    SYM("__strlen_chk",      borg___strlen_chk),
+    SYM("__open_2",           borg___open_2),
+    SYM("__read_chk",         borg___read_chk),
+    SYM("__write_chk",        borg___write_chk),
+    SYM("__vsnprintf_chk",    borg___vsnprintf_chk),
+    SYM("__stack_chk_fail",   borg___stack_chk_fail),
     SYM("__stack_chk_guard",  &__stack_chk_guard),
 };
 
@@ -745,27 +745,27 @@ static const elf_symbol_entry_t openssl_symbols[] = {
  * ====================================================================== */
 
 static const elf_symbol_entry_t math_ext_symbols[] = {
-    SYM("acos",     bionic_acos),
-    SYM("atan2",    bionic_atan2),
-    SYM("atan2f",   bionic_atan2f),
-    SYM("atanf",    bionic_atanf),
-    SYM("cos",      bionic_cos),
-    SYM("cosf",     bionic_cosf),
-    SYM("exp2",     bionic_exp2),
-    SYM("exp2f",    bionic_exp2f),
-    SYM("expm1",    bionic_expm1),
-    SYM("hypot",    bionic_hypot),
-    SYM("hypotf",   bionic_hypotf),
-    SYM("log10",    bionic_log10),
-    SYM("log10f",   bionic_log10f),
-    SYM("log2f",    bionic_log2f),
-    SYM("powf",     bionic_powf),
-    SYM("sin",      bionic_sin),
-    SYM("sinf",     bionic_sinf),
-    SYM("tanf",     bionic_tanf),
-    SYM("tanhf",    bionic_tanhf),
-    SYM("sincos",   bionic_sincos),
-    SYM("sincosf",  bionic_sincosf),
+    SYM("acos",     borg_acos),
+    SYM("atan2",    borg_atan2),
+    SYM("atan2f",   borg_atan2f),
+    SYM("atanf",    borg_atanf),
+    SYM("cos",      borg_cos),
+    SYM("cosf",     borg_cosf),
+    SYM("exp2",     borg_exp2),
+    SYM("exp2f",    borg_exp2f),
+    SYM("expm1",    borg_expm1),
+    SYM("hypot",    borg_hypot),
+    SYM("hypotf",   borg_hypotf),
+    SYM("log10",    borg_log10),
+    SYM("log10f",   borg_log10f),
+    SYM("log2f",    borg_log2f),
+    SYM("powf",     borg_powf),
+    SYM("sin",      borg_sin),
+    SYM("sinf",     borg_sinf),
+    SYM("tanf",     borg_tanf),
+    SYM("tanhf",    borg_tanhf),
+    SYM("sincos",   borg_sincos),
+    SYM("sincosf",  borg_sincosf),
 };
 
 /* ======================================================================
@@ -773,19 +773,19 @@ static const elf_symbol_entry_t math_ext_symbols[] = {
  * ====================================================================== */
 
 static const elf_symbol_entry_t stdio_ext_symbols[] = {
-    SYM("fopen",    bionic_fopen),
-    SYM("fclose",   bionic_fclose),
-    SYM("fread",    bionic_fread),
-    SYM("fwrite",   bionic_fwrite),
-    SYM("fseek",    bionic_fseek),
-    SYM("fseeko",   bionic_fseeko),
-    SYM("ftello",   bionic_ftello),
-    SYM("fflush",   bionic_fflush),
-    SYM("fputc",    bionic_fputc),
-    SYM("getc",     bionic_getc),
-    SYM("ungetc",   bionic_ungetc),
-    SYM("fputwc",   bionic_fputwc),
-    SYM("flock",    bionic_flock),
+    SYM("fopen",    borg_fopen),
+    SYM("fclose",   borg_fclose),
+    SYM("fread",    borg_fread),
+    SYM("fwrite",   borg_fwrite),
+    SYM("fseek",    borg_fseek),
+    SYM("fseeko",   borg_fseeko),
+    SYM("ftello",   borg_ftello),
+    SYM("fflush",   borg_fflush),
+    SYM("fputc",    borg_fputc),
+    SYM("getc",     borg_getc),
+    SYM("ungetc",   borg_ungetc),
+    SYM("fputwc",   borg_fputwc),
+    SYM("flock",    borg_flock),
 };
 
 /* ======================================================================
@@ -793,15 +793,15 @@ static const elf_symbol_entry_t stdio_ext_symbols[] = {
  * ====================================================================== */
 
 static const elf_symbol_entry_t wchar_symbols[] = {
-    SYM("mbrlen",     bionic_mbrlen),
-    SYM("mbrtowc",    bionic_mbrtowc),
-    SYM("mbsrtowcs",  bionic_mbsrtowcs),
-    SYM("mbtowc",     bionic_mbtowc),
-    SYM("wcrtomb",    bionic_wcrtomb),
-    SYM("wcslen",     bionic_wcslen),
-    SYM("wmemchr",    bionic_wmemchr),
-    SYM("newlocale",  bionic_newlocale),
-    SYM("freelocale", bionic_freelocale),
+    SYM("mbrlen",     borg_mbrlen),
+    SYM("mbrtowc",    borg_mbrtowc),
+    SYM("mbsrtowcs",  borg_mbsrtowcs),
+    SYM("mbtowc",     borg_mbtowc),
+    SYM("wcrtomb",    borg_wcrtomb),
+    SYM("wcslen",     borg_wcslen),
+    SYM("wmemchr",    borg_wmemchr),
+    SYM("newlocale",  borg_newlocale),
+    SYM("freelocale", borg_freelocale),
 };
 
 /* ======================================================================
@@ -810,63 +810,63 @@ static const elf_symbol_entry_t wchar_symbols[] = {
 
 static const elf_symbol_entry_t misc_ext_symbols[] = {
     /* entropy */
-    SYM("getrandom",                bionic_getrandom),
+    SYM("getrandom",                borg_getrandom),
 
     /* assert */
-    SYM("__assert2",                bionic___assert2),
+    SYM("__assert2",                borg___assert2),
 
     /* memchr */
-    SYM("memchr",                   bionic_memchr),
+    SYM("memchr",                   borg_memchr),
 
     /* stderr data symbol */
     SYM("stderr",                   &g_bionic_stderr),
 
     /* jemalloc sized dealloc */
-    SYM("sdallocx",                 bionic_sdallocx),
+    SYM("sdallocx",                 borg_sdallocx),
 
     /* aux vector / ELF iteration */
-    SYM("getauxval",                bionic_getauxval),
-    SYM("dl_iterate_phdr",          bionic_dl_iterate_phdr),
+    SYM("getauxval",                borg_getauxval),
+    SYM("dl_iterate_phdr",          borg_dl_iterate_phdr),
 
     /* android abort message */
-    SYM("android_set_abort_message", bionic_android_set_abort_message),
+    SYM("android_set_abort_message", borg_android_set_abort_message),
 
     /* time */
-    SYM("clock_nanosleep",          bionic_clock_nanosleep),
+    SYM("clock_nanosleep",          borg_clock_nanosleep),
 
     /* memory advice */
-    SYM("madvise",                  bionic_madvise),
+    SYM("madvise",                  borg_madvise),
 
     /* scheduler */
-    SYM("sched_yield",              bionic_sched_yield),
+    SYM("sched_yield",              borg_sched_yield),
 
     /* C++ thread-local atexit */
-    SYM("__cxa_thread_atexit_impl", bionic___cxa_thread_atexit_impl),
+    SYM("__cxa_thread_atexit_impl", borg___cxa_thread_atexit_impl),
 
     /* syslog */
-    SYM("openlog",                  bionic_openlog),
-    SYM("closelog",                 bionic_closelog),
-    SYM("syslog",                   bionic_syslog),
+    SYM("openlog",                  borg_openlog),
+    SYM("closelog",                 borg_closelog),
+    SYM("syslog",                   borg_syslog),
 
     /* stdio extras */
-    SYM("vasprintf",                bionic_vasprintf),
-    SYM("perror",                   bionic_perror),
-    SYM("strerror_r",               bionic_strerror_r),
-    SYM("vfprintf",                 bionic_vfprintf),
-    SYM("vsscanf",                  bionic_vsscanf),
-    SYM("strtof",                   bionic_strtof),
+    SYM("vasprintf",                borg_vasprintf),
+    SYM("perror",                   borg_perror),
+    SYM("strerror_r",               borg_strerror_r),
+    SYM("vfprintf",                 borg_vfprintf),
+    SYM("vsscanf",                  borg_vsscanf),
+    SYM("strtof",                   borg_strtof),
 
     /* priority / resource */
-    SYM("getpriority",              bionic_getpriority),
-    SYM("setpriority",              bionic_setpriority),
-    SYM("getrusage",                bionic_getrusage),
+    SYM("getpriority",              borg_getpriority),
+    SYM("setpriority",              borg_setpriority),
+    SYM("getrusage",                borg_getrusage),
 
     /* stat with dirfd */
-    SYM("fstatat",                  bionic_fstatat),
-    SYM("fstatat64",                bionic_fstatat),
+    SYM("fstatat",                  borg_fstatat),
+    SYM("fstatat64",                borg_fstatat),
 
     /* strftime with locale */
-    SYM("strftime_l",               bionic_strftime_l),
+    SYM("strftime_l",               borg_strftime_l),
 };
 
 /* ======================================================================
@@ -876,7 +876,7 @@ static const elf_symbol_entry_t misc_ext_symbols[] = {
 #define REGISTER_TABLE(t) \
     elf_register_symbols(t, sizeof(t) / sizeof(t[0]))
 
-void bionic_register_all_symbols(void)
+void borg_register_all_symbols(void)
 {
     REGISTER_TABLE(libc_symbols);
     REGISTER_TABLE(pthread_symbols);
@@ -891,7 +891,7 @@ void bionic_register_all_symbols(void)
     REGISTER_TABLE(posix_extra_symbols);
     REGISTER_TABLE(android_symbols);
 
-    /* Extended symbol tables (bionic_libc_ext.c) */
+    /* Extended symbol tables (borg_libc_ext.c) */
     REGISTER_TABLE(fortify_symbols);
     REGISTER_TABLE(openssl_symbols);
     REGISTER_TABLE(math_ext_symbols);
@@ -900,23 +900,23 @@ void bionic_register_all_symbols(void)
     REGISTER_TABLE(misc_ext_symbols);
 }
 
-void bionic_shim_init(void)
+void borg_shim_init(void)
 {
     /* Point stderr data symbol at the real CRT stderr */
     g_bionic_stderr = stderr;
 
     /* Initialize all subsystems */
-    bionic_libc_init();
-    bionic_time_init();
-    bionic_pthread_init();
-    bionic_io_init();
-    bionic_net_init();
+    borg_libc_init();
+    borg_time_init();
+    borg_pthread_init();
+    borg_io_init();
+    borg_net_init();
     elf_loader_init();
 
     /* Register all symbols with the ELF loader */
-    bionic_register_all_symbols();
+    borg_register_all_symbols();
 
     /* Overrides that must win over the tables above (soft-float ABI
        wrappers, logging abort paths, previously missing imports). */
-    bionic_register_abi_overrides();
+    borg_register_abi_overrides();
 }

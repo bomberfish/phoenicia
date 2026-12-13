@@ -1,16 +1,16 @@
 #include "msvc_compat.h"
 /*
- * bionic_libc_ext.c — Extended libc shim implementations.
+ * borg_libc_ext.c — Extended libc shim implementations.
  * Fortify wrappers, OpenSSL allocators, stdio, math, wchar, misc stubs.
  *
  * Target: ARM (armv7), MSVC (VS2013), Windows Phone 8.1
  * Also compilable on POSIX (macOS/Linux) for syntax checking.
  */
 
-#include "bionic_libc_ext.h"
-#include "bionic_libc.h"
-#include "bionic_io.h"
-#include "bionic_time.h"
+#include "borg_libc_ext.h"
+#include "borg_libc.h"
+#include "borg_io.h"
+#include "borg_time.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -61,49 +61,49 @@ static void ensure_bcrypt(void)
  * at the call site; we just need to supply the symbol.
  * ====================================================================== */
 
-void *bionic___memcpy_chk(void *dst, const void *src, size_t count,
+void *borg___memcpy_chk(void *dst, const void *src, size_t count,
                           size_t dst_len)
 {
     (void)dst_len;
     return memcpy(dst, src, count);
 }
 
-void *bionic___memset_chk(void *dst, int c, size_t count, size_t dst_len)
+void *borg___memset_chk(void *dst, int c, size_t count, size_t dst_len)
 {
     (void)dst_len;
     return memset(dst, c, count);
 }
 
-size_t bionic___strlen_chk(const char *s, size_t buf_size)
+size_t borg___strlen_chk(const char *s, size_t buf_size)
 {
     (void)buf_size;
     return strlen(s);
 }
 
-int bionic___open_2(const char *path, int flags)
+int borg___open_2(const char *path, int flags)
 {
-    return bionic_open(path, flags);
+    return borg_open(path, flags);
 }
 
-ssize_t bionic___read_chk(int fd, void *buf, size_t count, size_t buf_size)
+ssize_t borg___read_chk(int fd, void *buf, size_t count, size_t buf_size)
 {
     (void)buf_size;
-    return (ssize_t)bionic_read(fd, buf, (unsigned int)count);
+    return (ssize_t)borg_read(fd, buf, (unsigned int)count);
 }
 
-ssize_t bionic___write_chk(int fd, const void *buf, size_t count,
+ssize_t borg___write_chk(int fd, const void *buf, size_t count,
                            size_t buf_size)
 {
     (void)buf_size;
-    return (ssize_t)bionic_write(fd, buf, (unsigned int)count);
+    return (ssize_t)borg_write(fd, buf, (unsigned int)count);
 }
 
-int bionic___vsnprintf_chk(char *str, size_t maxlen, int flags, size_t slen,
+int borg___vsnprintf_chk(char *str, size_t maxlen, int flags, size_t slen,
                            const char *fmt, va_list ap)
 {
     (void)flags;
     (void)slen;
-    return bionic_vsnprintf(str, maxlen, fmt, ap);
+    return borg_vsnprintf(str, maxlen, fmt, ap);
 }
 
 /* Stack canary — a fixed non-zero value.  On real Android this is
@@ -111,10 +111,10 @@ int bionic___vsnprintf_chk(char *str, size_t maxlen, int flags, size_t slen,
  * because we're not defending against stack smashing on WP8.1. */
 uintptr_t __stack_chk_guard = 0x00000AFF;
 
-void bionic___stack_chk_fail(void)
+void borg___stack_chk_fail(void)
 {
     /* Almost always means a shim function wrote more into a guest buffer
-       than bionic would have (struct layout mismatch).  Say who noticed. */
+       than borg would have (struct layout mismatch).  Say who noticed. */
     extern void host_log(const char *msg);
     extern int elf_describe_addr(uintptr_t addr, char *buf, size_t bufsz);
     char lb[200], d[96];
@@ -123,7 +123,7 @@ void bionic___stack_chk_fail(void)
     snprintf(lb, sizeof(lb), "[shim] __stack_chk_fail: stack canary smashed, detected in %s (tid %u)",
              d, (unsigned)GetCurrentThreadId());
     host_log(lb);
-    bionic_abort();
+    borg_abort();
 }
 
 /* ======================================================================
@@ -146,7 +146,7 @@ size_t DISCORD_DAVE_BSSL_OPENSSL_memory_get_size(void *ptr){ (void)ptr; return 0
  * 3. getrandom — entropy source for BoringSSL / TLS
  * ====================================================================== */
 
-ssize_t bionic_getrandom(void *buf, size_t buflen, unsigned int flags)
+ssize_t borg_getrandom(void *buf, size_t buflen, unsigned int flags)
 {
     (void)flags;
 #ifdef _WIN32
@@ -170,22 +170,22 @@ ssize_t bionic_getrandom(void *buf, size_t buflen, unsigned int flags)
 }
 
 /* ======================================================================
- * 4. __assert2 — bionic assertion failure handler
+ * 4. __assert2 — borg assertion failure handler
  * ====================================================================== */
 
-void bionic___assert2(const char *file, int line, const char *func,
+void borg___assert2(const char *file, int line, const char *func,
                       const char *expr)
 {
     fprintf(stderr, "%s:%d: %s: assertion \"%s\" failed\n",
             file, line, func, expr);
-    bionic_abort();
+    borg_abort();
 }
 
 /* ======================================================================
  * 5. memchr — forward to CRT
  * ====================================================================== */
 
-void *bionic_memchr(const void *s, int c, size_t n)
+void *borg_memchr(const void *s, int c, size_t n)
 {
     return (void *)memchr(s, c, n);
 }
@@ -194,34 +194,34 @@ void *bionic_memchr(const void *s, int c, size_t n)
  * 6. Additional math functions — CRT forwards + sincos wrappers
  * ====================================================================== */
 
-double bionic_acos(double x)                    { return acos(x); }
-double bionic_atan2(double y, double x)         { return atan2(y, x); }
-float  bionic_atan2f(float y, float x)          { return atan2f(y, x); }
-float  bionic_atanf(float x)                    { return atanf(x); }
-double bionic_cos(double x)                     { return cos(x); }
-float  bionic_cosf(float x)                     { return cosf(x); }
-double bionic_exp2(double x)                    { return exp2(x); }
-float  bionic_exp2f(float x)                    { return exp2f(x); }
-double bionic_expm1(double x)                   { return expm1(x); }
-double bionic_hypot(double x, double y)         { return hypot(x, y); }
-float  bionic_hypotf(float x, float y)          { return hypotf(x, y); }
-double bionic_log10(double x)                   { return log10(x); }
-float  bionic_log10f(float x)                   { return log10f(x); }
-float  bionic_log2f(float x)                    { return log2f(x); }
-float  bionic_powf(float b, float e)            { return powf(b, e); }
-double bionic_sin(double x)                     { return sin(x); }
-float  bionic_sinf(float x)                     { return sinf(x); }
-float  bionic_tanf(float x)                     { return tanf(x); }
-float  bionic_tanhf(float x)                    { return tanhf(x); }
+double borg_acos(double x)                    { return acos(x); }
+double borg_atan2(double y, double x)         { return atan2(y, x); }
+float  borg_atan2f(float y, float x)          { return atan2f(y, x); }
+float  borg_atanf(float x)                    { return atanf(x); }
+double borg_cos(double x)                     { return cos(x); }
+float  borg_cosf(float x)                     { return cosf(x); }
+double borg_exp2(double x)                    { return exp2(x); }
+float  borg_exp2f(float x)                    { return exp2f(x); }
+double borg_expm1(double x)                   { return expm1(x); }
+double borg_hypot(double x, double y)         { return hypot(x, y); }
+float  borg_hypotf(float x, float y)          { return hypotf(x, y); }
+double borg_log10(double x)                   { return log10(x); }
+float  borg_log10f(float x)                   { return log10f(x); }
+float  borg_log2f(float x)                    { return log2f(x); }
+float  borg_powf(float b, float e)            { return powf(b, e); }
+double borg_sin(double x)                     { return sin(x); }
+float  borg_sinf(float x)                     { return sinf(x); }
+float  borg_tanf(float x)                     { return tanf(x); }
+float  borg_tanhf(float x)                    { return tanhf(x); }
 
 /* sincos / sincosf — not in MSVC CRT, so we compose from sin+cos */
-void bionic_sincos(double x, double *sinp, double *cosp)
+void borg_sincos(double x, double *sinp, double *cosp)
 {
     *sinp = sin(x);
     *cosp = cos(x);
 }
 
-void bionic_sincosf(float x, float *sinp, float *cosp)
+void borg_sincosf(float x, float *sinp, float *cosp)
 {
     *sinp = sinf(x);
     *cosp = cosf(x);
@@ -231,68 +231,68 @@ void bionic_sincosf(float x, float *sinp, float *cosp)
  * 7. FILE* stdio — forward to CRT
  * ====================================================================== */
 
-FILE *bionic_fopen(const char *path, const char *mode)
+FILE *borg_fopen(const char *path, const char *mode)
 {
     return fopen(path, mode);
 }
 
-int bionic_fclose(FILE *fp)
+int borg_fclose(FILE *fp)
 {
     return fclose(fp);
 }
 
-size_t bionic_fread(void *ptr, size_t size, size_t nmemb, FILE *stream)
+size_t borg_fread(void *ptr, size_t size, size_t nmemb, FILE *stream)
 {
     return fread(ptr, size, nmemb, stream);
 }
 
-size_t bionic_fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream)
+size_t borg_fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream)
 {
     return fwrite(ptr, size, nmemb, stream);
 }
 
-int bionic_fseek(FILE *stream, long offset, int whence)
+int borg_fseek(FILE *stream, long offset, int whence)
 {
     return fseek(stream, offset, whence);
 }
 
-int bionic_fseeko(FILE *stream, bionic_off_t offset, int whence)
+int borg_fseeko(FILE *stream, borg_off_t offset, int whence)
 {
     return fseek(stream, (long)offset, whence);
 }
 
-bionic_off_t bionic_ftello(FILE *stream)
+borg_off_t borg_ftello(FILE *stream)
 {
-    return (bionic_off_t)ftell(stream);
+    return (borg_off_t)ftell(stream);
 }
 
-int bionic_fflush(FILE *stream)
+int borg_fflush(FILE *stream)
 {
     return fflush(stream);
 }
 
-int bionic_fputc(int c, FILE *stream)
+int borg_fputc(int c, FILE *stream)
 {
     return fputc(c, stream);
 }
 
-int bionic_getc(FILE *stream)
+int borg_getc(FILE *stream)
 {
     return getc(stream);
 }
 
-int bionic_ungetc(int c, FILE *stream)
+int borg_ungetc(int c, FILE *stream)
 {
     return ungetc(c, stream);
 }
 
-int bionic_fputwc(int wc, FILE *stream)
+int borg_fputwc(int wc, FILE *stream)
 {
     return (int)fputwc((wchar_t)wc, stream);
 }
 
 /* flock — advisory locking; stub on Windows */
-int bionic_flock(int fd, int operation)
+int borg_flock(int fd, int operation)
 {
     (void)fd;
     (void)operation;
@@ -303,43 +303,43 @@ int bionic_flock(int fd, int operation)
  * 8. Wide char + locale stubs
  * ====================================================================== */
 
-size_t bionic_mbrlen(const char *s, size_t n, void *ps)
+size_t borg_mbrlen(const char *s, size_t n, void *ps)
 {
     return mbrlen(s, n, (mbstate_t *)ps);
 }
 
-size_t bionic_mbrtowc(void *pwc, const char *s, size_t n, void *ps)
+size_t borg_mbrtowc(void *pwc, const char *s, size_t n, void *ps)
 {
     return mbrtowc((wchar_t *)pwc, s, n, (mbstate_t *)ps);
 }
 
-size_t bionic_mbsrtowcs(void *dst, const char **src, size_t len, void *ps)
+size_t borg_mbsrtowcs(void *dst, const char **src, size_t len, void *ps)
 {
     return mbsrtowcs((wchar_t *)dst, src, len, (mbstate_t *)ps);
 }
 
-int bionic_mbtowc(void *pwc, const char *s, size_t n)
+int borg_mbtowc(void *pwc, const char *s, size_t n)
 {
     return mbtowc((wchar_t *)pwc, s, n);
 }
 
-size_t bionic_wcrtomb(char *s, int wc, void *ps)
+size_t borg_wcrtomb(char *s, int wc, void *ps)
 {
     return wcrtomb(s, (wchar_t)wc, (mbstate_t *)ps);
 }
 
-size_t bionic_wcslen(const void *s)
+size_t borg_wcslen(const void *s)
 {
     return wcslen((const wchar_t *)s);
 }
 
-void *bionic_wmemchr(const void *s, int c, size_t n)
+void *borg_wmemchr(const void *s, int c, size_t n)
 {
     return (void *)wmemchr((const wchar_t *)s, (wchar_t)c, n);
 }
 
 /* locale stubs — WP8.1 has minimal locale support */
-void *bionic_newlocale(int category_mask, const char *locale, void *base)
+void *borg_newlocale(int category_mask, const char *locale, void *base)
 {
     (void)category_mask;
     (void)locale;
@@ -347,7 +347,7 @@ void *bionic_newlocale(int category_mask, const char *locale, void *base)
     return NULL;
 }
 
-void bionic_freelocale(void *loc)
+void borg_freelocale(void *loc)
 {
     (void)loc;
 }
@@ -357,7 +357,7 @@ void bionic_freelocale(void *loc)
  * ====================================================================== */
 
 /* sdallocx — jemalloc sized deallocation; just free */
-void bionic_sdallocx(void *ptr, size_t size, int flags)
+void borg_sdallocx(void *ptr, size_t size, int flags)
 {
     (void)size;
     (void)flags;
@@ -365,14 +365,14 @@ void bionic_sdallocx(void *ptr, size_t size, int flags)
 }
 
 /* getauxval — Linux aux vector; stub returns 0 */
-unsigned long bionic_getauxval(unsigned long type)
+unsigned long borg_getauxval(unsigned long type)
 {
     (void)type;
     return 0;
 }
 
 /* dl_iterate_phdr — enumerates loaded ELF objects; stub */
-int bionic_dl_iterate_phdr(void *callback, void *data)
+int borg_dl_iterate_phdr(void *callback, void *data)
 {
     (void)callback;
     (void)data;
@@ -380,24 +380,24 @@ int bionic_dl_iterate_phdr(void *callback, void *data)
 }
 
 /* android_set_abort_message — log the message before crash */
-void bionic_android_set_abort_message(const char *msg)
+void borg_android_set_abort_message(const char *msg)
 {
     if (msg)
         fprintf(stderr, "abort: %s\n", msg);
 }
 
-/* clock_nanosleep — forward to bionic_nanosleep, ignore clock/flags */
-int bionic_clock_nanosleep(bionic_clockid_t clk_id, int flags,
-                           const struct bionic_timespec *req,
-                           struct bionic_timespec *rem)
+/* clock_nanosleep — forward to borg_nanosleep, ignore clock/flags */
+int borg_clock_nanosleep(borg_clockid_t clk_id, int flags,
+                           const struct borg_timespec *req,
+                           struct borg_timespec *rem)
 {
     (void)clk_id;
     (void)flags;
-    return bionic_nanosleep(req, rem);
+    return borg_nanosleep(req, rem);
 }
 
 /* madvise — memory advice; no-op on Windows */
-int bionic_madvise(void *addr, size_t length, int advice)
+int borg_madvise(void *addr, size_t length, int advice)
 {
     (void)addr;
     (void)length;
@@ -406,7 +406,7 @@ int bionic_madvise(void *addr, size_t length, int advice)
 }
 
 /* sched_yield — yield the current thread's timeslice */
-int bionic_sched_yield(void)
+int borg_sched_yield(void)
 {
 #ifdef _WIN32
     SwitchToThread();
@@ -415,7 +415,7 @@ int bionic_sched_yield(void)
 }
 
 /* __cxa_thread_atexit_impl — thread-local destructor registration; stub */
-int bionic___cxa_thread_atexit_impl(void (*dtor)(void *), void *obj, void *dso)
+int borg___cxa_thread_atexit_impl(void (*dtor)(void *), void *obj, void *dso)
 {
     (void)dtor;
     (void)obj;
@@ -424,25 +424,25 @@ int bionic___cxa_thread_atexit_impl(void (*dtor)(void *), void *obj, void *dso)
 }
 
 /* syslog stubs — no syslog on WP8.1 */
-void bionic_openlog(const char *ident, int option, int facility)
+void borg_openlog(const char *ident, int option, int facility)
 {
     (void)ident;
     (void)option;
     (void)facility;
 }
 
-void bionic_closelog(void)
+void borg_closelog(void)
 {
 }
 
-void bionic_syslog(int priority, const char *fmt, ...)
+void borg_syslog(int priority, const char *fmt, ...)
 {
     (void)priority;
     (void)fmt;
 }
 
 /* vasprintf — allocating sprintf */
-int bionic_vasprintf(char **strp, const char *fmt, va_list ap)
+int borg_vasprintf(char **strp, const char *fmt, va_list ap)
 {
     int len;
     char *buf;
@@ -462,10 +462,10 @@ int bionic_vasprintf(char **strp, const char *fmt, va_list ap)
     return len;
 }
 
-/* perror — print error message using bionic errno */
-void bionic_perror(const char *s)
+/* perror — print error message using borg errno */
+void borg_perror(const char *s)
 {
-    int err = *bionic___errno();
+    int err = *borg___errno();
     if (s && *s)
         fprintf(stderr, "%s: %s\n", s, strerror(err));
     else
@@ -473,38 +473,38 @@ void bionic_perror(const char *s)
 }
 
 /* strerror_r — thread-safe strerror */
-int bionic_strerror_r(int errnum, char *buf, size_t buflen)
+int borg_strerror_r(int errnum, char *buf, size_t buflen)
 {
     snprintf(buf, buflen, "%s", strerror(errnum));
     return 0;
 }
 
 /* vfprintf / vsscanf — CRT forwards */
-int bionic_vfprintf(FILE *stream, const char *fmt, va_list ap)
+int borg_vfprintf(FILE *stream, const char *fmt, va_list ap)
 {
     return vfprintf(stream, fmt, ap);
 }
 
-int bionic_vsscanf(const char *str, const char *fmt, va_list ap)
+int borg_vsscanf(const char *str, const char *fmt, va_list ap)
 {
     return vsscanf(str, fmt, ap);
 }
 
 /* strtof — CRT forward */
-float bionic_strtof(const char *nptr, char **endptr)
+float borg_strtof(const char *nptr, char **endptr)
 {
     return strtof(nptr, endptr);
 }
 
 /* getpriority / setpriority — stubs */
-int bionic_getpriority(int which, int who)
+int borg_getpriority(int which, int who)
 {
     (void)which;
     (void)who;
     return 0;
 }
 
-int bionic_setpriority(int which, int who, int prio)
+int borg_setpriority(int which, int who, int prio)
 {
     (void)which;
     (void)who;
@@ -513,7 +513,7 @@ int bionic_setpriority(int which, int who, int prio)
 }
 
 /* getrusage — stub returning zeroed struct */
-int bionic_getrusage(int who, void *usage)
+int borg_getrusage(int who, void *usage)
 {
     (void)who;
     /* struct rusage on 32-bit ARM is 2 timevals + 14 longs = 72 bytes.
@@ -523,13 +523,13 @@ int bionic_getrusage(int who, void *usage)
     return 0;
 }
 
-/* fstatat — forward to bionic_stat, ignore dirfd/flags */
-int bionic_fstatat(int dirfd, const char *pathname,
-                   struct bionic_stat *buf, int flags)
+/* fstatat — forward to borg_stat, ignore dirfd/flags */
+int borg_fstatat(int dirfd, const char *pathname,
+                   struct borg_stat *buf, int flags)
 {
     (void)dirfd;
     (void)flags;
-    return bionic_stat(pathname, buf);
+    return borg_stat(pathname, buf);
 }
 
 

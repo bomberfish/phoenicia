@@ -2,7 +2,7 @@
 #include "App.xaml.h"
 #include "MainPage.xaml.h"
 #include "../bridge/bridge.h"
-#include "../shim/bionic_loader.h"
+#include "../borg/borg_loader.h"
 #include "../host/host_registry.h"
 
 using namespace Phoenicia;
@@ -46,8 +46,8 @@ void App::OnLaunched(LaunchActivatedEventArgs^ e)
                 phoenix_bridge_init();
 
                 /* Load the .so from app package */
-                bionic_loader_init();
-                bionic_load_library("Assets\\libdiscord.so");
+                borg_loader_init();
+                borg_load_library("Assets\\libdiscord.so");
             }));
 }
 

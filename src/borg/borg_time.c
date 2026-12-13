@@ -1,10 +1,10 @@
 #include "msvc_compat.h"
 /*
- * bionic_time.c — Bionic clock/time -> Windows shim.
+ * borg_time.c — Bionic clock/time -> Windows shim.
  * Maps clock_gettime, nanosleep, etc. to Win32 APIs.
  */
 
-#include "bionic_time.h"
+#include "borg_time.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -34,7 +34,7 @@ static void ensure_perf_freq(void)
 }
 #endif
 
-int bionic_clock_gettime(bionic_clockid_t clk_id, struct bionic_timespec *tp)
+int borg_clock_gettime(borg_clockid_t clk_id, struct borg_timespec *tp)
 {
     if (!tp) { errno = 22; return -1; }
 
@@ -64,7 +64,7 @@ int bionic_clock_gettime(bionic_clockid_t clk_id, struct bionic_timespec *tp)
     return 0;
 }
 
-int bionic_clock_getres(bionic_clockid_t clk_id, struct bionic_timespec *res)
+int borg_clock_getres(borg_clockid_t clk_id, struct borg_timespec *res)
 {
     if (!res) { errno = 22; return -1; }
 
@@ -84,7 +84,7 @@ int bionic_clock_getres(bionic_clockid_t clk_id, struct bionic_timespec *res)
     return 0;
 }
 
-int bionic_gettimeofday(struct bionic_timeval *tv, void *tz)
+int borg_gettimeofday(struct borg_timeval *tv, void *tz)
 {
     if (!tv) { errno = 22; return -1; }
 
@@ -103,16 +103,16 @@ int bionic_gettimeofday(struct bionic_timeval *tv, void *tz)
     return 0;
 }
 
-bionic_time_t bionic_time(bionic_time_t *tloc)
+borg_time_t borg_time(borg_time_t *tloc)
 {
-    struct bionic_timespec ts;
-    bionic_clock_gettime(0, &ts);
+    struct borg_timespec ts;
+    borg_clock_gettime(0, &ts);
     if (tloc) *tloc = ts.tv_sec;
     return ts.tv_sec;
 }
 
-int bionic_nanosleep(const struct bionic_timespec *req,
-                     struct bionic_timespec *rem)
+int borg_nanosleep(const struct borg_timespec *req,
+                     struct borg_timespec *rem)
 {
     if (!req) { errno = 22; return -1; }
 
@@ -127,15 +127,15 @@ int bionic_nanosleep(const struct bionic_timespec *req,
     return 0;
 }
 
-int bionic_usleep(unsigned int usec)
+int borg_usleep(unsigned int usec)
 {
-    struct bionic_timespec ts;
+    struct borg_timespec ts;
     ts.tv_sec = usec / 1000000;
     ts.tv_nsec = (usec % 1000000) * 1000;
-    return bionic_nanosleep(&ts, NULL);
+    return borg_nanosleep(&ts, NULL);
 }
 
-unsigned int bionic_sleep(unsigned int seconds)
+unsigned int borg_sleep(unsigned int seconds)
 {
 #ifdef _WIN32
     Sleep(seconds * 1000);
@@ -145,15 +145,15 @@ unsigned int bionic_sleep(unsigned int seconds)
     return 0;
 }
 
-static struct bionic_tm s_tm_buf;
+static struct borg_tm s_tm_buf;
 
-struct bionic_tm *bionic_gmtime(const bionic_time_t *timep)
+struct borg_tm *borg_gmtime(const borg_time_t *timep)
 {
-    return bionic_gmtime_r(timep, &s_tm_buf);
+    return borg_gmtime_r(timep, &s_tm_buf);
 }
 
-struct bionic_tm *bionic_gmtime_r(const bionic_time_t *timep,
-                                  struct bionic_tm *result)
+struct borg_tm *borg_gmtime_r(const borg_time_t *timep,
+                                  struct borg_tm *result)
 {
 #ifdef _WIN32
     time_t t = (time_t)*timep;
@@ -178,14 +178,14 @@ struct bionic_tm *bionic_gmtime_r(const bionic_time_t *timep,
     return result;
 }
 
-struct bionic_tm *bionic_localtime(const bionic_time_t *timep)
+struct borg_tm *borg_localtime(const borg_time_t *timep)
 {
-    static struct bionic_tm s_local_buf;
-    return bionic_localtime_r(timep, &s_local_buf);
+    static struct borg_tm s_local_buf;
+    return borg_localtime_r(timep, &s_local_buf);
 }
 
-struct bionic_tm *bionic_localtime_r(const bionic_time_t *timep,
-                                     struct bionic_tm *result)
+struct borg_tm *borg_localtime_r(const borg_time_t *timep,
+                                     struct borg_tm *result)
 {
 #ifdef _WIN32
     time_t t = (time_t)*timep;
@@ -210,7 +210,7 @@ struct bionic_tm *bionic_localtime_r(const bionic_time_t *timep,
     return result;
 }
 
-bionic_time_t bionic_mktime(struct bionic_tm *tm)
+borg_time_t borg_mktime(struct borg_tm *tm)
 {
 #ifdef _WIN32
     struct tm tmp;
@@ -222,14 +222,14 @@ bionic_time_t bionic_mktime(struct bionic_tm *tm)
     tmp.tm_mon = tm->tm_mon;
     tmp.tm_year = tm->tm_year;
     tmp.tm_isdst = tm->tm_isdst;
-    return (bionic_time_t)mktime(&tmp);
+    return (borg_time_t)mktime(&tmp);
 #else
-    return (bionic_time_t)mktime((struct tm *)tm);
+    return (borg_time_t)mktime((struct tm *)tm);
 #endif
 }
 
-size_t bionic_strftime(char *s, size_t max, const char *format,
-                       const struct bionic_tm *tm)
+size_t borg_strftime(char *s, size_t max, const char *format,
+                       const struct borg_tm *tm)
 {
     struct tm tmp;
     memset(&tmp, 0, sizeof(tmp));
@@ -245,14 +245,14 @@ size_t bionic_strftime(char *s, size_t max, const char *format,
     return strftime(s, max, format, &tmp);
 }
 
-size_t bionic_strftime_l(char *s, size_t max, const char *format,
-                         const struct bionic_tm *tm, void *locale)
+size_t borg_strftime_l(char *s, size_t max, const char *format,
+                         const struct borg_tm *tm, void *locale)
 {
     (void)locale;
-    return bionic_strftime(s, max, format, tm);
+    return borg_strftime(s, max, format, tm);
 }
 
-void bionic_time_init(void)
+void borg_time_init(void)
 {
 #ifdef _WIN32
     ensure_perf_freq();

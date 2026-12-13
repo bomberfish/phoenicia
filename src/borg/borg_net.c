@@ -1,10 +1,10 @@
 #include "msvc_compat.h"
 /*
- * bionic_net.c — Bionic socket API -> Winsock2 shim.
+ * borg_net.c — Bionic socket API -> Winsock2 shim.
  * Maps Linux socket fds to Winsock SOCKET handles via a translation table.
  */
 
-#include "bionic_net.h"
+#include "borg_net.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -82,7 +82,7 @@ static void set_errno_from_wsa(void)
 #endif
 }
 
-int bionic_socket(int domain, int type, int protocol)
+int borg_socket(int domain, int type, int protocol)
 {
     int slot;
     int real_type;
@@ -116,8 +116,8 @@ int bionic_socket(int domain, int type, int protocol)
     return SOCK_BASE_FD + slot;
 }
 
-int bionic_connect(int sockfd, const struct bionic_sockaddr *addr,
-                   bionic_socklen_t addrlen)
+int borg_connect(int sockfd, const struct borg_sockaddr *addr,
+                   borg_socklen_t addrlen)
 {
     sock_slot_t *s = get_slot(sockfd);
     int ret;
@@ -129,8 +129,8 @@ int bionic_connect(int sockfd, const struct bionic_sockaddr *addr,
     return ret;
 }
 
-int bionic_bind(int sockfd, const struct bionic_sockaddr *addr,
-                bionic_socklen_t addrlen)
+int borg_bind(int sockfd, const struct borg_sockaddr *addr,
+                borg_socklen_t addrlen)
 {
     sock_slot_t *s = get_slot(sockfd);
     int ret;
@@ -142,7 +142,7 @@ int bionic_bind(int sockfd, const struct bionic_sockaddr *addr,
     return ret;
 }
 
-int bionic_listen(int sockfd, int backlog)
+int borg_listen(int sockfd, int backlog)
 {
     sock_slot_t *s = get_slot(sockfd);
     int ret;
@@ -154,8 +154,8 @@ int bionic_listen(int sockfd, int backlog)
     return ret;
 }
 
-int bionic_accept(int sockfd, struct bionic_sockaddr *addr,
-                  bionic_socklen_t *addrlen)
+int borg_accept(int sockfd, struct borg_sockaddr *addr,
+                  borg_socklen_t *addrlen)
 {
     sock_slot_t *s = get_slot(sockfd);
     int slot, ret;
@@ -187,7 +187,7 @@ int bionic_accept(int sockfd, struct bionic_sockaddr *addr,
     return SOCK_BASE_FD + slot;
 }
 
-int bionic_send(int sockfd, const void *buf, size_t len, int flags)
+int borg_send(int sockfd, const void *buf, size_t len, int flags)
 {
     sock_slot_t *s = get_slot(sockfd);
     int ret;
@@ -199,7 +199,7 @@ int bionic_send(int sockfd, const void *buf, size_t len, int flags)
     return ret;
 }
 
-int bionic_recv(int sockfd, void *buf, size_t len, int flags)
+int borg_recv(int sockfd, void *buf, size_t len, int flags)
 {
     sock_slot_t *s = get_slot(sockfd);
     int ret;
@@ -211,8 +211,8 @@ int bionic_recv(int sockfd, void *buf, size_t len, int flags)
     return ret;
 }
 
-int bionic_sendto(int sockfd, const void *buf, size_t len, int flags,
-                  const struct bionic_sockaddr *dest, bionic_socklen_t addrlen)
+int borg_sendto(int sockfd, const void *buf, size_t len, int flags,
+                  const struct borg_sockaddr *dest, borg_socklen_t addrlen)
 {
     sock_slot_t *s = get_slot(sockfd);
     int ret;
@@ -225,8 +225,8 @@ int bionic_sendto(int sockfd, const void *buf, size_t len, int flags,
     return ret;
 }
 
-int bionic_recvfrom(int sockfd, void *buf, size_t len, int flags,
-                    struct bionic_sockaddr *src, bionic_socklen_t *addrlen)
+int borg_recvfrom(int sockfd, void *buf, size_t len, int flags,
+                    struct borg_sockaddr *src, borg_socklen_t *addrlen)
 {
     sock_slot_t *s = get_slot(sockfd);
     int ret;
@@ -239,7 +239,7 @@ int bionic_recvfrom(int sockfd, void *buf, size_t len, int flags,
     return ret;
 }
 
-int bionic_shutdown(int sockfd, int how)
+int borg_shutdown(int sockfd, int how)
 {
     sock_slot_t *s = get_slot(sockfd);
     int ret;
@@ -251,8 +251,8 @@ int bionic_shutdown(int sockfd, int how)
     return ret;
 }
 
-int bionic_setsockopt(int sockfd, int level, int optname,
-                      const void *optval, bionic_socklen_t optlen)
+int borg_setsockopt(int sockfd, int level, int optname,
+                      const void *optval, borg_socklen_t optlen)
 {
     sock_slot_t *s = get_slot(sockfd);
     int ret;
@@ -264,8 +264,8 @@ int bionic_setsockopt(int sockfd, int level, int optname,
     return ret;
 }
 
-int bionic_getsockopt(int sockfd, int level, int optname,
-                      void *optval, bionic_socklen_t *optlen)
+int borg_getsockopt(int sockfd, int level, int optname,
+                      void *optval, borg_socklen_t *optlen)
 {
     sock_slot_t *s = get_slot(sockfd);
     int ret;
@@ -277,8 +277,8 @@ int bionic_getsockopt(int sockfd, int level, int optname,
     return ret;
 }
 
-int bionic_getsockname(int sockfd, struct bionic_sockaddr *addr,
-                       bionic_socklen_t *addrlen)
+int borg_getsockname(int sockfd, struct borg_sockaddr *addr,
+                       borg_socklen_t *addrlen)
 {
     sock_slot_t *s = get_slot(sockfd);
     int ret;
@@ -290,8 +290,8 @@ int bionic_getsockname(int sockfd, struct bionic_sockaddr *addr,
     return ret;
 }
 
-int bionic_getpeername(int sockfd, struct bionic_sockaddr *addr,
-                       bionic_socklen_t *addrlen)
+int borg_getpeername(int sockfd, struct borg_sockaddr *addr,
+                       borg_socklen_t *addrlen)
 {
     sock_slot_t *s = get_slot(sockfd);
     int ret;
@@ -303,7 +303,7 @@ int bionic_getpeername(int sockfd, struct bionic_sockaddr *addr,
     return ret;
 }
 
-int bionic_close_socket(int sockfd)
+int borg_close_socket(int sockfd)
 {
     sock_slot_t *s = get_slot(sockfd);
     int ret = 0;
@@ -318,9 +318,9 @@ int bionic_close_socket(int sockfd)
     return ret;
 }
 
-int bionic_getaddrinfo(const char *node, const char *service,
-                       const struct bionic_addrinfo *hints,
-                       struct bionic_addrinfo **res)
+int borg_getaddrinfo(const char *node, const char *service,
+                       const struct borg_addrinfo *hints,
+                       struct borg_addrinfo **res)
 {
     ensure_wsa();
     return getaddrinfo(node, service,
@@ -328,12 +328,12 @@ int bionic_getaddrinfo(const char *node, const char *service,
                        (struct addrinfo **)res);
 }
 
-void bionic_freeaddrinfo(struct bionic_addrinfo *res)
+void borg_freeaddrinfo(struct borg_addrinfo *res)
 {
     freeaddrinfo((struct addrinfo *)res);
 }
 
-const char *bionic_gai_strerror(int errcode)
+const char *borg_gai_strerror(int errcode)
 {
 #ifdef _WIN32
     static char buf[128];
@@ -344,7 +344,7 @@ const char *bionic_gai_strerror(int errcode)
 #endif
 }
 
-int bionic_poll(struct bionic_pollfd *fds, int nfds, int timeout)
+int borg_poll(struct borg_pollfd *fds, int nfds, int timeout)
 {
 #ifdef _WIN32
     WSAPOLLFD *wfds;
@@ -372,7 +372,7 @@ int bionic_poll(struct bionic_pollfd *fds, int nfds, int timeout)
  * Byte-order functions
  * ====================================================================== */
 
-uint32_t bionic_htonl(uint32_t hostlong)
+uint32_t borg_htonl(uint32_t hostlong)
 {
 #ifdef _WIN32
     return htonl(hostlong);
@@ -381,7 +381,7 @@ uint32_t bionic_htonl(uint32_t hostlong)
 #endif
 }
 
-uint16_t bionic_htons(uint16_t hostshort)
+uint16_t borg_htons(uint16_t hostshort)
 {
 #ifdef _WIN32
     return htons(hostshort);
@@ -390,7 +390,7 @@ uint16_t bionic_htons(uint16_t hostshort)
 #endif
 }
 
-uint32_t bionic_ntohl(uint32_t netlong)
+uint32_t borg_ntohl(uint32_t netlong)
 {
 #ifdef _WIN32
     return ntohl(netlong);
@@ -399,7 +399,7 @@ uint32_t bionic_ntohl(uint32_t netlong)
 #endif
 }
 
-uint16_t bionic_ntohs(uint16_t netshort)
+uint16_t borg_ntohs(uint16_t netshort)
 {
 #ifdef _WIN32
     return ntohs(netshort);
@@ -412,7 +412,7 @@ uint16_t bionic_ntohs(uint16_t netshort)
  * Address conversion
  * ====================================================================== */
 
-int bionic_inet_pton(int af, const char *src, void *dst)
+int borg_inet_pton(int af, const char *src, void *dst)
 {
 #ifdef _WIN32
     if (af == AF_INET) {
@@ -449,7 +449,7 @@ int bionic_inet_pton(int af, const char *src, void *dst)
 #endif
 }
 
-const char *bionic_inet_ntop(int af, const void *src, char *dst, bionic_socklen_t size)
+const char *borg_inet_ntop(int af, const void *src, char *dst, borg_socklen_t size)
 {
 #ifdef _WIN32
     if (af == AF_INET) {
@@ -483,19 +483,19 @@ const char *bionic_inet_ntop(int af, const void *src, char *dst, bionic_socklen_
  * gethostbyname (stub — real resolution done by host networking module)
  * ====================================================================== */
 
-struct bionic_hostent *bionic_gethostbyname(const char *name)
+struct borg_hostent *borg_gethostbyname(const char *name)
 {
     (void)name;
     return NULL;
 }
 
-void bionic_net_init(void)
+void borg_net_init(void)
 {
     ensure_wsa();
     memset(s_sockets, 0, sizeof(s_sockets));
 }
 
-void bionic_net_shutdown(void)
+void borg_net_shutdown(void)
 {
     int i;
     for (i = 0; i < MAX_SOCKETS; i++) {

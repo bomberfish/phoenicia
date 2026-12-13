@@ -26,7 +26,7 @@
 
 #include "mock_guest.h"
 #include "text_tui.h"
-#include "bionic_symbols.h"
+#include "borg_symbols.h"
 
 #include <stdio.h>
 #include <stdarg.h>
@@ -243,7 +243,7 @@ static void autotest_step(unsigned tick)
 void host_log(const char *msg);
 
 /* Stall detector: if the tick loop stops advancing, say where the host
-   thread is (see elf_log_thread_sample in bionic_loader.c). */
+   thread is (see elf_log_thread_sample in borg_loader.c). */
 static volatile LONG g_tick_count;
 static HANDLE g_host_thread_dup;
 
@@ -573,10 +573,10 @@ int phoenix_host_main(const char *so_path)
 
     host_log("[host] --- Phoenix host starting ---");
 
-    /* Initialize the bionic shim (locks, fd table, symbol tables, ELF loader) */
-    host_log("[host] calling bionic_shim_init");
-    bionic_shim_init();
-    host_log("[host] bionic_shim_init OK");
+    /* Initialize the borg shim (locks, fd table, symbol tables, ELF loader) */
+    host_log("[host] calling borg_shim_init");
+    borg_shim_init();
+    host_log("[host] borg_shim_init OK");
 
     fprintf(stderr, "[host] --- Phoenix host starting ---\n");
     if (mock_mode)

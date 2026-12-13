@@ -35,7 +35,7 @@ Phoenicia loads Discord's native ARM shared libraries (extracted from the Androi
  +---------------+            +------------------+
         |
  +----- v -----------------------------------------+
- |  Bionic shim (WP8.1 only)                       |
+ |  borg, the Bionic shim (WP8.1 only)             |
  |  - ELF loader for ARM32 (APS2 packed relocs)     |
  |  - ARM-state recovery (interrupt-time A32->T32)  |
  |  - libc, pthread, IO, net, time, futex           |
@@ -101,9 +101,9 @@ The guest owns the entire login state machine. The host does not inject tokens o
 - **Azimuth** (`src/renderer/azimuth.cpp`), the XAML renderer: C++/CX, walks the binary-ops view tree and creates WP8.1 XAML controls. Hooks TextBox changes to `host_input_text_change()` and taps to `host_press()`. Maps view kinds (text, input, scroll, stack, navigator, image) to XAML equivalents.
 - **Text TUI** (`src/renderer/text_tui.c`): Dumps the view tree to the terminal for development and debugging.
 
-### Bionic shim
+### borg (the Bionic shim)
 
-On WP8.1, the ARM `.so` files can't use Android's Bionic libc. The shim layer (`src/shim/`) provides:
+On WP8.1, the ARM `.so` files can't use Android's Bionic libc. The shim layer, borg (`src/borg/`), provides:
 
 - **ELF loader**: Loads ARM32 ELF binaries, handles all relocation types including APS2 packed relocations (SLEB128-encoded, 231,230+ entries in libapp.so alone)
 - **ARM-state recovery**: WP8.1 only supports Thumb-2 execution; the kernel faults on any interrupt or page fault taken while the CPU is in ARM (A32) mode. The vectored exception handler catches these, translates the single interrupted ARM instruction to its Thumb-2 equivalent, executes it, and resumes at the next ARM instruction. ARM code runs natively ~99% of the time; only interrupted instructions are emulated. The translator covers the full A32 instruction set including NEON, verified against all 81,672 distinct ARM instructions in libapp.so
@@ -156,7 +156,7 @@ src/
   bridge/       Wire codec, JNI shim, frame dispatch, module registration
   host/         Host modules, guest runtime loader, event queue
   renderer/     View tree, Azimuth (XAML renderer), text TUI
-  shim/         Bionic ELF loader, symbol shims, ARM-state recovery (WP8.1 only)
+  borg/         borg: the Bionic ELF loader, symbol shims, ARM-state recovery (WP8.1 only)
   platform/     Dev-build backends (curl WebSocket)
   test/         Mock guest for testing without the real .so
   app/          WP8.1 XAML app shell (App.xaml, Package.appxmanifest)
