@@ -4238,6 +4238,38 @@ static void keyboard_watch(void)
     }
 }
 
+/* How much memory the app holds, against what the phone allows it: a line
+   every half minute, and at once when it is within a tenth of the limit.
+   An app over its limit is closed by the system without a word, which in
+   the log looks like a launch that follows no suspend and no crash. */
+static void memory_watch(void)
+{
+    static bool watching = false;
+    if (watching) return;
+    watching = true;
+    auto timer = ref new DispatcherTimer();
+    Windows::Foundation::TimeSpan ts;
+    ts.Duration = 50000000;     /* 5 s */
+    timer->Interval = ts;
+    timer->Tick += ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
+        static int ticks = 0;
+        try {
+            unsigned long long used = Windows::System::MemoryManager::AppMemoryUsage;
+            unsigned long long limit = Windows::System::MemoryManager::AppMemoryUsageLimit;
+            bool near_limit = limit > 0 && used > limit - limit / 10;
+            if (ticks++ % 6 != 0 && !near_limit) return;
+            char lb[160];
+            _snprintf(lb, sizeof(lb), "[mem] app %u MB of %u MB allowed, %u elements%s",
+                      (unsigned)(used >> 20), (unsigned)(limit >> 20), (unsigned)s_nodes.size(),
+                      near_limit ? " (NEAR THE LIMIT)" : "");
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+        } catch (...) {
+        }
+    });
+    timer->Start();
+}
+
 /* ---- Public API ---- */
 
 extern "C" void azimuth_init(void *root_panel)
@@ -4245,6 +4277,7 @@ extern "C" void azimuth_init(void *root_panel)
     s_root_panel = reinterpret_cast<Panel^>(root_panel);
     keyboard_watch();
     root_listen();
+    memory_watch();
     s_nodes.clear();
     s_by_element.clear();
     s_more.clear();

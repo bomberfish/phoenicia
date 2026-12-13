@@ -1298,6 +1298,45 @@ static const char *path_basename(const char *path)
     return r ? r + 1 : path;
 }
 
+#ifdef _WIN32
+/* "name.dll+offset" for an address in the code of a loaded Windows module;
+   0 if it is not one.  (Return addresses are odd on Thumb: the caller
+   passes them as they are.) */
+typedef DWORD (WINAPI *pfn_GetModuleFileNameW)(HMODULE, LPWSTR, DWORD);
+static int win_describe_addr(uintptr_t addr, char *buf, size_t bufsz)
+{
+    static pfn_GetModuleFileNameW s_name;
+    static int s_looked;
+    MEMORY_BASIC_INFORMATION mbi;
+    WCHAR path[260];
+    char name[80];
+    const WCHAR *base;
+    DWORD n = 0, i;
+    if (!VirtualQuery((void *)(addr & ~(uintptr_t)1), &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT || mbi.Type != 0x1000000 /* MEM_IMAGE */) return 0;
+    /* any of the four executable protections (two of their names are not
+       in the phone's headers): 0x10, 0x20, 0x40, 0x80 */
+    if (!(mbi.Protect & 0xF0))
+        return 0;
+    if (!s_looked) {
+        HMODULE k = GetModuleHandleW(L"kernelbase.dll");
+        s_looked = 1;
+        if (k) s_name = (pfn_GetModuleFileNameW)GetProcAddress(k, "GetModuleFileNameW");
+    }
+    if (s_name) n = s_name((HMODULE)mbi.AllocationBase, path, 259);
+    path[n < 259 ? n : 259] = 0;
+    base = path;
+    for (i = 0; i < n; i++)
+        if (path[i] == L'\\' || path[i] == L'/') base = path + i + 1;
+    for (i = 0; base[i] && i < sizeof(name) - 1; i++)
+        name[i] = base[i] < 128 ? (char)base[i] : '?';
+    name[i] = 0;
+    snprintf(buf, bufsz, "%s+0x%x", name[0] ? name : "(module)",
+             (unsigned)(addr - (uintptr_t)mbi.AllocationBase));
+    return 1;
+}
+#endif
+
 int elf_describe_addr(uintptr_t addr, char *buf, size_t bufsz)
 {
     int i;
@@ -1617,13 +1656,27 @@ static LONG CALLBACK elf_vectored_handler(EXCEPTION_POINTERS *ep)
         host_log(lb);
     }
 
-    /* Poor man's backtrace: stack words that point into guest code. */
+    /* A fault outside the guest is in a Windows module: the app's own exe
+       or a system DLL (the XAML framework, say).  Which one, and how far
+       into it, is what tells them apart afterwards. */
+    if (win_describe_addr((uintptr_t)c->Pc, d1, sizeof(d1))) {
+        snprintf(lb, sizeof(lb), "[crash] pc is in %s", d1);
+        host_log(lb);
+    }
+    if (win_describe_addr((uintptr_t)c->Lr, d1, sizeof(d1))) {
+        snprintf(lb, sizeof(lb), "[crash] lr is in %s", d1);
+        host_log(lb);
+    }
+
+    /* Poor man's backtrace: stack words that point into guest code, or
+       into the code of a Windows module. */
     sp = (uint32_t*)(uintptr_t)(c->Sp & ~3u);
     found = 0;
     if (VirtualQuery(sp, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT) {
         uint32_t *end = (uint32_t*)((uint8_t*)mbi.BaseAddress + mbi.RegionSize);
-        for (i = 0; i < 512 && sp + i < end && found < 24; i++) {
-            if (elf_describe_addr((uintptr_t)sp[i], d1, sizeof(d1))) {
+        for (i = 0; i < 1024 && sp + i < end && found < 40; i++) {
+            if (elf_describe_addr((uintptr_t)sp[i], d1, sizeof(d1)) ||
+                ((sp[i] & 1) && win_describe_addr((uintptr_t)sp[i], d1, sizeof(d1)))) {
                 snprintf(lb, sizeof(lb), "[crash]   stack[sp+0x%03x] = %08x  %s",
                          i * 4, (unsigned)sp[i], d1);
                 host_log(lb);
