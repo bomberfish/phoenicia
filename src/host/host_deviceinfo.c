@@ -248,11 +248,22 @@ static jobject handle_constants(JNIEnv *env, const FrameHdr *hdr)
        store: with it the guest asks for its data files by name (Data.read
        in host_stubs.c), without it it does not ask and shows times in UTC. */
     {
+        /* "Voice" (and that the host feeds the microphone's level while a
+           voice message is recorded) is said when the media engine is in
+           use (host_voice.c).  Without it the guest takes the host to have
+           no voice at all: the button that joins a voice channel is
+           pressed and nothing follows, not even a line in the log. */
+        extern int host_voice_usable(void);
         int with_data = apk_assets_has_data("tzdb.bin");
+        int with_voice = host_voice_usable();
         f_key(&f, 565);                                 /* capabilities */
         ww_u8(&f.w, 7);
-        ww_i32(&f.w, (int32_t)NUM_CAPS + (with_data ? 1 : 0));
+        ww_i32(&f.w, (int32_t)NUM_CAPS + (with_data ? 1 : 0) + (with_voice ? 2 : 0));
         if (with_data) ww_string_c(&f.w, "Data");
+        if (with_voice) {
+            ww_string_c(&f.w, "Voice");
+            ww_string_c(&f.w, "VoiceLevelFeed");
+        }
         for (i = 0; i < NUM_CAPS; i++)
             ww_string_c(&f.w, g_capabilities[i]);
         host_log(with_data ? "[deviceinfo] time zone rules are in the store: the guest may ask for its data files"

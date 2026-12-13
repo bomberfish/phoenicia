@@ -341,6 +341,12 @@ const char *host_voice_engine_op(const char *op)
     return text_of(env, call(env, media_class(env), h, (*env)->NewStringUTF(env, op)));
 }
 
+/* The engine's functions are there and the switch is on. */
+int host_voice_usable(void)
+{
+    return V.usable;
+}
+
 void *host_voice_native(const char *name)
 {
     return V.usable ? native(name) : NULL;
@@ -663,6 +669,12 @@ static jobject voice_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 
     /* off, or no engine in this library: nothing is answered, as before */
     if (!V.usable) return NULL;
+
+    {
+        char lb[80];
+        snprintf(lb, sizeof(lb), "[voice] call %u (%u bytes of arguments)", (unsigned)hdr->method, (unsigned)hdr->args_len);
+        host_log(lb);
+    }
 
     /* the guest is up and using the module: the engine's turn */
     {
