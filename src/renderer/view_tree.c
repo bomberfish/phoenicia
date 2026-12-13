@@ -20,21 +20,20 @@
 #include <string.h>
 #include <stdio.h>
 
-/* Hash table size — must be power of 2 */
-#define HT_SIZE 8192
-#define HT_MASK (HT_SIZE - 1)
-
-/* Slot states */
-#define SLOT_EMPTY    0
-#define SLOT_OCCUPIED 1
-#define SLOT_DELETED  2
-
+/* The nodes, by id: open addressing with linear probing over pointers to
+ * the nodes, so a node keeps its address for as long as it lives.  A
+ * removal shifts the entries behind it back instead of leaving a
+ * tombstone: ids come and go by the thousand as screens and rows are made
+ * and dropped, and with tombstones every slot was soon one, a lookup that
+ * missed walked the whole table and so did every insert.  The table
+ * doubles when it is half full. */
 typedef struct {
-    uint8_t   state;
     ViewNode  node;
 } HtSlot;
 
-static HtSlot  *s_slots;
+static HtSlot **s_tab;
+static uint32_t s_cap;             /* a power of two, or 0 */
+static uint32_t s_used;
 static int32_t  s_root;
 static int32_t  s_focused;
 static int       s_node_count;
@@ -81,20 +80,18 @@ static uint32_t hash_id(int32_t id)
     h ^= h >> 16;
     h *= 0x45d9f3b;
     h ^= h >> 16;
-    return h & HT_MASK;
+    return h;
 }
 
 static HtSlot *ht_find(int32_t id)
 {
-    uint32_t idx = hash_id(id);
-    uint32_t i;
-    for (i = 0; i < HT_SIZE; i++) {
-        HtSlot *s = &s_slots[(idx + i) & HT_MASK];
-        if (s->state == SLOT_EMPTY)
-            return NULL;
-        if (s->state == SLOT_OCCUPIED && s->node.id == id)
-            return s;
-    }
+    uint32_t mask, i;
+    if (!s_tab)
+        return NULL;
+    mask = s_cap - 1;
+    for (i = hash_id(id) & mask; s_tab[i]; i = (i + 1) & mask)
+        if (s_tab[i]->node.id == id)
+            return s_tab[i];
     return NULL;
 }
 
@@ -144,48 +141,200 @@ static void node_free(ViewNode *n)
     n->motion = NULL;
     n->motion_rev = 0;
     n->motion_dirty = 0;
+    /* "touched" stays: a node that is in the list is not put there twice */
 }
 
+static int ht_grow(void)
+{
+    uint32_t cap = s_cap ? s_cap * 2 : 2048, mask = cap - 1, i;
+    HtSlot **tab = (HtSlot **)calloc(cap, sizeof(HtSlot *));
+    if (!tab)
+        return -1;
+    for (i = 0; i < s_cap; i++) {
+        uint32_t j;
+        if (!s_tab[i])
+            continue;
+        for (j = hash_id(s_tab[i]->node.id) & mask; tab[j]; j = (j + 1) & mask)
+            ;
+        tab[j] = s_tab[i];
+    }
+    free(s_tab);
+    s_tab = tab;
+    s_cap = cap;
+    return 0;
+}
+
+/* The node for id, emptied if there was one already. */
 static HtSlot *ht_insert(int32_t id)
 {
-    uint32_t idx = hash_id(id);
-    uint32_t i;
-    HtSlot *first_deleted = NULL;
-    for (i = 0; i < HT_SIZE; i++) {
-        HtSlot *s = &s_slots[(idx + i) & HT_MASK];
-        if (s->state == SLOT_OCCUPIED && s->node.id == id) {
-            node_free(&s->node);
-            return s;
-        }
-        if (s->state == SLOT_DELETED && !first_deleted)
-            first_deleted = s;
-        if (s->state == SLOT_EMPTY) {
-            HtSlot *target = first_deleted ? first_deleted : s;
-            memset(&target->node, 0, sizeof(target->node));
-            target->state = SLOT_OCCUPIED;
-            target->node.id = id;
-            s_node_count++;
-            return target;
-        }
+    HtSlot *s = ht_find(id);
+    uint32_t mask, i;
+    if (s) {
+        node_free(&s->node);
+        return s;
     }
-    if (first_deleted) {
-        memset(&first_deleted->node, 0, sizeof(first_deleted->node));
-        first_deleted->state = SLOT_OCCUPIED;
-        first_deleted->node.id = id;
-        s_node_count++;
-        return first_deleted;
-    }
-    return NULL;
+    if ((s_used + 1) * 2 > s_cap && ht_grow() != 0 && s_used + 1 >= s_cap)
+        return NULL;
+    s = (HtSlot *)calloc(1, sizeof(HtSlot));
+    if (!s)
+        return NULL;
+    s->node.id = id;
+    mask = s_cap - 1;
+    for (i = hash_id(id) & mask; s_tab[i]; i = (i + 1) & mask)
+        ;
+    s_tab[i] = s;
+    s_used++;
+    s_node_count++;
+    return s;
 }
 
 static void ht_remove(int32_t id)
 {
-    HtSlot *s = ht_find(id);
-    if (!s)
+    uint32_t mask, i, j;
+    if (!s_tab)
         return;
-    node_free(&s->node);
-    s->state = SLOT_DELETED;
+    mask = s_cap - 1;
+    for (i = hash_id(id) & mask; s_tab[i]; i = (i + 1) & mask)
+        if (s_tab[i]->node.id == id)
+            break;
+    if (!s_tab[i])
+        return;
+    node_free(&s_tab[i]->node);
+    free(s_tab[i]);
+    /* close the gap: an entry further on moves back into it unless its own
+       place lies after the gap */
+    for (j = i;;) {
+        uint32_t home;
+        j = (j + 1) & mask;
+        if (!s_tab[j])
+            break;
+        home = hash_id(s_tab[j]->node.id) & mask;
+        if (i <= j ? (i < home && home <= j) : (i < home || home <= j))
+            continue;
+        s_tab[i] = s_tab[j];
+        i = j;
+    }
+    s_tab[i] = NULL;
+    s_used--;
     s_node_count--;
+}
+
+/* ---- Who lists whom ----
+ * A child's parent, by the child's id, whether or not the child exists yet
+ * (a parent may list a node before the node is made).  It is the parent
+ * that listed the id last.  With it a removed node leaves its parent's
+ * list without a search through every node, and the renderer finds the
+ * way from a changed node up to the root. */
+typedef struct { int32_t child, parent; } PLink;     /* child 0: free */
+static PLink   *s_links;
+static uint32_t s_links_cap, s_links_used;
+
+static PLink *link_find(int32_t child)
+{
+    uint32_t mask, i;
+    if (!s_links || !child)
+        return NULL;
+    mask = s_links_cap - 1;
+    for (i = hash_id(child) & mask; s_links[i].child; i = (i + 1) & mask)
+        if (s_links[i].child == child)
+            return &s_links[i];
+    return NULL;
+}
+
+static void link_set(int32_t child, int32_t parent)
+{
+    PLink *l = link_find(child);
+    uint32_t mask, i;
+    if (!child)
+        return;
+    if (l) {
+        l->parent = parent;
+        return;
+    }
+    if ((s_links_used + 1) * 2 > s_links_cap) {
+        uint32_t cap = s_links_cap ? s_links_cap * 2 : 2048, k;
+        PLink *links = (PLink *)calloc(cap, sizeof(PLink));
+        if (!links)
+            return;
+        for (k = 0; k < s_links_cap; k++) {
+            uint32_t j;
+            if (!s_links[k].child)
+                continue;
+            for (j = hash_id(s_links[k].child) & (cap - 1); links[j].child; j = (j + 1) & (cap - 1))
+                ;
+            links[j] = s_links[k];
+        }
+        free(s_links);
+        s_links = links;
+        s_links_cap = cap;
+    }
+    mask = s_links_cap - 1;
+    for (i = hash_id(child) & mask; s_links[i].child; i = (i + 1) & mask)
+        ;
+    s_links[i].child = child;
+    s_links[i].parent = parent;
+    s_links_used++;
+}
+
+static void link_drop(int32_t child)
+{
+    PLink *l = link_find(child);
+    uint32_t mask, i, j;
+    if (!l)
+        return;
+    mask = s_links_cap - 1;
+    i = (uint32_t)(l - s_links);
+    for (j = i;;) {
+        uint32_t home;
+        j = (j + 1) & mask;
+        if (!s_links[j].child)
+            break;
+        home = hash_id(s_links[j].child) & mask;
+        if (i <= j ? (i < home && home <= j) : (i < home || home <= j))
+            continue;
+        s_links[i] = s_links[j];
+        i = j;
+    }
+    s_links[i].child = 0;
+    s_links[i].parent = 0;
+    s_links_used--;
+}
+
+int32_t view_tree_parent_of(int32_t id)
+{
+    PLink *l = link_find(id);
+    return l ? l->parent : 0;
+}
+
+/* ---- What changed ----
+ * The nodes made or changed since the renderer last asked, each once. */
+static int32_t  *s_touched;
+static int32_t   s_touched_n, s_touched_cap;
+
+static void touch(ViewNode *n)
+{
+    if (n->touched)
+        return;
+    if (s_touched_n >= s_touched_cap) {
+        int32_t cap = s_touched_cap ? s_touched_cap * 2 : 1024;
+        int32_t *nd = (int32_t *)realloc(s_touched, (size_t)cap * sizeof(int32_t));
+        if (!nd) return;
+        s_touched = nd;
+        s_touched_cap = cap;
+    }
+    s_touched[s_touched_n++] = n->id;
+    n->touched = 1;
+}
+
+int32_t view_tree_take_touched(int32_t *ids, int32_t cap)
+{
+    int32_t n = 0;
+    while (n < cap && s_touched_n > 0) {
+        HtSlot *s = ht_find(s_touched[--s_touched_n]);
+        if (s) s->node.touched = 0;
+        ids[n++] = s_touched[s_touched_n];
+    }
+    return n;
 }
 
 /* ---- Prop deep copy ---- */
@@ -478,20 +627,53 @@ static void extract_force_value(ViewNode *n, const Wv *props)
 
 /* ---- Children management ---- */
 
+/* The children that were n's and are no longer lose their link; the ones
+   listed now get theirs. */
+static void links_before(const ViewNode *n)
+{
+    int32_t i;
+    for (i = 0; i < n->nchildren; i++) {
+        PLink *l = link_find(n->children[i]);
+        if (l && l->parent == n->id)
+            l->parent = 0;
+    }
+}
+
+static void links_after(const ViewNode *n)
+{
+    int32_t i;
+    for (i = 0; i < n->nchildren; i++)
+        link_set(n->children[i], n->id);
+}
+
+static void links_sweep(const int32_t *old, int32_t nold)
+{
+    int32_t i;
+    for (i = 0; i < nold; i++) {
+        PLink *l = link_find(old[i]);
+        if (l && l->parent == 0)
+            link_drop(old[i]);
+    }
+}
+
 static void node_set_children(ViewNode *n, const int32_t *kids, int32_t nkids)
 {
-    free(n->children);
+    int32_t *old = n->children, nold = n->nchildren;
+    links_before(n);
     n->children = NULL;
     n->nchildren = 0;
     n->cap_children = 0;
-    if (nkids <= 0 || !kids)
-        return;
-    n->children = (int32_t *)malloc(nkids * sizeof(int32_t));
-    if (!n->children)
-        return;
-    memcpy(n->children, kids, nkids * sizeof(int32_t));
-    n->nchildren = nkids;
-    n->cap_children = nkids;
+    if (nkids > 0 && kids) {
+        n->children = (int32_t *)malloc(nkids * sizeof(int32_t));
+        if (n->children) {
+            memcpy(n->children, kids, nkids * sizeof(int32_t));
+            n->nchildren = nkids;
+            n->cap_children = nkids;
+        }
+    }
+    links_after(n);
+    links_sweep(old, nold);
+    free(old);
 }
 
 static void node_apply_child_edits(ViewNode *n, const OpEdit *edits, int32_t nedits)
@@ -501,6 +683,8 @@ static void node_apply_child_edits(ViewNode *n, const OpEdit *edits, int32_t ned
     int32_t  rcap;
     int32_t  at = 0;
     int32_t  i;
+
+    int32_t *old, nold;
 
     rcap = n->nchildren + 64;
     result = (int32_t *)malloc(rcap * sizeof(int32_t));
@@ -557,32 +741,50 @@ static void node_apply_child_edits(ViewNode *n, const OpEdit *edits, int32_t ned
         rcount += remaining;
     }
 
-    free(n->children);
+    old = n->children;
+    nold = n->nchildren;
+    links_before(n);
     n->children = result;
     n->nchildren = rcount;
     n->cap_children = rcap;
+    links_after(n);
+    links_sweep(old, nold);
+    free(old);
 }
 
 /* ---- Detach: remove node and clean up references ---- */
 
 static void detach_node(int32_t id)
 {
-    uint32_t i;
-    ht_remove(id);
-    /* Remove from all children lists (like phoenix-qt) */
-    for (i = 0; i < HT_SIZE; i++) {
-        HtSlot *s = &s_slots[i];
-        int32_t j, w;
-        if (s->state != SLOT_OCCUPIED)
-            continue;
-        w = 0;
-        for (j = 0; j < s->node.nchildren; j++) {
-            if (s->node.children[j] != id)
-                s->node.children[w++] = s->node.children[j];
+    HtSlot *self = ht_find(id);
+    int32_t parent = view_tree_parent_of(id);
+    HtSlot *p = parent ? ht_find(parent) : NULL;
+
+    /* its own children are nobody's now */
+    if (self) {
+        int32_t i;
+        for (i = 0; i < self->node.nchildren; i++) {
+            PLink *l = link_find(self->node.children[i]);
+            if (l && l->parent == id)
+                link_drop(self->node.children[i]);
         }
-        if (w != s->node.nchildren)
-            s->node.children_rev = ++s_rev;
-        s->node.nchildren = w;
+    }
+    ht_remove(id);
+    link_drop(id);
+
+    /* out of the list of the parent that has it.  A list that names it and
+       is not that parent's keeps a dead id, which readers skip. */
+    if (p) {
+        int32_t j, w = 0;
+        for (j = 0; j < p->node.nchildren; j++) {
+            if (p->node.children[j] != id)
+                p->node.children[w++] = p->node.children[j];
+        }
+        if (w != p->node.nchildren) {
+            p->node.children_rev = ++s_rev;
+            touch(&p->node);
+        }
+        p->node.nchildren = w;
     }
 }
 
@@ -774,6 +976,12 @@ static void ops_cb(uint8_t op, int32_t id,
 
     switch (op) {
     case OP_CREATE: {
+        /* made again under the same id: its old children are not its own */
+        slot = ht_find(id);
+        if (slot) {
+            links_before(&slot->node);
+            links_sweep(slot->node.children, slot->node.nchildren);
+        }
         slot = ht_insert(id);
         if (!slot)
             return;
@@ -789,6 +997,7 @@ static void ops_cb(uint8_t op, int32_t id,
         slot->node.gen = ++s_rev;
         slot->node.props_rev = slot->node.gen;
         slot->node.children_rev = slot->node.gen;
+        touch(&slot->node);
         break;
     }
     case OP_UPDATE: {
@@ -799,6 +1008,7 @@ static void ops_cb(uint8_t op, int32_t id,
         extract_force_value(&slot->node, props);
         motion_feed(&slot->node, props);
         slot->node.props_rev = ++s_rev;
+        touch(&slot->node);
         break;
     }
     case OP_CHILDREN: {
@@ -807,6 +1017,7 @@ static void ops_cb(uint8_t op, int32_t id,
             return;
         node_set_children(&slot->node, kids, nkids);
         slot->node.children_rev = ++s_rev;
+        touch(&slot->node);
         break;
     }
     case OP_DELETE: {
@@ -839,6 +1050,7 @@ static void ops_cb(uint8_t op, int32_t id,
             return;
         node_apply_child_edits(&slot->node, edits, nedits);
         slot->node.children_rev = ++s_rev;
+        touch(&slot->node);
         break;
     }
     default:
@@ -850,7 +1062,8 @@ static void ops_cb(uint8_t op, int32_t id,
 
 void view_tree_init(void)
 {
-    s_slots = (HtSlot *)calloc(HT_SIZE, sizeof(HtSlot));
+    s_tab = NULL;
+    s_cap = s_used = 0;
     s_root = 0;
     s_focused = 0;
     s_node_count = 0;
@@ -859,15 +1072,24 @@ void view_tree_init(void)
 
 void view_tree_destroy(void)
 {
-    if (s_slots) {
+    if (s_tab) {
         uint32_t i;
-        for (i = 0; i < HT_SIZE; i++) {
-            if (s_slots[i].state == SLOT_OCCUPIED)
-                node_free(&s_slots[i].node);
+        for (i = 0; i < s_cap; i++) {
+            if (!s_tab[i])
+                continue;
+            node_free(&s_tab[i]->node);
+            free(s_tab[i]);
         }
-        free(s_slots);
-        s_slots = NULL;
+        free(s_tab);
+        s_tab = NULL;
     }
+    s_cap = s_used = 0;
+    free(s_links);
+    s_links = NULL;
+    s_links_cap = s_links_used = 0;
+    free(s_touched);
+    s_touched = NULL;
+    s_touched_n = s_touched_cap = 0;
     s_root = 0;
     s_focused = 0;
     s_node_count = 0;

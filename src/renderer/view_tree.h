@@ -123,6 +123,7 @@ typedef struct {
     struct VtMotion_ *motion;
     uint32_t    motion_rev;
     uint8_t     motion_dirty;
+    uint8_t     touched;        /* in the list view_tree_take_touched hands out */
 } ViewNode;
 
 void view_tree_init(void);
@@ -166,6 +167,15 @@ int view_tree_find_text(int32_t id, char *buf, size_t bufsz);
 
 /* Get the ForceValue for a node, or NULL if none has been set. */
 const ForceValue *view_tree_node_force_value(const ViewNode *node);
+
+/* The node that lists id among its children (the one that did so last), or
+ * 0.  Known for an id that is listed before its node is made, too. */
+int32_t view_tree_parent_of(int32_t id);
+
+/* The nodes made or changed (props, children) since the last call, each
+ * once; a node that lost a child to a DELETE is among them.  Returns how
+ * many ids were stored; call again while it returns cap. */
+int32_t view_tree_take_touched(int32_t *ids, int32_t cap);
 
 /* Count of nodes in the tree. */
 int view_tree_node_count(void);
