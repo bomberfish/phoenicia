@@ -55,6 +55,7 @@ App::App()
     Resuming += ref new Windows::Foundation::EventHandler<Object^>(
         [](Object^ sender, Object^ args) {
             host_log("[app] resuming");
+            host_voice_app_state(1);
             /* a photo may have been taken while the app was away */
             wp_media_library_stale();
             /* the theme may have been changed in the phone's settings */
@@ -233,6 +234,7 @@ void App::OnSuspending(Object^ sender, SuspendingEventArgs^ e)
     auto deferral = e->SuspendingOperation->GetDeferral();
     write_crash_log("OnSuspending");
     wp_haptics_stop();
+    host_voice_app_state(0);
     host_log("[app] suspending (host keeps its state)");
     deferral->Complete();
 }

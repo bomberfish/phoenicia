@@ -33,6 +33,11 @@ int phx_setting_system_emoji(void);
  * where that makes the pictures less than round. */
 int phx_setting_avatars_follow(void);
 
+/* 1: the guest's voice engine is started with the app (host_voice.c); 0:
+ * it is left alone and the Voice module answers nothing (the default).
+ * Read at launch; a change is for the next one. */
+int phx_setting_voice(void);
+
 /* How round corners are: 0 less than Discord draws them, 1 as Discord
  * draws them, 2 more, 3 not at all (the default). */
 int phx_setting_rounding(void);

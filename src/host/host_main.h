@@ -22,6 +22,15 @@ void phoenix_host_request_shutdown(void);
 /* Set the writable data directory (e.g. LocalFolder on WP8.1).
  * Must be called before phoenix_host_main(). The string is copied. */
 void phoenix_host_set_data_path(const char *path);
+const char *phoenix_host_data_path(void);
+
+/* host_voice.c: the Voice module and the guest's media engine.
+ * host_voice_before_guest is called with libapp.so's handle once it is
+ * loaded and before the guest is made; host_voice_app_state when the app
+ * leaves the foreground (0) or returns to it (1), from any thread. */
+void host_voice_register(void);
+void host_voice_before_guest(void *app_lib);
+void host_voice_app_state(int foreground);
 
 #ifdef __cplusplus
 }

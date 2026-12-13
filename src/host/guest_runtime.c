@@ -205,6 +205,13 @@ int guest_runtime_start(GuestRuntime *rt, const char *so_path,
         }
     }
 
+    /* The media engine is in the app library too, and is told of the
+       "application" before the guest is made (host_voice.c). */
+    {
+        extern void host_voice_before_guest(void *app_lib);
+        host_voice_before_guest(rt->app_lib);
+    }
+
     /* Hook up the apply-ops sink (renderer) before creating */
     bridge_set_apply_sink(apply_sink, apply_sink_ctx);
 

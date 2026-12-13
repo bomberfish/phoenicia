@@ -47,6 +47,20 @@ static const char kGenericClass;
 jobject host_bridge_obj(void)    { return (jobject)&kBridgeObj; }
 jclass  host_runtime_class(void) { return (jclass)&kRuntimeClass; }
 
+/* The media engine's two Java objects: the application Context it is
+   given at nativeInit, and the Listener whose onEvent it calls.  Neither
+   has anything behind it but its address; a call of
+   onEvent(String, String) on any object goes to whoever listens. */
+static const char kContextObj;
+static const char kListenerObj;
+jobject host_context_obj(void)  { return (jobject)&kContextObj; }
+jobject host_listener_obj(void) { return (jobject)&kListenerObj; }
+
+static void (*g_on_event)(const char *kind, const char *json);
+void host_jni_set_listener(void (*fn)(const char *kind, const char *json)) { g_on_event = fn; }
+
+#define SIG_ON_EVENT "(Ljava/lang/String;Ljava/lang/String;)V"
+
 /* ---- unimpl handler ---- */
 
 static void jni_unimpl(void)
@@ -708,6 +722,15 @@ static void route_void(JNIEnv *e, jobject o, jmethodID m, const jvalue *a)
         bridge_log(e, a[0].i, js ? js->data : "");
         return;
     }
+    if (method_is(m, "onEvent", SIG_ON_EVENT)) {
+        /* MobileMediaHost.Listener.onEvent(kind, json), from an engine thread */
+        JStr *kind, *json;
+        if (!a) return;
+        kind = check_str((jstring)a[0].l, "onEvent kind");
+        json = check_str((jstring)a[1].l, "onEvent json");
+        if (g_on_event) g_on_event(kind ? kind->data : "", json ? json->data : "");
+        return;
+    }
 }
 
 static jobject call_object_var(JNIEnv *e, jobject o, jmethodID m, va_list ap)
@@ -731,6 +754,12 @@ static void call_void_var(JNIEnv *e, jobject o, jmethodID m, va_list ap)
     }
     if (method_is(m, "log", "(ILjava/lang/String;)V")) {
         a[0].i = va_arg(ap, jint);
+        a[1].l = va_arg(ap, jobject);
+        route_void(e, o, m, a);
+        return;
+    }
+    if (method_is(m, "onEvent", SIG_ON_EVENT)) {
+        a[0].l = va_arg(ap, jobject);
         a[1].l = va_arg(ap, jobject);
         route_void(e, o, m, a);
         return;

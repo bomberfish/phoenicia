@@ -28,6 +28,7 @@ static volatile LONG s_rounding = 3;
 static volatile LONG s_system_emoji = 1;
 static volatile LONG s_avatars_follow = 0;
 static volatile LONG s_haptics = 0;
+static volatile LONG s_voice = -1;      /* not read yet */
 static uint32_t      s_accent_argb = 0xFF5865F2;
 
 /* Where the choices are kept.  (Earlier builds used "discordFont" and
@@ -40,6 +41,7 @@ static uint32_t      s_accent_argb = 0xFF5865F2;
 #define KEY_SYSTEM_EMOJI "emoji.system"
 #define KEY_AVATARS_FOLLOW "avatars.follow"
 #define KEY_HAPTICS "haptics.on"
+#define KEY_VOICE "voice.engine"
 
 static Panel^     s_overlay;
 static UIElement^ s_view;       /* the settings page while it is open */
@@ -70,6 +72,22 @@ static void write_flag(String^ key, bool value)
         ApplicationData::Current->LocalSettings->Values->Insert(key, PropertyValue::CreateBoolean(value));
     } catch (Exception^) {
     }
+}
+
+/* Asked by the host while it loads the guest, which may be before the
+   settings as a whole are read: so it reads its own. */
+extern "C" int phx_setting_voice(void)
+{
+    if (s_voice < 0) InterlockedExchange(&s_voice, read_flag(KEY_VOICE, false) ? 1 : 0);
+    return s_voice > 0;
+}
+
+/* Kept, and used from the next launch: the engine is set up while the
+   guest is loaded, or not at all. */
+static void set_voice(bool on)
+{
+    InterlockedExchange(&s_voice, on ? 1 : 0);
+    write_flag(KEY_VOICE, on);
 }
 
 static int read_int(String^ key, int fallback)
@@ -286,6 +304,9 @@ static void open_view(void)
     add_toggle(list, "Avatars follow the corners",
                "Off, profile pictures stay round whatever is chosen above. On, they take that setting too, and avatar decorations, which are drawn to sit around a round picture, are left out where it makes the pictures less than round.",
                s_avatars_follow != 0, set_avatars_follow);
+    add_toggle(list, "Voice (experimental)",
+               "On, Discord's own voice engine is started with the app, for voice channels and calls: the microphone, the speaker, and end-to-end encryption. Calls last while the app is on screen. Off by default, as it is new and may not work at all. Takes effect the next time the app is opened.",
+               phx_setting_voice() != 0, set_voice);
     scroll->Content = list;
     Grid::SetRow(scroll, 1);
     root->Children->Append(scroll);

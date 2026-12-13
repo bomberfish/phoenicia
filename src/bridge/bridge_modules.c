@@ -40,6 +40,7 @@ extern void host_access_register(void);
 extern void host_appstate_register(void);
 extern void host_crypto_register(void);
 extern void host_database_register(void);
+extern void host_voice_register(void);
 extern void host_strings_register(void);
 extern void host_uimanager_register(void);
 extern void host_media_register(void);
@@ -65,5 +66,6 @@ void bridge_modules_init(void)
 
     /* Stubs for everything else */
     host_media_register();
+    host_voice_register();
     host_stubs_register();
 }

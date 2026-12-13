@@ -347,7 +347,6 @@ void host_stubs_register(void)
     bridge_register_module(MODULE_TEXT_METRICS,      textmetrics_handler, NULL);
 
     /* Unsupported modules — NULL reply, guest uses defaults */
-    bridge_register_module(MODULE_VOICE,            null_handler, NULL);
     bridge_register_module(MODULE_PLAY_INTEGRITY,   null_handler, NULL);
     bridge_register_module(MODULE_APP_ATTEST,       null_handler, NULL);
     bridge_register_module(MODULE_GOOGLE_PLAY_BILLING, null_handler, NULL);

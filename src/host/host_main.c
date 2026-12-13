@@ -53,6 +53,11 @@ void phoenix_host_set_data_path(const char *path)
         strncpy(g_data_path, path, sizeof(g_data_path) - 1);
 }
 
+const char *phoenix_host_data_path(void)
+{
+    return g_data_path;
+}
+
 /* ------------------------------------------------------------------ */
 /* Shutdown flag                                                       */
 /* ------------------------------------------------------------------ */

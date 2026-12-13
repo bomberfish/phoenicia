@@ -19,6 +19,14 @@ JavaVM *host_vm(void);
 jobject host_bridge_obj(void);
 jclass  host_runtime_class(void);
 
+/* For the media engine (host_voice.c): the Context it is given, the
+ * Listener it calls, and who hears the Listener's onEvent(kind, json).
+ * The listener is called on the engine's threads; the strings are the
+ * engine's and are not kept. */
+jobject host_context_obj(void);
+jobject host_listener_obj(void);
+void host_jni_set_listener(void (*fn)(const char *kind, const char *json));
+
 void jni_shim_init(void);
 
 #ifdef __cplusplus
