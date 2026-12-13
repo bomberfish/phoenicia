@@ -119,6 +119,7 @@ typedef jboolean (*fn_z_j)(JNIEnv *, jclass, jlong);
 typedef jint     (*fn_i_j)(JNIEnv *, jclass, jlong);
 typedef jint     (*fn_i_ji)(JNIEnv *, jclass, jlong, jint);
 typedef jint     (*fn_i_jz)(JNIEnv *, jclass, jlong, jboolean);
+typedef jint     (*fn_i_js)(JNIEnv *, jclass, jlong, jstring);
 
 static struct {
     void  *lib;             /* libapp.so */
@@ -488,6 +489,24 @@ static jlong engine_make(void)
     if (!h) {
         host_log("[voice] the media engine could not be made");
         return 0;
+    }
+    /* Leyline's Java reports the phone's audio effects before configuring
+       (voice/y2.b, i5 L434).  Unreported, the engine guesses that the OS
+       probably cancels echo on a call (os_echo=Likely) and runs AEC3 as
+       a backstop.  This phone has no echo canceller the engine can rely on,
+       so say so. */
+    {
+        fn_i_js effects = (fn_i_js)native("nativeSetDeviceEffects");
+        if (effects) {
+            jint st = effects(env, media_class(env), h, (*env)->NewStringUTF(env,
+                "{\"low_latency_feature\":false,\"aec_available\":false,"
+                "\"ns_available\":false,\"agc_available\":false,\"unprocessed_mic\":false}"));
+            if (st) {
+                char lb[80];
+                snprintf(lb, sizeof(lb), "[voice] the device effects were refused: %d", (int)st);
+                host_log(lb);
+            }
+        }
     }
     err = text_of(env, configure(env, media_class(env), h,
                   (*env)->NewStringUTF(env, "{\"devices\":\"system\",\"app_state\":\"foreground\"}")));
