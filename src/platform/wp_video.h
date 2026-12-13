@@ -66,6 +66,18 @@ void wp_video_view_detach(WpVideoView *v, void *panel_unknown);
 /* The UI thread: the view's panel is in the visual tree, or not (then it
    is not drawn into). */
 void wp_video_view_shown(WpVideoView *v, int shown);
+
+/* For EGL (untested): BGRA textures on the decoder's device shared with
+   ANGLE's by a share handle; a decoded frame converted into one; one
+   presented into a view.  A frame can be held past its release. */
+typedef struct WpShared WpShared;
+WpShared *wp_video_shared_new(int w, int h, void **share);
+void wp_video_shared_free(WpShared *s);
+void wp_video_shared_size(const WpShared *s, int *w, int *h);
+int  wp_video_frame_to_shared(const WpVideoFrame *f, WpShared *s);
+int  wp_video_view_present_shared(WpVideoView *v, WpShared *s);
+void wp_video_frame_hold(const WpVideoFrame *f);
+void wp_video_frame_unhold(const WpVideoFrame *f);
 /* Any thread: the panel's size in pixels, its composition scale, and fit
    (letterbox) or cover (crop). */
 void wp_video_view_size(WpVideoView *v, int px_w, int px_h, float sx, float sy, int fit);

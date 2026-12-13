@@ -825,3 +825,193 @@ extern "C" int wp_video_view_present(WpVideoView *v, const WpVideoFrame *f)
     ReleaseSRWLockExclusive(&v->lock);
     return 0;
 }
+
+/* ---- for EGL (untested) ----
+ * ANGLE renders on a D3D11 device of its own.  What it draws from (a
+ * decoded frame) and what it draws into (a tile's window) are BGRA
+ * textures made here, on the decoder's device, and shared with it by a
+ * share handle: frames are converted into one with the video processor,
+ * and a window's texture is copied into the tile's swap chain when the
+ * engine swaps. */
+
+struct WpShared {
+    ComPtr<ID3D11Texture2D> tex;
+    HANDLE share;
+    int w, h;
+};
+
+extern "C" WpShared *wp_video_shared_new(int w, int h, void **share)
+{
+    if (w <= 0 || h <= 0 || !shared_device()) return NULL;
+    DeviceHold hold;
+    if (!hold.dev) return NULL;
+    D3D11_TEXTURE2D_DESC d;
+    memset(&d, 0, sizeof(d));
+    d.Width = w;
+    d.Height = h;
+    d.MipLevels = 1;
+    d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    d.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+    WpShared *s = new WpShared();
+    ComPtr<IDXGIResource> res;
+    HRESULT hr = hold.dev->CreateTexture2D(&d, NULL, &s->tex);
+    if (SUCCEEDED(hr)) hr = s->tex.As(&res);
+    if (SUCCEEDED(hr)) hr = res->GetSharedHandle(&s->share);
+    if (FAILED(hr)) {
+        static int told;
+        if (!told++) say("[egl] no shared %dx%d texture (hr=%08lx)", w, h, hr);
+        delete s;
+        return NULL;
+    }
+    s->w = w;
+    s->h = h;
+    if (share) *share = s->share;
+    return s;
+}
+
+extern "C" void wp_video_shared_free(WpShared *s)
+{
+    if (!s) return;
+    DeviceHold hold;
+    s->tex.Reset();
+    delete s;
+}
+
+extern "C" void wp_video_shared_size(const WpShared *s, int *w, int *h)
+{
+    if (w) *w = s ? s->w : 0;
+    if (h) *h = s ? s->h : 0;
+}
+
+/* A frame kept past its release (an image the engine holds). */
+extern "C" void wp_video_frame_hold(const WpVideoFrame *f)
+{
+    if (f && f->gpu) ((IUnknown *)f->gpu)->AddRef();
+}
+
+extern "C" void wp_video_frame_unhold(const WpVideoFrame *f)
+{
+    if (f && f->gpu) ((IUnknown *)f->gpu)->Release();
+}
+
+static SRWLOCK s_conv_lock = SRWLOCK_INIT;
+static ComPtr<ID3D11VideoProcessorEnumerator> s_conv_vpe;
+static ComPtr<ID3D11VideoProcessor> s_conv_vp;
+static int s_conv_iw, s_conv_ih, s_conv_ow, s_conv_oh;
+
+/* The frame's picture, scaled to the whole of the shared texture. */
+extern "C" int wp_video_frame_to_shared(const WpVideoFrame *f, WpShared *s)
+{
+    if (!f || !f->gpu || !s) return -1;
+    ComPtr<IMFMediaBuffer> buf;
+    ComPtr<IMFDXGIBuffer> db;
+    ComPtr<ID3D11Texture2D> tex;
+    UINT sub = 0;
+    IMFSample *smp = (IMFSample *)f->gpu;
+    if (FAILED(smp->GetBufferByIndex(0, &buf)) || FAILED(buf.As(&db)) ||
+        FAILED(db->GetResource(IID_PPV_ARGS(&tex)))) return -1;
+    db->GetSubresourceIndex(&sub);
+
+    AcquireSRWLockExclusive(&s_conv_lock);
+    DeviceHold hold;
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<ID3D11VideoDevice> vd;
+    ComPtr<ID3D11VideoContext> vc;
+    HRESULT hr = hold.dev ? S_OK : E_FAIL;
+    if (SUCCEEDED(hr)) {
+        hold.dev->GetImmediateContext(&ctx);
+        hr = hold.dev.As(&vd);
+    }
+    if (SUCCEEDED(hr)) hr = ctx.As(&vc);
+    if (SUCCEEDED(hr) && (!s_conv_vp || s_conv_iw != f->width || s_conv_ih != f->height ||
+                          s_conv_ow != s->w || s_conv_oh != s->h)) {
+        s_conv_vp.Reset();
+        s_conv_vpe.Reset();
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd;
+        memset(&cd, 0, sizeof(cd));
+        cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        cd.InputFrameRate.Numerator = 30; cd.InputFrameRate.Denominator = 1;
+        cd.InputWidth = f->width; cd.InputHeight = f->height;
+        cd.OutputFrameRate = cd.InputFrameRate;
+        cd.OutputWidth = s->w; cd.OutputHeight = s->h;
+        cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        hr = vd->CreateVideoProcessorEnumerator(&cd, &s_conv_vpe);
+        if (SUCCEEDED(hr)) hr = vd->CreateVideoProcessor(s_conv_vpe.Get(), 0, &s_conv_vp);
+        if (SUCCEEDED(hr)) {
+            s_conv_iw = f->width; s_conv_ih = f->height; s_conv_ow = s->w; s_conv_oh = s->h;
+        } else {
+            s_conv_vp.Reset();
+            s_conv_vpe.Reset();
+        }
+    }
+    ComPtr<ID3D11VideoProcessorInputView> inv;
+    ComPtr<ID3D11VideoProcessorOutputView> outv;
+    if (SUCCEEDED(hr)) {
+        int pw = f->crop_right - f->crop_left + 1, ph = f->crop_bottom - f->crop_top + 1;
+        if (pw <= 0 || ph <= 0) { pw = f->width; ph = f->height; }
+        RECT src = { f->crop_left, f->crop_top, f->crop_left + pw, f->crop_top + ph };
+        RECT dst = { 0, 0, s->w, s->h };
+        vc->VideoProcessorSetStreamSourceRect(s_conv_vp.Get(), 0, TRUE, &src);
+        vc->VideoProcessorSetStreamDestRect(s_conv_vp.Get(), 0, TRUE, &dst);
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv;
+        memset(&iv, 0, sizeof(iv));
+        iv.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        iv.Texture2D.ArraySlice = sub;
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        hr = vd->CreateVideoProcessorInputView(tex.Get(), s_conv_vpe.Get(), &iv, &inv);
+        if (SUCCEEDED(hr)) hr = vd->CreateVideoProcessorOutputView(s->tex.Get(), s_conv_vpe.Get(), &ov, &outv);
+    }
+    if (SUCCEEDED(hr)) {
+        D3D11_VIDEO_PROCESSOR_STREAM st;
+        memset(&st, 0, sizeof(st));
+        st.Enable = TRUE;
+        st.pInputSurface = inv.Get();
+        hr = vc->VideoProcessorBlt(s_conv_vp.Get(), outv.Get(), 0, 1, &st);
+    }
+    /* ANGLE reads it from its own device: it has to be written by then */
+    if (SUCCEEDED(hr)) ctx->Flush();
+    ReleaseSRWLockExclusive(&s_conv_lock);
+    if (FAILED(hr)) {
+        static int told;
+        if (!told++) say("[egl] a frame was not converted for GL (hr=%08lx)", hr);
+        return -1;
+    }
+    return 0;
+}
+
+/* A window's texture, drawn by ANGLE, into the view: the engine swapped. */
+extern "C" int wp_video_view_present_shared(WpVideoView *v, WpShared *s)
+{
+    if (!v || !s) return -1;
+    AcquireSRWLockExclusive(&v->lock);
+    if (!v->sc || v->broken || !v->shown) { ReleaseSRWLockExclusive(&v->lock); return -1; }
+    DeviceHold hold;
+    if (!hold.dev) { ReleaseSRWLockExclusive(&v->lock); return -1; }
+    HRESULT hr = S_OK;
+    if (v->want_w > 0 && v->want_h > 0 && (v->want_w != v->sc_w || v->want_h != v->sc_h)) {
+        hr = v->sc->ResizeBuffers(2, v->want_w, v->want_h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+        if (SUCCEEDED(hr)) { v->sc_w = v->want_w; v->sc_h = v->want_h; }
+    }
+    if (!v->scale_told) { view_scale(v); v->scale_told = true; }
+    ComPtr<ID3D11Texture2D> bb;
+    ComPtr<ID3D11DeviceContext> ctx;
+    if (SUCCEEDED(hr)) hr = v->sc->GetBuffer(0, IID_PPV_ARGS(&bb));
+    if (SUCCEEDED(hr)) {
+        hold.dev->GetImmediateContext(&ctx);
+        D3D11_BOX box = { 0, 0, 0, (UINT)(s->w < v->sc_w ? s->w : v->sc_w), (UINT)(s->h < v->sc_h ? s->h : v->sc_h), 1 };
+        ctx->CopySubresourceRegion(bb.Get(), 0, 0, 0, 0, s->tex.Get(), 0, &box);
+        hr = v->sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING) { v->dropped++; hr = S_OK; }
+        else if (SUCCEEDED(hr) && v->frames++ == 0)
+            say("[egl] a view shows its first GL frame: %dx%d", s->w, s->h);
+    }
+    ReleaseSRWLockExclusive(&v->lock);
+    if (FAILED(hr)) { view_say_once(v, "GL present", hr); return -1; }
+    return 0;
+}
