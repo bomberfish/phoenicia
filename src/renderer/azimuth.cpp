@@ -4124,6 +4124,9 @@ struct SheetHost {
     int32_t  parent_id;     /* the node whose child the sheet is */
     uint32_t pass;          /* the pass it was last met in */
     bool     panel;         /* it is a panel (the voice panel) */
+    bool     banner;        /* a banner (a toast): over everything at the top, taps go past it */
+    std::string msg;        /* banner: what it says, so a new message shows again */
+    Windows::UI::Xaml::DispatcherTimer^ timer;  /* banner: when it goes */
 };
 static std::map<int32_t, SheetHost> s_sheets;
 static Grid^ s_sheet_layer = nullptr;
@@ -4154,6 +4157,7 @@ static void sheet_place(int32_t id, int32_t parent_id, const ViewNode *node, Rea
         H.host->Children->Append(H.scrim);
         H.parent_id = parent_id;
         H.pass = 0;
+        H.panel = H.banner = false;
         it = s_sheets.insert(std::make_pair(id, H)).first;
         fprintf(stderr, "[azimuth] sheet %d opened under %d: %d children, hidden=%d fullscreen=%d panel=%d\n",
                 (int)id, (int)parent_id, (int)node->nchildren, view_tree_node_bool(node, RK_HIDDEN),
@@ -4163,6 +4167,109 @@ static void sheet_place(int32_t id, int32_t parent_id, const ViewNode *node, Rea
     H.parent_id = parent_id;
     H.pass = s_pass;
     H.panel = view_tree_node_bool(node, 340) != 0;
+    H.banner = r.vk == PVK_BANNER;
+    if (H.banner) {
+        /* Leyline's banners are their own window over the app (overlays/d1):
+           nothing dims, nothing under them stops taking taps, and a banner
+           (a toast) comes down from the top like the phone's own
+           notifications do, over sheets and the call panel too. */
+        H.scrim->Visibility = Windows::UI::Xaml::Visibility::Collapsed;
+        H.scrim->IsHitTestVisible = false;
+        H.host->Background = nullptr;
+        const char *said = view_tree_node_str(node, 74);    /* announce: the message */
+        std::string msg = said ? said : "";
+        bool fresh_msg = H.msg != msg || !H.timer;
+        H.msg = msg;
+        if (fresh_msg && r.parent == H.host) {
+            /* the same banner with something new to say: down it comes again */
+            H.host->Opacity = 1.0;
+            H.host->IsHitTestVisible = true;
+            auto tt0 = dynamic_cast<Windows::UI::Xaml::Media::TranslateTransform^>(H.host->RenderTransform);
+            if (tt0) tt0->Y = 0;
+        }
+        if (fresh_msg) {
+            /* The guest never takes a toast away here (on Android its exit
+               comes by a path this host does not have yet), so it goes
+               after five seconds, as the phone's own notifications do. */
+            if (H.timer) H.timer->Stop();
+            H.timer = ref new Windows::UI::Xaml::DispatcherTimer();
+            Windows::Foundation::TimeSpan five;
+            five.Duration = 50000000;
+            H.timer->Interval = five;
+            Grid^ host = H.host;
+            auto timer = H.timer;
+            H.timer->Tick += ref new Windows::Foundation::EventHandler<Object^>(
+                [host, timer](Object^, Object^) {
+                    timer->Stop();
+                    auto tt = dynamic_cast<Windows::UI::Xaml::Media::TranslateTransform^>(host->RenderTransform);
+                    if (!tt) { tt = ref new Windows::UI::Xaml::Media::TranslateTransform(); host->RenderTransform = tt; }
+                    using namespace Windows::UI::Xaml::Media::Animation;
+                    Windows::Foundation::TimeSpan d;
+                    d.Duration = 2500000;
+                    auto up = ref new DoubleAnimation();
+                    up->To = -80.0;
+                    up->Duration = Windows::UI::Xaml::Duration(d);
+                    auto ease = ref new CubicEase();
+                    ease->EasingMode = EasingMode::EaseIn;
+                    up->EasingFunction = ease;
+                    auto fade = ref new DoubleAnimation();
+                    fade->To = 0.0;
+                    fade->Duration = Windows::UI::Xaml::Duration(d);
+                    auto sb = ref new Storyboard();
+                    Storyboard::SetTarget(up, tt);
+                    Storyboard::SetTargetProperty(up, "Y");
+                    Storyboard::SetTarget(fade, host);
+                    Storyboard::SetTargetProperty(fade, "Opacity");
+                    up->FillBehavior = FillBehavior::Stop;
+                    fade->FillBehavior = FillBehavior::Stop;
+                    sb->Children->Append(up);
+                    sb->Children->Append(fade);
+                    sb->Completed += ref new Windows::Foundation::EventHandler<Object^>(
+                        [host, tt](Object^, Object^) {
+                            host->Opacity = 0;
+                            host->IsHitTestVisible = false;
+                            tt->Y = -80;
+                        });
+                    sb->Begin();
+                });
+            H.timer->Start();
+        }
+        if (r.parent != H.host) {
+            if (r.parent) remove_from_panel(r.parent, r.el);
+            H.host->Children->Append(r.el);
+            r.parent = H.host;
+            r.parent_id = 0;
+            /* it slides down into place */
+            auto tt = ref new Windows::UI::Xaml::Media::TranslateTransform();
+            tt->Y = 0;
+            H.host->RenderTransform = tt;
+            auto anim = ref new Windows::UI::Xaml::Media::Animation::DoubleAnimation();
+            anim->From = -80.0;
+            anim->To = 0.0;
+            Windows::Foundation::TimeSpan d;
+            d.Duration = 2500000;   /* 250 ms */
+            anim->Duration = Windows::UI::Xaml::Duration(d);
+            auto ease = ref new Windows::UI::Xaml::Media::Animation::CubicEase();
+            ease->EasingMode = Windows::UI::Xaml::Media::Animation::EasingMode::EaseOut;
+            anim->EasingFunction = ease;
+            anim->FillBehavior = Windows::UI::Xaml::Media::Animation::FillBehavior::Stop;
+            auto sb = ref new Windows::UI::Xaml::Media::Animation::Storyboard();
+            Windows::UI::Xaml::Media::Animation::Storyboard::SetTarget(anim, tt);
+            Windows::UI::Xaml::Media::Animation::Storyboard::SetTargetProperty(anim, "Y");
+            sb->Children->Append(anim);
+            sb->Begin();
+        }
+        auto bfe = dynamic_cast<FrameworkElement^>(r.el);
+        if (bfe) {
+            bfe->HorizontalAlignment = HorizontalAlignment::Stretch;
+            bfe->VerticalAlignment = VerticalAlignment::Top;
+            bfe->Height = std::numeric_limits<double>::quiet_NaN();
+            bfe->Margin = Thickness(0, 8, 0, 0);
+        }
+        H.host->Visibility = view_tree_node_bool(node, RK_HIDDEN) ? Windows::UI::Xaml::Visibility::Collapsed
+                                                                 : Windows::UI::Xaml::Visibility::Visible;
+        return;
+    }
     /* A panel (the voice panel) fills the screen with its own background and
        keeps a clear scrim that still catches taps so the screen under it is
        not touched; an ordinary sheet dims what is behind it.  (Leyline:
@@ -4239,6 +4346,17 @@ static void sheets_settle(int32_t root_id)
         if (!s_sheet_layer) s_sheet_layer = ref new Grid();
         if (!s_sheet_layer->Children->IndexOf(H.host, &idx))
             s_sheet_layer->Children->Append(H.host);
+    }
+    /* banners stay over the sheets, even ones opened after them */
+    if (s_sheet_layer) {
+        for (auto it = s_sheets.begin(); it != s_sheets.end(); ++it) {
+            unsigned int idx = 0, n = s_sheet_layer->Children->Size;
+            if (!it->second.banner || !s_sheet_layer->Children->IndexOf(it->second.host, &idx)) continue;
+            if (idx + 1 < n) {
+                s_sheet_layer->Children->RemoveAt(idx);
+                s_sheet_layer->Children->Append(it->second.host);
+            }
+        }
     }
     for (size_t i = 0; i < closed.size(); i++) s_sheets.erase(closed[i]);
     for (auto it = s_sheets.begin(); it != s_sheets.end(); ++it)
@@ -4410,7 +4528,7 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
             kid.el = cel;
             kid.vk = s_nodes[cid].vk;
             if (!kid.node) continue;
-            if (kid.vk == PVK_SHEET) {      /* shown over everything, not here */
+            if (kid.vk == PVK_SHEET || kid.vk == PVK_BANNER) {      /* shown over everything, not here */
                 sheet_place(cid, id, kid.node, s_nodes[cid]);
                 continue;
             }
