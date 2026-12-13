@@ -109,8 +109,13 @@ Size AzPanel::MeasureStack(float aw, float ah)
         float sw = fin(aw) ? aw - c.m[0] - c.m[2] : AZ_INF;
         float sh = fin(ah) ? ah - c.m[1] - c.m[3] : AZ_INF;
         Measure1(i, room_for(c.w, c.pct_w, aw, sw), room_for(c.h, c.pct_h, ah, sh));
-        c.mw = size_for(c.mw, c.fill_w, c.pct_w, aw, sw, c.max_w, c.min_w);
-        c.mh = size_for(c.mh, c.fill_h, c.pct_h, ah, sh, c.max_h, c.min_h);
+        /* A child that fills does not make the stack as large as the room
+           it was offered: it counts with its content, and is stretched
+           when the stack's own size is settled (the arrange).  The
+           composer's text box fills a stack that is only as tall as the
+           text. */
+        c.mw = size_for(c.mw, false, c.pct_w, aw, sw, c.max_w, c.min_w);
+        c.mh = size_for(c.mh, false, c.pct_h, ah, sh, c.max_h, c.min_h);
         if (c.mw + c.m[0] + c.m[2] > W) W = c.mw + c.m[0] + c.m[2];
         if (c.mh + c.m[1] + c.m[3] > H) H = c.mh + c.m[1] + c.m[3];
     }
@@ -151,6 +156,11 @@ void AzPanel::ArrangeStack(float w, float h)
 #define MAX_CROSS(c)   (row ? (c).max_h : (c).max_w)
 #define G_CROSS(c)     (row ? (c).gv : (c).gh)
 #define GROWS(c)       ((c).flex > 0 && !(c).shrink)
+/* What a child that grows grows from: its flexBasis, its content for
+   "auto" (a tag beside a name keeps its whole width, and it is the name,
+   which may shrink, that gives way), else nothing; at least its minimum. */
+#define BASE0(c)       (fin((c).basis) ? (c).basis : (c).basis_auto ? (c).auto_main : 0.0f)
+#define BASE(c)        ((fin(MIN_MAIN(c)) && BASE0(c) < MIN_MAIN(c)) ? MIN_MAIN(c) : BASE0(c))
 
 /* Is the child as large as the panel across it?  With align: stretch,
    unless it has a gravity or a cross size of its own; and when it asks to
@@ -170,8 +180,7 @@ void AzPanel::FlexSizes(float main_room, std::vector<float> &sizes)
         if (n++ > 0) used += gap;
         used += M_BEFORE(c) + M_AFTER(c);
         if (GROWS(c)) {
-            float base = fin(c.basis) ? c.basis : 0;
-            if (fin(MIN_MAIN(c)) && base < MIN_MAIN(c)) base = MIN_MAIN(c);
+            float base = BASE(c);
             sizes[i] = base;
             bases += base;
             weight += c.flex;
@@ -206,7 +215,10 @@ Size AzPanel::MeasureView(float aw, float ah)
         if (c.hidden || c.absolute) continue;
         if (n++ > 0) used += gap;
         used += M_BEFORE(c) + M_AFTER(c);
-        if (GROWS(c)) { grows = true; continue; }
+        if (GROWS(c)) {
+            grows = true;
+            if (!c.basis_auto || fin(c.basis)) continue;
+        }
         float left = (fin(main_room) && !shrinks) ? pos(main_room - used) : AZ_INF;
         float xroom = fin(cross_room) ? cross_room - X_BEFORE(c) - X_AFTER(c) : AZ_INF;
         /* a numeric flexBasis is a main size, even on a child that does not grow */
@@ -215,10 +227,13 @@ Size AzPanel::MeasureView(float aw, float ah)
                     : room_for(OWN_MAIN(c), PCT_MAIN(c), main_room, left);
         float croom = room_for(OWN_CROSS(c), PCT_CROSS(c), cross_room, xroom);
         if (row) Measure1(i, mroom, croom); else Measure1(i, croom, mroom);
+        /* (a child that fills the main axis counts with its content here,
+           and takes what is left over in the arrange) */
         float m = fin(c.basis) && !fin(OWN_MAIN(c)) ? c.basis
-                : size_for(MAIN(c), FILL_MAIN(c), PCT_MAIN(c), main_room, left, MAX_MAIN(c), MIN_MAIN(c));
+                : size_for(MAIN(c), false, PCT_MAIN(c), main_room, left, MAX_MAIN(c), MIN_MAIN(c));
         float x = size_for(CROSS(c), false, PCT_CROSS(c), cross_room, xroom, MAX_CROSS(c), MIN_CROSS(c));
         if (row) { c.mw = m; c.mh = x; } else { c.mh = m; c.mw = x; }
+        if (GROWS(c)) c.auto_main = m;      /* its content is what it grows from */
         used += m;
         if (x + X_BEFORE(c) + X_AFTER(c) > cross) cross = x + X_BEFORE(c) + X_AFTER(c);
     }
@@ -249,8 +264,11 @@ Size AzPanel::MeasureView(float aw, float ah)
         }
     }
 
-    /* the children that grow share what is left (in an unbounded room
-       there is nothing to share: they are as large as their content) */
+    /* the children that grow are measured in their shares of what is left,
+       so that text in them wraps where it will; but they count with their
+       content, and the shares are dealt out for good in the arrange, when
+       the panel's own size is known.  (A row is not as wide as the room it
+       was offered just because something in it would grow.) */
     if (grows) {
         std::vector<float> sizes;
         if (fin(main_room)) FlexSizes(main_room, sizes);
@@ -261,13 +279,13 @@ Size AzPanel::MeasureView(float aw, float ah)
             float croom = room_for(OWN_CROSS(c), PCT_CROSS(c), cross_room, xroom);
             float mroom = fin(main_room) ? sizes[i] : AZ_INF;
             if (row) Measure1(i, mroom, croom); else Measure1(i, croom, mroom);
-            float m = fin(main_room) ? sizes[i] : MAIN(c);
+            float m = MAIN(c);
             float x = size_for(CROSS(c), false, PCT_CROSS(c), cross_room, xroom, MAX_CROSS(c), MIN_CROSS(c));
             if (row) { c.mw = m; c.mh = x; } else { c.mh = m; c.mw = x; }
+            if (c.basis_auto && !fin(c.basis)) used -= c.auto_main;     /* counted above already */
             used += m;
             if (x + X_BEFORE(c) + X_AFTER(c) > cross) cross = x + X_BEFORE(c) + X_AFTER(c);
         }
-        if (fin(main_room) && used < main_room) used = main_room;
     }
     return row ? Size(pos(used), pos(cross)) : Size(pos(cross), pos(used));
 }
@@ -276,33 +294,57 @@ void AzPanel::ArrangeView(float w, float h)
 {
     float main_size = row ? w : h, cross_size = row ? h : w;
     float gap = row ? gap_x : gap_y;
-    std::vector<float> sizes;
+    /* The sizes along the main axis, now that the panel's own is known.
+       (Kept apart from what the measure found: an arrange may come again
+       without a measure, and nothing is measured from here, or a child
+       that answered differently would have the layout run in circles.) */
+    std::vector<float> mains(kids.size(), 0.0f), sizes;
     bool grows = false;
-    for (size_t i = 0; i < kids.size(); i++)
-        if (!kids[i].hidden && !kids[i].absolute && GROWS(kids[i])) grows = true;
-    if (grows) {
-        /* the room may not be what the measure was offered: share again.
-           (Nothing is measured from an arrange: a child that answers
-           differently would have the layout run in circles.) */
-        FlexSizes(main_size, sizes);
-        for (size_t i = 0; i < kids.size(); i++) {
-            AzChild &c = kids[i];
-            if (c.hidden || c.absolute || !GROWS(c)) continue;
-            if (row) c.mw = sizes[i]; else c.mh = sizes[i];
-        }
-    }
-
-    float used = 0;
+    int fills = -1;
+    float fixed = 0;
     int n = 0, autos = 0;
     for (size_t i = 0; i < kids.size(); i++) {
         AzChild &c = kids[i];
         if (c.hidden || c.absolute) continue;
-        if (n++ > 0) used += gap;
-        /* a child that fills the main axis and was measured in less room
-           than there turns out to be takes the rest */
-        used += M_BEFORE(c) + M_AFTER(c) + MAIN(c);
+        if (n++ > 0) fixed += gap;
+        fixed += M_BEFORE(c) + M_AFTER(c);
+        if (GROWS(c)) {
+            fixed += BASE(c);
+            grows = true;
+        } else {
+            mains[i] = MAIN(c);
+            fixed += mains[i];
+            if (fills < 0 && FILL_MAIN(c) && !fin(OWN_MAIN(c))) fills = (int)i;
+        }
         if (c.auto_m[row ? 0 : 1]) autos++;
         if (c.auto_m[row ? 2 : 3]) autos++;
+    }
+    if (fills >= 0 && main_size - fixed > 0.01f) {
+        /* a child that fills the main axis takes what the others leave;
+           one that would grow, coming after it, is left with its basis */
+        float v = mains[fills] + (main_size - fixed);
+        AzChild &f = kids[fills];
+        if (fin(MAX_MAIN(f)) && v > MAX_MAIN(f)) v = MAX_MAIN(f) > mains[fills] ? MAX_MAIN(f) : mains[fills];
+        mains[fills] = v;
+        for (size_t i = 0; i < kids.size(); i++) {
+            AzChild &c = kids[i];
+            if (c.hidden || c.absolute || !GROWS(c)) continue;
+            mains[i] = BASE(c);
+        }
+    } else if (grows) {
+        /* the children that grow share it by weight */
+        FlexSizes(main_size, sizes);
+        for (size_t i = 0; i < kids.size(); i++)
+            if (!kids[i].hidden && !kids[i].absolute && GROWS(kids[i])) mains[i] = sizes[i];
+    }
+
+    float used = 0;
+    n = 0;
+    for (size_t i = 0; i < kids.size(); i++) {
+        AzChild &c = kids[i];
+        if (c.hidden || c.absolute) continue;
+        if (n++ > 0) used += gap;
+        used += M_BEFORE(c) + M_AFTER(c) + mains[i];
     }
     float slack = main_size - used, at = 0, each_auto = 0, between = 0;
     if (autos > 0) each_auto = pos(slack) / autos;
@@ -321,7 +363,7 @@ void AzPanel::ArrangeView(float w, float h)
         else if (a0) off = pos(free);
         else if (a1) off = 0;
         else off = along(G_CROSS(c) ? G_CROSS(c) : (align == 1 ? 2 : align == 2 ? 3 : 0)) * free;
-        float m = MAIN(c), x = X_BEFORE(c) + off;
+        float m = mains[i], x = X_BEFORE(c) + off;
         if (row) els[i]->Arrange(Rect(at, x, pos(m), pos(xs)));
         else     els[i]->Arrange(Rect(x, at, pos(xs), pos(m)));
         at += m + M_AFTER(c) + (c.auto_m[row ? 2 : 3] ? each_auto : 0) + gap + between;

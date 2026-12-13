@@ -297,13 +297,7 @@ struct Realized {
     bool       at_hidden, at_hit;
     int        at_z;
     float      at_m[4];             /* margin: left, top, right, bottom */
-    int16_t    at_row, at_col, at_rspan, at_cspan;
     bool       is_box;              /* a kind that has children */
-    bool       box_grid;            /* a row/column whose panel is a Grid, not a StackPanel */
-    uint8_t    box_ha, box_va;      /* the container's own alignment */
-    bool       box_horizontal;      /* a StackPanel's orientation */
-    bool       defs_horizontal;     /* a Grid's rows or columns: */
-    std::vector<float> defs;        /* flex each, or -1 for one that fits its child */
     Windows::Foundation::EventRegistrationToken clip_token;   /* SizeChanged, while clipped */
     std::vector<int32_t> placed;   /* ids of the children in container, in order */
 };
@@ -317,15 +311,8 @@ static void realized_defaults(Realized &r)
     r.at_hit = true;
     r.at_z = 0;
     r.at_m[0] = r.at_m[1] = r.at_m[2] = r.at_m[3] = 0;
-    r.at_row = r.at_col = 0;
-    r.at_rspan = r.at_cspan = 1;
     r.is_box = false;
     r.az = nullptr;
-    r.box_grid = false;
-    r.box_ha = r.box_va = 3;
-    r.box_horizontal = false;
-    r.defs_horizontal = false;
-    r.defs.clear();
 }
 
 struct Kid {
@@ -369,11 +356,6 @@ static double perf_now_ms(void);
 #endif
 
 extern "C" void host_log(const char *msg);
-
-static bool is_flow_kind(viewkind_t vk)
-{
-    return vk == PVK_VIEW || vk == PVK_MODAL || vk == PVK_BANNER;
-}
 
 static bool is_layer_kind(viewkind_t vk)
 {
@@ -438,16 +420,6 @@ static Thickness get_thickness(const ViewNode *node, uint16_t prop_key)
         }
     }
     return Thickness(0);
-}
-
-/* "absolute" children are taken out of their parent's flow and laid over
-   it (press targets, focus rings, badges). */
-static bool child_absolute(const ViewNode *c)
-{
-    for (int32_t i = 0; i < c->prop_count; i++)
-        if (c->props[i].key == RK_ABSOLUTE)
-            return c->props[i].tag == WV_BOOL && c->props[i].v.boolean;
-    return false;
 }
 
 static bool flow_is_horizontal(const ViewNode *node)
@@ -2622,11 +2594,7 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
     r.clip_token.Value = 0;
     r.placed.clear();
 
-    if (is_flow_kind(vk)) {
-        /* the panel inside is made when the first children are laid out:
-           a StackPanel or a Grid, whichever they need */
-        r.el = ref new Border();
-    } else if (is_text_kind(vk)) {
+    if (is_text_kind(vk)) {
         auto tb = ref new TextBlock();
         if (text_boxed(node)) {
             /* a TextBlock paints nothing behind its text: the box is a
@@ -3082,27 +3050,9 @@ static SlotWant slot_want(const ViewNode *c, viewkind_t vk, Thickness extra)
         }
     }
 
-    Thickness m = Thickness(0);
-    if (is_flow_kind(vk) || is_layer_kind(vk))
-        m = get_thickness(c, PROP_MARGIN);
+    Thickness m = get_thickness(c, PROP_MARGIN);        /* every kind has one */
     m.Left += extra.Left; m.Top += extra.Top;
     m.Right += extra.Right; m.Bottom += extra.Bottom;
-    /* An overlaid child may hang over its parent's edge (the swipe-to-reply
-       icon starts past the end of its strip and is slid in).  Android draws
-       all of it; XAML cuts an element that is larger than the room its
-       margins leave it.  A negative margin on the far side leaves room for
-       its whole size without moving it. */
-    if (child_absolute(c)) {
-        double size;
-        if (prop_number(c, PROP_WIDTH, &size) && size > 0) {
-            if (ha == HorizontalAlignment::Left) m.Right -= size;
-            else if (ha == HorizontalAlignment::Right) m.Left -= size;
-        }
-        if (prop_number(c, PROP_HEIGHT, &size) && size > 0) {
-            if (va == VerticalAlignment::Top) m.Bottom -= size;
-            else if (va == VerticalAlignment::Bottom) m.Top -= size;
-        }
-    }
 
     double z = 0;
     w.ha = ha;
@@ -3147,24 +3097,6 @@ static void slot_apply(int32_t id, UIElement^ el, const SlotWant &w)
 static void base_slot(int32_t id, UIElement^ el, const ViewNode *c, viewkind_t vk, Thickness extra)
 {
     slot_apply(id, el, slot_want(c, vk, extra));
-}
-
-/* The element's cell in a Grid; a span below 1 is left as it is. */
-static void grid_place(int32_t id, UIElement^ el, int row, int col, int rspan, int cspan)
-{
-    auto it = s_nodes.find(id);
-    if (it == s_nodes.end()) return;
-    Realized &r = it->second;
-    if (rspan < 1) rspan = r.at_rspan;
-    if (cspan < 1) cspan = r.at_cspan;
-    if (row == r.at_row && col == r.at_col && rspan == r.at_rspan && cspan == r.at_cspan)
-        return;
-    auto fe = dynamic_cast<FrameworkElement^>(el);
-    if (!fe) return;
-    if (row != r.at_row) { Grid::SetRow(fe, row); r.at_row = (int16_t)row; }
-    if (col != r.at_col) { Grid::SetColumn(fe, col); r.at_col = (int16_t)col; }
-    if (rspan != r.at_rspan) { Grid::SetRowSpan(fe, rspan); r.at_rspan = (int16_t)rspan; }
-    if (cspan != r.at_cspan) { Grid::SetColumnSpan(fe, cspan); r.at_cspan = (int16_t)cspan; }
 }
 
 /* ---- Children of a view, a stack or a flow: Azimuth's own panel ---- */
@@ -3229,6 +3161,8 @@ static void az_child(const ViewNode *c, viewkind_t vk, Phoenicia::AzChild &a)
     a.shrink = false;
     a.absolute = a.hidden = false;
     a.basis = az_nan();
+    a.basis_auto = false;
+    a.auto_main = 0;
     a.flex = 0;
     for (int32_t i = 0; i < c->prop_count; i++) {
         const VtProp *p = &c->props[i];
@@ -3251,6 +3185,7 @@ static void az_child(const ViewNode *c, viewkind_t vk, Phoenicia::AzChild &a)
         case RK_FLEX_BASIS:
             if (p->tag == WV_F64) a.basis = (float)p->v.f64;
             else if (p->tag == WV_I32) a.basis = (float)p->v.i32;
+            else if (p->tag == WV_STR && p->v.str.data && strcmp(p->v.str.data, "auto") == 0) a.basis_auto = true;
             break;
         case RK_GRAVITY:
             if (p->tag == WV_STR && p->v.str.data) {
@@ -3347,7 +3282,6 @@ static void layout_children(const ViewNode *node, Realized &r, const std::vector
            image, content, overlays); the padding is its Border's */
         for (size_t i = 0; i < kids.size(); i++) {
             base_slot(kids[i].id, kids[i].el, kids[i].node, kids[i].vk, Thickness(0));
-            grid_place(kids[i].id, kids[i].el, 0, 0, 0, 0);
         }
     } else if (vk == PVK_NAVIGATOR) {
         /* only the indexed child shows (the last one without an index) */
@@ -3370,7 +3304,6 @@ static void layout_children(const ViewNode *node, Realized &r, const std::vector
             SlotWant w = slot_want(kids[i].node, kids[i].vk, Thickness(0));
             w.hidden = !show;
             slot_apply(kids[i].id, kids[i].el, w);
-            grid_place(kids[i].id, kids[i].el, 0, 0, 0, 0);
         }
     } else {
         for (size_t i = 0; i < kids.size(); i++)

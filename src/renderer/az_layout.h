@@ -32,7 +32,9 @@ struct AzChild {
     bool  auto_m[4];        /* marginAuto */
     float inset[4];         /* insetPct: fractions of the box, for an overlaid child */
     float flex;             /* grow weight; 0: none */
-    float basis;            /* flexBasis */
+    float basis;            /* flexBasis, a number */
+    bool  basis_auto;       /* flexBasis "auto": what it grows from is its content */
+    float auto_main;        /* that content size along the main axis, once measured */
     bool  shrink;
     unsigned char gh, gv;   /* gravity on each axis: 0 none, 1 start, 2 centre, 3 end */
     bool  absolute, hidden;
