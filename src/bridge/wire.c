@@ -405,8 +405,11 @@ int wire_walk_ops(const uint8_t *batch, size_t n, op_callback cb, void *ctx)
             break;
 
         case OP_SCROLLTO:
+            /* the node and where to scroll it: an object, passed on as
+               the op's props */
             if (rd_i32(&r, &id)) goto fail;
-            { Wv sv; if (dec_value(&r, &a, &sv)) goto fail; }
+            if (dec_value(&r, &a, &props)) goto fail;
+            has_props = props.tag == WV_OBJ;
             break;
 
         case OP_REQUESTFRAME:

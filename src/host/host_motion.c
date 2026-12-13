@@ -151,7 +151,7 @@ static uint32_t f_bits(float f)
 /* ---- Queue: what the engine has to be told, in order ----
  * Records are [op, view, a, b, n, n words]. */
 
-enum { Q_APPLY = 1, Q_VIEW_MOTION, Q_DECLARE, Q_DROP, Q_SIZE, Q_PAN };
+enum { Q_APPLY = 1, Q_VIEW_MOTION, Q_DECLARE, Q_DROP, Q_SIZE, Q_PAN, Q_SYSTEM };
 
 static int32_t *s_q;
 static int32_t  s_q_len, s_q_cap;
@@ -234,6 +234,13 @@ void host_motion_size(int32_t view, float w_dp, float h_dp)
     q_unlock();
 }
 
+void host_motion_system(int kind, int32_t key, float value)
+{
+    q_lock();
+    q_put(Q_SYSTEM, key, kind, (int32_t)f_bits(value), 0);
+    q_unlock();
+}
+
 void host_motion_pan(int32_t view, int state, const float f[11])
 {
     int32_t *dst;
@@ -293,6 +300,9 @@ static int q_flush(void)
             break;
         case Q_SIZE:
             s_m.size(env, cls, s_m.handle, r[1], (uint32_t)r[2], (uint32_t)r[3]);
+            break;
+        case Q_SYSTEM:
+            s_m.system(env, cls, s_m.handle, r[2], r[1], (uint32_t)r[3], f_bits(0));
             break;
         case Q_PAN:
             if (s_m.pan_at && n == 11) {

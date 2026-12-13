@@ -1605,6 +1605,11 @@ struct ListState {
     Border^       lead;         /* the rows before the window */
     Border^       trail;        /* the rows after it */
     int32_t       first, count, nrows;
+    uint32_t      goto_serial;  /* the node's ScrollTo request that was last taken up */
+    bool          goto_due;     /* it is still to be carried out */
+    bool          at_top;       /* when the rows last changed, the view was at the very top */
+    bool          tracked;      /* the motion engine follows this list's scrolling (viewMotion) */
+    float         told_offset;  /* the offset it was last told, or -1 */
     double        est;          /* height assumed for a row that is not here */
     bool          stick_end;    /* stickToEnd: starts at its end and follows it */
     bool          pinned;       /* the view is at the end */
@@ -1659,8 +1664,18 @@ static bool list_spacers(const ViewNode *node, Realized &r, ListState &L)
     L.nrows = (int32_t)r.container->Children->Size;
     L.count = prop_number(node, RK_COUNT, &v) ? (int32_t)v : L.first + L.nrows;
     if (L.count < L.first + L.nrows) L.count = L.first + L.nrows;
-    if (L.nrows > 0 && r.container->ActualHeight > 0)
-        L.est = r.container->ActualHeight / L.nrows;
+    /* what a row that is not here is taken to be: the average of the rows
+       that have been laid out (not the panel's height over its children:
+       the height is of the last layout, the children of now) */
+    {
+        double sum = 0;
+        int laid = 0;
+        for (int32_t i = 0; i < L.nrows; i++) {
+            auto fe = dynamic_cast<FrameworkElement^>(r.container->Children->GetAt((unsigned)i));
+            if (fe && fe->ActualHeight > 0) { sum += fe_outer_height(fe); laid++; }
+        }
+        if (laid > 0) L.est = sum / laid;
+    }
     double lead = L.first * L.est;
     double trail = (L.count - L.first - L.nrows) * L.est;
     bool changed = false;
@@ -1681,7 +1696,14 @@ static void list_take_anchor(int32_t id, Realized &r)
     auto it = s_lists.find(id);
     if (it == s_lists.end()) return;
     ListState &L = it->second;
+    if (L.settle) return;       /* the last change is not laid out yet: what was noted then stands */
     L.has_anchor = false;
+    /* A view at the very top stays there: rows that come in above the ones
+       on screen (the guest fills a list in from the middle, and so does
+       the making of rows a few at a time) are then simply the new top, as
+       in a list that was never scrolled.  Holding a row still is for a
+       view that has been moved. */
+    L.at_top = L.sv->VerticalOffset < 1.0;
     if (L.stick_end && L.pinned) return;        /* it follows its end instead */
     double top = list_rows_top(L);
     unsigned int n = r.container->Children->Size;
@@ -1773,6 +1795,81 @@ static void list_report(int32_t id, bool scrolling, bool force)
     L.near_start = near_start;
 }
 
+#define RK_VIEW_MOTION 740
+
+/* A view whose motion follows a scroll (a server's banner and header, which
+   tuck away as the channel list moves) reads how far the scrolling view is
+   scrolled from the motion engine, and the engine has it from the host:
+   Leyline tells it on every frame the offset changed (oh/v1.java), for the
+   scrolling views that carry a viewMotion. */
+static void list_tell_offset(int32_t id, ListState &L)
+{
+    if (!L.tracked) return;
+    float off = (float)L.sv->VerticalOffset;
+    if (off < 0) off = 0;
+    if (fabs(off - L.told_offset) < 0.25f) return;
+    L.told_offset = off;
+    host_motion_system(4, id, off);
+}
+
+/* Carries out the node's ScrollTo, if the list has its sizes.  The row may
+   be one the guest has not sent: then the place is reckoned from the
+   height of the rows that are here, the guest sends the rows for it, and
+   the view is held on them as on any other change of window. */
+static void list_goto(int32_t id, Realized &r, ListState &L)
+{
+    if (!L.goto_due) return;
+    double vh = L.sv->ViewportHeight;
+    if (!(vh > 0)) return;                  /* not laid out yet: later */
+    int32_t index = -1;
+    int align = 0;
+    bool animated = false;
+    double before = 0, after = 0;
+    view_tree_lock();
+    const ViewNode *node = view_tree_get(id);
+    if (node) {
+        index = node->scroll_to.index;
+        align = node->scroll_to.align;
+        animated = node->scroll_to.animated != 0;
+        before = node->scroll_to.offset;
+        after = node->scroll_to.end_offset;
+    }
+    view_tree_unlock();
+    L.goto_due = false;
+    if (index < 0) return;
+
+    double est = L.est > 1 ? L.est : 48, top, height = est;
+    if (index < L.first) {
+        top = L.outer->Margin.Top + index * est;
+    } else {
+        /* past the rows before the window, and the rows here up to it */
+        top = L.outer->Margin.Top + L.lead->ActualHeight;
+        int32_t here = (int32_t)r.container->Children->Size;
+        for (int32_t i = 0; i < here && L.first + i <= index; i++) {
+            auto fe = dynamic_cast<FrameworkElement^>(r.container->Children->GetAt((unsigned)i));
+            double h = fe && fe->ActualHeight > 0 ? fe_outer_height(fe) : est;
+            if (L.first + i == index) height = h; else top += h;
+        }
+        if (index >= L.first + here) top += (index - L.first - here) * est;
+    }
+    double now = L.sv->VerticalOffset, to;
+    if (align == 1) to = top - (vh - height) / 2;
+    else if (align == 2) to = top + height + after - vh;
+    else if (align == 3) {
+        if (top - before < now) to = top - before;
+        else if (top + height + after > now + vh) to = top + height + after - vh;
+        else return;                        /* in view already */
+    } else to = top - before;
+    if (to < 0) to = 0;
+    L.pinned = false;
+    L.has_anchor = false;
+    L.sv->ChangeView(nullptr, to, nullptr, !animated);
+    char lb[140];
+    _snprintf(lb, sizeof(lb), "[azimuth] list %d scrolls to row %d: offset %.0f -> %.0f", (int)id, (int)index, now, to);
+    lb[sizeof(lb) - 1] = 0;
+    host_log(lb);
+}
+
 /* After a layout pass that changed the list: spacers first (they move
    everything, so that takes another pass), then the anchor row goes back
    where it was, or the view back to the end. */
@@ -1795,6 +1892,9 @@ static void list_settle(int32_t id)
     if (L.stick_end && L.pinned) {
         if (L.sv->VerticalOffset < L.sv->ScrollableHeight - 0.5)
             L.sv->ChangeView(nullptr, L.sv->ScrollableHeight, nullptr, true);
+    } else if (L.at_top && !L.goto_due) {
+        if (L.sv->VerticalOffset > 0.5)
+            L.sv->ChangeView(nullptr, 0.0, nullptr, true);
     } else if (L.has_anchor) {
         auto row = L.anchor.Resolve<FrameworkElement>();
         double top = 0;
@@ -1802,6 +1902,8 @@ static void list_settle(int32_t id)
             L.sv->ChangeView(nullptr, L.sv->VerticalOffset + (top - L.anchor_top), nullptr, true);
     }
     L.has_anchor = false;
+    list_goto(id, r, L);
+    list_tell_offset(id, L);
     list_report(id, false, false);
 }
 
@@ -1819,6 +1921,7 @@ static void list_changed(const ViewNode *node, Realized &r, bool fresh)
         if (node->props[i].key == RK_SCROLL_INDICATOR && node->props[i].tag == WV_BOOL)
             hide_bar = !node->props[i].v.boolean;
     L.sv->VerticalScrollBarVisibility = hide_bar ? ScrollBarVisibility::Hidden : ScrollBarVisibility::Auto;
+    L.tracked = find_prop(node, RK_VIEW_MOTION) != NULL;
     list_spacers(node, r, L);
     L.settle = true;
 }
@@ -1830,6 +1933,7 @@ static void list_view_changed(int32_t id, bool intermediate)
     ListState &L = it->second;
     if (!L.settle)
         L.pinned = L.sv->VerticalOffset >= L.sv->ScrollableHeight - 2;
+    list_tell_offset(id, L);
     list_report(id, intermediate, !intermediate);
     if (!intermediate)
         host_list_event(id, "scrollSettle");
@@ -1856,6 +1960,11 @@ static void list_create(int32_t id, Realized &r)
                                 Windows::UI::Xaml::Input::ManipulationModes::System;
     L.sv->VerticalScrollBarVisibility = ScrollBarVisibility::Auto;
     L.first = L.count = L.nrows = 0;
+    L.goto_serial = 0;
+    L.goto_due = false;
+    L.at_top = true;
+    L.tracked = false;
+    L.told_offset = -1;
     L.est = 48;
     L.stick_end = L.pinned = false;
     L.settle = false;
@@ -2668,7 +2777,12 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
         else fe->ClearValue(FrameworkElement::WidthProperty);
         if (prop_number(node, PROP_HEIGHT, &v) && v > 0) fe->Height = v;
         else fe->ClearValue(FrameworkElement::HeightProperty);
-        if (vk == PVK_LIST) list_changed(node, r, fresh);
+        if (vk == PVK_LIST) {
+            /* where the view is, before anything moves (the rows may be
+               about to change too: what is noted here then stands) */
+            if (!fresh) list_take_anchor(node->id, r);
+            list_changed(node, r, fresh);
+        }
         r.el->Opacity = prop_number(node, PROP_OPACITY, &opacity) ? opacity : 1.0;
     } else if (vk != PVK_INPUT) {
         auto fe = dynamic_cast<FrameworkElement^>(r.el);
@@ -3560,6 +3674,8 @@ static void sheets_settle(int32_t root_id)
     }
 }
 
+static std::vector<int32_t> s_goto;     /* lists with a ScrollTo to carry out after this pass */
+
 static UIElement^ sync_node(int32_t id, bool *changed, int depth)
 {
     *changed = false;
@@ -3627,6 +3743,14 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
     if (r.motion_rev != view_tree_node_motion_rev(node)) {
         apply_motion(node, r);
         r.motion_rev = view_tree_node_motion_rev(node);
+    }
+    if (vk == PVK_LIST && node->scroll_to.serial) {
+        auto lit = s_lists.find(id);
+        if (lit != s_lists.end() && lit->second.goto_serial != node->scroll_to.serial) {
+            lit->second.goto_serial = node->scroll_to.serial;
+            lit->second.goto_due = true;
+            s_goto.push_back(id);           /* carried out when the pass is over */
+        }
     }
 
     if (r.is_box) {
@@ -4355,6 +4479,18 @@ static void do_render(void)
             host_log("[azimuth] post-render step failed");
         }
         if (!s_nodes.empty()) s_renders++;
+        /* the lists the guest wants scrolled somewhere */
+        if (!s_goto.empty()) {
+            std::vector<int32_t> ids;
+            ids.swap(s_goto);
+            for (size_t i = 0; i < ids.size(); i++) {
+                auto lit = s_lists.find(ids[i]);
+                auto rit = s_nodes.find(ids[i]);
+                try {
+                    if (lit != s_lists.end() && rit != s_nodes.end()) list_goto(ids[i], rit->second, lit->second);
+                } catch (...) { }
+            }
+        }
     } while (s_again);
 
     s_in_render = false;

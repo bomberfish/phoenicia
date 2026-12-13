@@ -1037,6 +1037,48 @@ static void ops_cb(uint8_t op, int32_t id,
         s_focused = id;
         s_focus_request = id;
         break;
+    case OP_SCROLLTO: {
+        /* Leyline's list spec (modules/zm.java): index, align, offset,
+           endOffset, animated, by the view props' key numbers */
+        int32_t i;
+        slot = ht_find(id);
+        if (!slot || !props || props->tag != WV_OBJ)
+            return;
+        slot->node.scroll_to.index = -1;
+        slot->node.scroll_to.offset = 0;
+        slot->node.scroll_to.end_offset = 0;
+        slot->node.scroll_to.align = 0;
+        slot->node.scroll_to.animated = 0;
+        for (i = 0; i < props->v.obj.n; i++) {
+            const Wv *v = &props->v.obj.vals[i];
+            int64_t num = 0;
+            switch (props->v.obj.keys[i]) {
+            case 252: if (fv_number(v, &num)) slot->node.scroll_to.index = (int32_t)num; break;
+            case 317: if (v->tag == WV_F64) slot->node.scroll_to.offset = (float)v->v.f64;
+                      else if (fv_number(v, &num)) slot->node.scroll_to.offset = (float)num;
+                      break;
+            case 582: if (v->tag == WV_F64) slot->node.scroll_to.end_offset = (float)v->v.f64;
+                      else if (fv_number(v, &num)) slot->node.scroll_to.end_offset = (float)num;
+                      break;
+            case 73:  slot->node.scroll_to.animated = wv_truthy(v) ? 1 : 0; break;
+            case 63:
+                if (v->tag == WV_STR && v->v.str.len > 0) {
+                    char c0 = (char)v->v.str.data[0];
+                    slot->node.scroll_to.align = c0 == 'c' ? 1 : c0 == 'e' ? 2 : c0 == 'v' ? 3 : 0;
+                }
+                break;
+            default: break;
+            }
+        }
+        if (!++slot->node.scroll_to.serial)
+            slot->node.scroll_to.serial = 1;
+        fprintf(stderr, "[view_tree] scrollTo node=%d index=%d align=%d offset=%g animated=%d (%d fields)\n",
+                (int)id, (int)slot->node.scroll_to.index, (int)slot->node.scroll_to.align,
+                (double)slot->node.scroll_to.offset, (int)slot->node.scroll_to.animated,
+                (int)props->v.obj.n);
+        touch(&slot->node);
+        break;
+    }
     case OP_REQUESTFRAME:
         s_frame_requested = 1;
         break;

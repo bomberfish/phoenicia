@@ -124,6 +124,16 @@ typedef struct {
     uint32_t    motion_rev;
     uint8_t     motion_dirty;
     uint8_t     touched;        /* in the list view_tree_take_touched hands out */
+    /* The last ScrollTo op for this node (a list): bring row "index" into
+     * view.  serial counts the requests; 0: there has been none. */
+    struct {
+        uint32_t serial;
+        int32_t  index;         /* the row, counted over the whole list */
+        float    offset;        /* dp to leave before it (align start) */
+        float    end_offset;    /* dp to leave after it (align end) */
+        uint8_t  align;         /* 0 start, 1 center, 2 end, 3 visible */
+        uint8_t  animated;
+    } scroll_to;
 } ViewNode;
 
 void view_tree_init(void);

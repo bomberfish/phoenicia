@@ -39,6 +39,15 @@ void host_motion_size(int32_t view, float w_dp, float h_dp);
  * travel used up before the drag began, the move count or NaN).  Any thread. */
 void host_motion_pan(int32_t view, int state, const float f[11]);
 
+/* An input of the engine's (nativeSystem), as Leyline feeds them; key is 0
+ * where the kind has none.  The kinds used here:
+ *    3, 4   how far a scrolling view is scrolled, sideways and down, in dp
+ *           from the start of its content; key is the view.  Views whose
+ *           viewMotion follows a scroll (a header that tucks away as its
+ *           list moves) read it.
+ * Any thread; the engine runs a frame for it. */
+void host_motion_system(int kind, int32_t key, float value);
+
 void host_motion_stop(void);
 
 #ifdef __cplusplus
