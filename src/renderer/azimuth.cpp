@@ -28,6 +28,7 @@
 #include <string>
 #include <map>
 #include <set>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -1134,6 +1135,130 @@ static bool res_into(Border^ box, const char *src, bool has_tint, uint32_t tint,
     return true;
 }
 
+/* ---- Pictures from the phone: picked://<handle> ----
+ * The system's own thumbnail of the file behind a MediaPicker handle
+ * (wp_media.h).  A grid of them is heavy for the phone, so:
+ *  - a tile of the photo grid asks for the kind of thumbnail the phone's
+ *    own picture grids show (small, and cut to a fixed shape), at the size
+ *    of the tile; any other picture, and a tile for which the phone has no
+ *    such thumbnail, asks as before (the whole picture, in its own shape);
+ *  - only a few are being made at a time, in the order they were asked for,
+ *    and one whose cell has gone or shows another picture by its turn is
+ *    not made at all;
+ *  - those made are kept, so a cell that scrolls back has its picture at
+ *    once.
+ * All of it runs on the UI thread. */
+
+struct ThumbWait {
+    std::string handle;
+    unsigned    px;
+    bool        plain;          /* the whole picture, in its own shape */
+    Platform::WeakReference box;
+    String^     tag;
+};
+static std::map<std::string, Imaging::BitmapImage^> s_thumbs;
+static std::deque<std::string> s_thumb_keys;        /* of s_thumbs, oldest first */
+static std::deque<ThumbWait>   s_thumb_queue;
+static int s_thumb_busy;
+static int s_thumb_made, s_thumb_plain;             /* since the queue was last empty, for the log */
+static ULONGLONG s_thumb_since;
+#define THUMBS_AT_ONCE 3
+#define THUMBS_KEPT    72       /* about 170 KB each at the grid's size */
+
+static std::string thumb_key(const ThumbWait &w)
+{
+    char px[16];
+    _snprintf(px, sizeof(px), "|%u", w.px);
+    px[sizeof(px) - 1] = 0;
+    return w.handle + px;
+}
+
+static void thumb_show(const ThumbWait &w, Imaging::BitmapImage^ bmp)
+{
+    auto box = w.box.Resolve<Border>();
+    /* still there, and still showing this picture? */
+    if (!box || String::CompareOrdinal(dynamic_cast<String^>(box->Tag), w.tag) != 0) return;
+    if (auto brush = dynamic_cast<ImageBrush^>(box->Background)) brush->ImageSource = bmp;
+}
+
+static void thumb_keep(const std::string &key, Imaging::BitmapImage^ bmp)
+{
+    if (s_thumbs.find(key) == s_thumbs.end()) s_thumb_keys.push_back(key);
+    s_thumbs[key] = bmp;
+    while (s_thumb_keys.size() > THUMBS_KEPT) {
+        s_thumbs.erase(s_thumb_keys.front());
+        s_thumb_keys.pop_front();
+    }
+}
+
+static void thumb_pump(void)
+{
+    while (s_thumb_busy < THUMBS_AT_ONCE && !s_thumb_queue.empty()) {
+        ThumbWait w = s_thumb_queue.front();
+        s_thumb_queue.pop_front();
+        auto box = w.box.Resolve<Border>();
+        if (!box || String::CompareOrdinal(dynamic_cast<String^>(box->Tag), w.tag) != 0)
+            continue;                   /* scrolled away since it was asked for */
+        std::string key = thumb_key(w);
+        auto hit = s_thumbs.find(key);
+        if (hit != s_thumbs.end()) {    /* made for another cell in the meantime */
+            thumb_show(w, hit->second);
+            continue;
+        }
+        auto file = wp_media_storage_file(w.handle.c_str());
+        if (!file) continue;
+        Windows::Foundation::IAsyncOperation<Windows::Storage::FileProperties::StorageItemThumbnail^>^ asked = nullptr;
+        try {
+            if (w.plain)
+                asked = file->GetThumbnailAsync(Windows::Storage::FileProperties::ThumbnailMode::SingleItem, w.px);
+            else
+                /* "resize": at the size asked for, not that size times the
+                   screen's scale, which is what the phone does unasked */
+                asked = file->GetThumbnailAsync(Windows::Storage::FileProperties::ThumbnailMode::PicturesView, w.px,
+                                                Windows::Storage::FileProperties::ThumbnailOptions::ResizeThumbnail);
+        } catch (...) {
+            asked = nullptr;
+        }
+        if (asked == nullptr) continue;
+        s_thumb_busy++;
+        concurrency::create_task(asked)
+        .then([w, key](concurrency::task<Windows::Storage::FileProperties::StorageItemThumbnail^> t) {
+            s_thumb_busy--;
+            bool made = false;
+            try {
+                auto thumb = t.get();
+                /* an icon is what the phone gives when it has no picture of
+                   that kind for the file */
+                if (thumb != nullptr && thumb->Size > 0 &&
+                    (w.plain || thumb->Type == Windows::Storage::FileProperties::ThumbnailType::Image)) {
+                    auto bmp = ref new Imaging::BitmapImage();
+                    bmp->SetSource(thumb);
+                    thumb_keep(key, bmp);
+                    thumb_show(w, bmp);
+                    made = true;
+                    s_thumb_made++;
+                    if (w.plain) s_thumb_plain++;
+                }
+            } catch (...) {
+            }
+            if (!made && !w.plain) {
+                ThumbWait again = w;
+                again.plain = true;
+                s_thumb_queue.push_front(again);
+            }
+            thumb_pump();
+            if (s_thumb_busy == 0 && s_thumb_queue.empty() && s_thumb_made > 0) {
+                char lb[120];
+                _snprintf(lb, sizeof(lb), "[media] thumbnails: %d made (%d of them whole pictures) in %u ms",
+                          s_thumb_made, s_thumb_plain, (unsigned)(GetTickCount64() - s_thumb_since));
+                lb[sizeof(lb) - 1] = 0;
+                host_log(lb);
+                s_thumb_made = s_thumb_plain = 0;
+            }
+        }, concurrency::task_continuation_context::use_current());
+    }
+}
+
 /* An image is a Border painted with an ImageBrush: the brush gives the
    fit modes, and the border's corner radius rounds it (avatars are
    radius 9999), which a bare Image cannot do on 8.1.
@@ -1242,29 +1367,45 @@ static void apply_image(Border^ box, const ViewNode *node, bool fresh)
         return;
     if (src && strncmp(src, "picked://", 9) == 0) {
         /* a picture from the phone, known by its MediaPicker handle: the
-           system's own thumbnail of it, at about the size shown */
+           system's own thumbnail of it, at about the size shown (see
+           "Pictures from the phone") */
         String^ tag = to_pstr(src);
         if (String::CompareOrdinal(dynamic_cast<String^>(box->Tag), tag) == 0) return;
         box->Tag = tag;
         brush->ImageSource = nullptr;
-        auto file = wp_media_storage_file(src);
-        if (!file) return;
-        double side = (has_w && w > h ? w : h) * view_scale();
-        unsigned px = side >= 64 ? (unsigned)side : 256;
-        Platform::WeakReference wbox(box);
-        concurrency::create_task(file->GetThumbnailAsync(
-            Windows::Storage::FileProperties::ThumbnailMode::SingleItem, px))
-        .then([wbox, tag](concurrency::task<Windows::Storage::FileProperties::StorageItemThumbnail^> t) {
-            try {
-                auto thumb = t.get();
-                auto b = wbox.Resolve<Border>();
-                if (!thumb || !b || String::CompareOrdinal(dynamic_cast<String^>(b->Tag), tag) != 0) return;
-                auto bmp = ref new Imaging::BitmapImage();
-                bmp->SetSource(thumb);
-                if (auto br = dynamic_cast<ImageBrush^>(b->Background)) br->ImageSource = bmp;
-            } catch (...) {
-            }
-        }, concurrency::task_continuation_context::use_current());
+        /* The size shown, in dp.  A tile of the photo grid fills the view
+           it is in, both ways: then that view's size is the picture's. */
+        double bw = w, bh = h;
+        if ((fill_w && bw <= 0) || (fill_h && bh <= 0)) {
+            const ViewNode *around = view_tree_get(view_tree_parent_of(node->id));
+            if (around && fill_w && bw <= 0 && prop_number(around, PROP_WIDTH, &v) && v > 0) bw = v;
+            if (around && fill_h && bh <= 0 && prop_number(around, PROP_HEIGHT, &v) && v > 0) bh = v;
+        }
+        double side = (bw > bh ? bw : bh) * view_scale();
+        /* a small, about square picture that is cut to fill its box */
+        bool tile = st == Stretch::UniformToFill && bw > 0 && bh > 0 && bw <= 160 && bh <= 160 &&
+                    bw <= bh * 1.4 && bh <= bw * 1.4;
+        ThumbWait ask;
+        ask.handle = src;
+        ask.plain = !tile;
+        if (tile) {
+            /* that kind of thumbnail is about 190 wide and 130 high whatever
+               the picture's shape: its short side has to cover the tile */
+            ask.px = (unsigned)(side * 190 / 130 + 0.5);
+        } else {
+            ask.px = side >= 64 ? (unsigned)side : 256;
+        }
+        ask.box = Platform::WeakReference(box);
+        ask.tag = tag;
+        auto hit = s_thumbs.find(thumb_key(ask));
+        if (hit != s_thumbs.end()) {
+            brush->ImageSource = hit->second;
+            return;
+        }
+        if (s_thumb_busy == 0 && s_thumb_queue.empty() && s_thumb_made == 0)
+            s_thumb_since = GetTickCount64();
+        s_thumb_queue.push_back(ask);
+        thumb_pump();
         return;
     }
     String^ want = to_pstr(src);

@@ -14,7 +14,8 @@
  *   158 pick           -> @picked 334    {id, files, [error]}
  *   159 read           -> empty reply, then @read 338 {id, [error]} + bytes
  *   160 release        (nothing)
- *   161 watch          (nothing: the library is listed anew each time)
+ *   161 watch          -> @libraryChanged 326, when a listing made behind
+ *                         an answer shows other pictures than the answer had
  *   470 describe       -> @described 471 {id, files}
  *
  * The files themselves are the platform's business (wp_media.h).
@@ -45,12 +46,14 @@ extern void host_log(const char *msg);
 #define K_MIME      498
 #define K_HEIGHT    499
 #define K_MAX       509
+#define K_ON        511
 #define K_HANDLES   512
 #define K_MAX_BYTES 513
 #define K_FILES     514
 #define K_DIGEST    1715
 
 #define EV_LIBRARY   325
+#define EV_CHANGED   326
 #define EV_PICKED    334
 #define EV_READ      338
 #define EV_DESCRIBED 471
@@ -148,6 +151,24 @@ static void read_event(int32_t id, const uint8_t *data, size_t len, int64_t tota
     args = ww_take(&w, &args_len);
     if (args) {
         host_send_event(EV_READ, args, args_len, error ? NULL : data, error ? 0 : len);
+        free(args);
+    }
+}
+
+/* The library is not what the guest was last told: an empty record, and
+   the guest asks for the library again. */
+static void library_changed(void *ctx)
+{
+    WireWriter w;
+    uint8_t *args;
+    size_t args_len;
+    (void)ctx;
+
+    ww_init(&w);
+    ww_object(&w, 0);
+    args = ww_take(&w, &args_len);
+    if (args) {
+        host_send_event(EV_CHANGED, args, args_len, NULL, 0);
         free(args);
     }
 }
@@ -254,7 +275,14 @@ static jobject media_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
             wp_media_describe((int32_t)id, handles, n, files_event, (void *)(intptr_t)EV_DESCRIBED);
         break;
     }
-    case 161:   /* watch */
+    case 161: { /* watch */
+        const Wv *on = wv_obj_get(&args, K_ON);
+        if (on && on->tag == WV_BOOL && on->v.boolean)
+            wp_media_watch(library_changed, NULL);
+        else
+            wp_media_watch(NULL, NULL);
+        break;
+    }
     default:
         break;
     }

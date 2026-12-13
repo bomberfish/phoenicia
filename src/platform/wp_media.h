@@ -33,8 +33,22 @@ typedef void (*wp_media_files_cb)(int32_t id, const char *status,
 typedef void (*wp_media_read_cb)(int32_t id, const uint8_t *data, size_t len,
                                  int64_t total_size, const char *error, void *ctx);
 
-/* The newest pictures of the phone's photo library, at most max. */
+/* The newest pictures of the phone's photo library, at most max, newest
+ * first.  Their width and height are left 0: the phone gives them only by
+ * opening each file, and the grid does not need them.  The listing is kept:
+ * a later call is answered from it at once, and the library is then listed
+ * again behind the answer (see wp_media_watch). */
 void wp_media_library(int32_t id, int max, wp_media_files_cb cb, void *ctx);
+
+/* Who is told when a listing made behind an answer shows other pictures
+ * than the answer had (NULL: nobody).  No notice from the phone is relied
+ * on, so a change is only seen when the library is asked for. */
+typedef void (*wp_media_changed_cb)(void *ctx);
+void wp_media_watch(wp_media_changed_cb cb, void *ctx);
+
+/* The library may have changed while the app was away (a photo taken): the
+ * next call lists it anew instead of answering from the kept listing. */
+void wp_media_library_stale(void);
 
 /* The system picker.  kind: "files" for any file, "images" for pictures,
  * else pictures and videos.  The app is suspended while the picker is up

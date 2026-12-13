@@ -55,6 +55,8 @@ App::App()
     Resuming += ref new Windows::Foundation::EventHandler<Object^>(
         [](Object^ sender, Object^ args) {
             host_log("[app] resuming");
+            /* a photo may have been taken while the app was away */
+            wp_media_library_stale();
             /* the theme may have been changed in the phone's settings */
             try {
                 Windows::ApplicationModel::Core::CoreApplication::MainView->CoreWindow->Dispatcher->RunAsync(
