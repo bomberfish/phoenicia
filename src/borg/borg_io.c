@@ -101,8 +101,40 @@ int borg_fd_get_type(int fd)
  * Path translation: forward slashes → backslashes, Android paths → local
  * ====================================================================== */
 
-/* TODO: map /data/data/com.discord → app local storage */
+/* Where the guest's own files live.  Until the host names a folder
+   (borg_set_guest_data_dir) a path under /data/data/<package>/ lands at
+   the root of the drive, where nothing can be written: the guest keeps its
+   data through the host's modules and has had no files of its own.  The
+   voice engine does have some (its end-to-end encryption identity,
+   "Discord Key Storage/<id>.key"), and finds their folder from the
+   process's name in /proc/self/cmdline, so with a folder named that file
+   exists too, and says "com.discord". */
+static wchar_t g_guest_dir[MAX_PATH];           /* no trailing separator; empty for none */
+static wchar_t g_guest_cmdline[MAX_PATH];       /* the stand-in for /proc/self/cmdline */
 static const wchar_t *g_app_local_path = L"\\";
+
+void borg_set_guest_data_dir(const char *utf8_dir)
+{
+    wchar_t base[MAX_PATH];
+    HANDLE h;
+    static const char name[] = "com.discord";   /* with its terminator: the file is the argv, NUL-separated */
+    DWORD wrote = 0;
+
+    if (!utf8_dir || !*utf8_dir) return;
+    if (!MultiByteToWideChar(CP_UTF8, 0, utf8_dir, -1, base, MAX_PATH)) return;
+    _snwprintf(g_guest_dir, MAX_PATH, L"%s\\guest", base);
+    g_guest_dir[MAX_PATH - 1] = 0;
+    CreateDirectoryW(g_guest_dir, NULL);
+    _snwprintf(g_guest_cmdline, MAX_PATH, L"%s\\cmdline", g_guest_dir);
+    g_guest_cmdline[MAX_PATH - 1] = 0;
+    h = CreateFile2(g_guest_cmdline, GENERIC_WRITE, 0, CREATE_ALWAYS, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        WriteFile(h, name, (DWORD)sizeof(name), &wrote, NULL);
+        CloseHandle(h);
+    } else {
+        g_guest_cmdline[0] = 0;
+    }
+}
 
 void borg_translate_path(const char *linux_path, wchar_t *win_path, size_t max_chars)
 {
@@ -117,10 +149,17 @@ void borg_translate_path(const char *linux_path, wchar_t *win_path, size_t max_c
         if (slash) rest = slash + 1;
         else rest = "";
 
-        len = _snwprintf(win_path, max_chars, L"%s%S",
-                         g_app_local_path, rest);
+        if (g_guest_dir[0])
+            len = _snwprintf(win_path, max_chars, L"%s\\%S", g_guest_dir, rest);
+        else
+            len = _snwprintf(win_path, max_chars, L"%s%S",
+                             g_app_local_path, rest);
     }
     else if (strncmp(linux_path, "/proc/", 6) == 0) {
+        if (g_guest_cmdline[0] && strcmp(linux_path, "/proc/self/cmdline") == 0) {
+            _snwprintf(win_path, max_chars, L"%s", g_guest_cmdline);
+            return;
+        }
         /* Stub /proc paths */
         _snwprintf(win_path, max_chars, L"NUL");
         return;

@@ -15,6 +15,7 @@ int *borg___errno(void);
 
 /* Android system properties */
 int __system_property_get(const char *name, char *value);
+void borg_set_sdk_level(int level);     /* what ro.build.version.sdk says */
 
 /* Process / thread identity */
 borg_pid_t borg_getpid(void);

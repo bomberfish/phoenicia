@@ -63,6 +63,11 @@ int   borg_msync(void *addr, size_t length, int flags);
 /* --- poll --- */
 int borg_poll(struct borg_pollfd *fds, unsigned int nfds, int timeout);
 
+/* The folder the guest's own files go to: what it opens under
+ * /data/data/<package>/ lands in <dir>\guest from then on, and
+ * /proc/self/cmdline names the process "com.discord".  UTF-8. */
+void borg_set_guest_data_dir(const char *utf8_dir);
+
 /* --- misc --- */
 int borg_isatty(int fd);
 

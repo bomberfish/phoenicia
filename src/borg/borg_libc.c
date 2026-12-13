@@ -8,6 +8,7 @@
 
 #include "borg_libc.h"
 #include "borg_types.h"
+#include "borg_io.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -64,12 +65,22 @@ static void set_errno_from_win32(void)
  * Android system properties
  * ====================================================================== */
 
+/* The Android API level the guest is told.  21 from the start; the voice
+   engine refuses anything under 24 and uses AAudio only from 28, so the
+   host raises it before it makes the engine (borg_set_sdk_level). */
+static int g_sdk_level = 21;
+
+void borg_set_sdk_level(int level)
+{
+    g_sdk_level = level;
+}
+
 int __system_property_get(const char *name, char *value)
 {
     if (!name || !value) return 0;
 
     if (strcmp(name, "ro.build.version.sdk") == 0)
-        return sprintf(value, "%d", 21);
+        return sprintf(value, "%d", g_sdk_level);
     if (strcmp(name, "ro.build.version.release") == 0)
         return sprintf(value, "5.0");
     if (strcmp(name, "ro.product.model") == 0)
@@ -179,7 +190,11 @@ int borg_stat(const char *path, struct borg_stat *buf)
     wchar_t wpath[MAX_PATH];
     WIN32_FILE_ATTRIBUTE_DATA attr;
 
-    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH);
+    /* the guest's own files are where borg_io puts them */
+    if (path && strncmp(path, "/data/data/", 11) == 0)
+        borg_translate_path(path, wpath, MAX_PATH);
+    else
+        MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH);
     if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &attr)) {
         set_errno_from_win32();
         return -1;
