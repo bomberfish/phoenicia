@@ -53,6 +53,25 @@ void wp_video_dec_release(WpVideoDec *d, WpVideoFrame *f);
 /* How many frames came out and how much they cost, for the log. */
 void wp_video_dec_close(WpVideoDec *d);
 
+/* A view: decoded GPU frames shown in a XAML SwapChainPanel.  Counted:
+   made with one reference; wp_video_view_release drops one. */
+typedef struct WpVideoView WpVideoView;
+WpVideoView *wp_video_view_new(void);
+void wp_video_view_retain(WpVideoView *v);
+void wp_video_view_release(WpVideoView *v);
+/* UI thread: give the panel (its IUnknown) a swap chain, or take it off. */
+int  wp_video_view_attach(WpVideoView *v, void *panel_unknown);
+void wp_video_view_detach(WpVideoView *v, void *panel_unknown);
+
+/* The UI thread: the view's panel is in the visual tree, or not (then it
+   is not drawn into). */
+void wp_video_view_shown(WpVideoView *v, int shown);
+/* Any thread: the panel's size in pixels, its composition scale, and fit
+   (letterbox) or cover (crop). */
+void wp_video_view_size(WpVideoView *v, int px_w, int px_h, float sx, float sy, int fit);
+/* Any thread: show a frame from a decoder that keeps frames on the GPU. */
+int  wp_video_view_present(WpVideoView *v, const WpVideoFrame *f);
+
 #ifdef __cplusplus
 }
 #endif

@@ -21,6 +21,8 @@
 #include <mftransform.h>
 #include <mferror.h>
 #include <d3d11.h>
+#include <dxgi1_3.h>
+#include <windows.ui.xaml.media.dxinterop.h>
 #include <wrl/client.h>
 
 #pragma comment(lib, "mfplat.lib")
@@ -526,4 +528,300 @@ extern "C" void wp_video_dec_close(WpVideoDec *d)
     d->mft.Reset();
     if (d->act) d->act->ShutdownObject();
     delete d;
+}
+
+/* ---- a view: decoded frames shown in a SwapChainPanel ---- */
+
+struct WpVideoView {
+    volatile LONG refs;
+    SRWLOCK lock;
+    ComPtr<IDXGISwapChain1> sc;
+    int sc_w, sc_h;                 /* the swap chain's buffers */
+    int want_w, want_h;             /* the panel, in pixels */
+    float sx, sy;                   /* the panel's composition scale */
+    bool scale_told;
+    int fit;
+    ComPtr<ID3D11VideoProcessorEnumerator> vpe;
+    ComPtr<ID3D11VideoProcessor> vp;
+    int vp_iw, vp_ih, vp_ow, vp_oh;
+    bool broken;
+    bool shown;               /* its panel is in the visual tree */
+    int frames, dropped;
+    double ms;
+};
+
+static void view_say_once(WpVideoView *v, const char *what, HRESULT hr)
+{
+    if (v->broken) return;
+    v->broken = true;
+    say("[video] a view cannot show video: %s (hr=%08lx)", what, hr);
+}
+
+extern "C" WpVideoView *wp_video_view_new(void)
+{
+    if (!shared_device()) return NULL;
+    WpVideoView *v = new WpVideoView();
+    v->refs = 1;
+    InitializeSRWLock(&v->lock);
+    v->sc_w = v->sc_h = v->want_w = v->want_h = 0;
+    v->sx = v->sy = 1;
+    v->scale_told = false;
+    v->fit = 0;
+    v->vp_iw = v->vp_ih = v->vp_ow = v->vp_oh = 0;
+    v->broken = false;
+    v->shown = false;
+    v->frames = 0;
+    v->dropped = 0;
+    v->ms = 0;
+    return v;
+}
+
+extern "C" void wp_video_view_retain(WpVideoView *v)
+{
+    if (v) InterlockedIncrement(&v->refs);
+}
+
+extern "C" void wp_video_view_release(WpVideoView *v)
+{
+    if (!v || InterlockedDecrement(&v->refs) != 0) return;
+    if (v->frames)
+        say("[video] a view closed: %d frames shown, %.1f ms each, %d dropped (no room)",
+            v->frames, v->ms / v->frames, v->dropped);
+    {
+        DeviceHold hold;            /* the swap chain goes with the device held */
+        v->vp.Reset();
+        v->vpe.Reset();
+        v->sc.Reset();
+    }
+    delete v;
+}
+
+/* Black, so a view shows nothing until its first frame. */
+static void view_clear(WpVideoView *v, ID3D11Device *dev)
+{
+    ComPtr<ID3D11Texture2D> bb;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11DeviceContext> ctx;
+    if (FAILED(v->sc->GetBuffer(0, IID_PPV_ARGS(&bb)))) return;
+    if (FAILED(dev->CreateRenderTargetView(bb.Get(), NULL, &rtv))) return;
+    dev->GetImmediateContext(&ctx);
+    const float black[4] = { 0, 0, 0, 1 };
+    ctx->ClearRenderTargetView(rtv.Get(), black);
+    v->sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+}
+
+static void view_scale(WpVideoView *v)
+{
+    ComPtr<IDXGISwapChain2> sc2;
+    if (FAILED(v->sc.As(&sc2))) return;
+    /* the buffers are in pixels; the panel lays out in view pixels */
+    DXGI_MATRIX_3X2_F m;
+    memset(&m, 0, sizeof(m));
+    m._11 = 1.0f / v->sx;
+    m._22 = 1.0f / v->sy;
+    sc2->SetMatrixTransform(&m);
+}
+
+/* The UI thread, with the panel (an ISwapChainPanelNative's IUnknown). */
+extern "C" int wp_video_view_attach(WpVideoView *v, void *panel_unknown)
+{
+    if (!v || !panel_unknown) return -1;
+    ComPtr<ISwapChainPanelNative> pn;
+    HRESULT hr = ((IUnknown *)panel_unknown)->QueryInterface(IID_PPV_ARGS(&pn));
+    if (FAILED(hr)) { view_say_once(v, "the panel has no swap chain interface", hr); return -1; }
+
+    AcquireSRWLockExclusive(&v->lock);
+    DeviceHold hold;
+    if (!hold.dev) { ReleaseSRWLockExclusive(&v->lock); view_say_once(v, "no device", E_FAIL); return -1; }
+    ComPtr<IDXGIDevice> xd;
+    ComPtr<IDXGIAdapter> ad;
+    ComPtr<IDXGIFactory2> fac;
+    hr = hold.dev.As(&xd);
+    if (SUCCEEDED(hr)) hr = xd->GetAdapter(&ad);
+    if (SUCCEEDED(hr)) hr = ad->GetParent(IID_PPV_ARGS(&fac));
+    DXGI_SWAP_CHAIN_DESC1 sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.Width = v->want_w > 0 ? v->want_w : 16;
+    sd.Height = v->want_h > 0 ? v->want_h : 16;
+    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 2;
+    sd.Scaling = DXGI_SCALING_STRETCH;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    if (SUCCEEDED(hr)) {
+        hr = fac->CreateSwapChainForComposition(hold.dev.Get(), &sd, NULL, &v->sc);
+        if (FAILED(hr)) {
+            sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+            hr = fac->CreateSwapChainForComposition(hold.dev.Get(), &sd, NULL, &v->sc);
+        }
+    }
+    if (SUCCEEDED(hr)) hr = pn->SetSwapChain(v->sc.Get());
+    if (FAILED(hr)) {
+        v->sc.Reset();
+        ReleaseSRWLockExclusive(&v->lock);
+        view_say_once(v, "no swap chain", hr);
+        return -1;
+    }
+    v->sc_w = sd.Width;
+    v->sc_h = sd.Height;
+    view_scale(v);
+    v->scale_told = true;
+    view_clear(v, hold.dev.Get());
+    ReleaseSRWLockExclusive(&v->lock);
+    return 0;
+}
+
+/* The panel's size in pixels and its scale, and how the picture fills it
+   (fit: all of it, with bars; otherwise it covers the panel, cropped). */
+extern "C" void wp_video_view_size(WpVideoView *v, int px_w, int px_h, float sx, float sy, int fit)
+{
+    if (!v) return;
+    AcquireSRWLockExclusive(&v->lock);
+    v->want_w = px_w;
+    v->want_h = px_h;
+    if (sx > 0 && sy > 0 && (sx != v->sx || sy != v->sy)) {
+        v->sx = sx;
+        v->sy = sy;
+        v->scale_told = false;
+    }
+    v->fit = fit;
+    ReleaseSRWLockExclusive(&v->lock);
+}
+
+/* The UI thread: the panel is in the visual tree (loaded) or not.  A view
+   out of it is not drawn into: nothing would take its frames. */
+extern "C" void wp_video_view_shown(WpVideoView *v, int shown)
+{
+    if (!v) return;
+    AcquireSRWLockExclusive(&v->lock);
+    v->shown = shown != 0;
+    ReleaseSRWLockExclusive(&v->lock);
+}
+
+/* The UI thread: the panel is going. */
+extern "C" void wp_video_view_detach(WpVideoView *v, void *panel_unknown)
+{
+    if (!v) return;
+    ComPtr<ISwapChainPanelNative> pn;
+    if (panel_unknown && SUCCEEDED(((IUnknown *)panel_unknown)->QueryInterface(IID_PPV_ARGS(&pn))))
+        pn->SetSwapChain(NULL);
+    AcquireSRWLockExclusive(&v->lock);
+    {
+        DeviceHold hold;
+        v->sc.Reset();
+    }
+    ReleaseSRWLockExclusive(&v->lock);
+}
+
+/* Any thread: a frame of a decoder that keeps them on the GPU. */
+extern "C" int wp_video_view_present(WpVideoView *v, const WpVideoFrame *f)
+{
+    if (!v || !f || !f->gpu) return -1;
+    double t0 = now_ms();
+    ComPtr<IMFMediaBuffer> buf;
+    ComPtr<IMFDXGIBuffer> db;
+    ComPtr<ID3D11Texture2D> tex;
+    UINT sub = 0;
+    IMFSample *s = (IMFSample *)f->gpu;
+    if (FAILED(s->GetBufferByIndex(0, &buf)) || FAILED(buf.As(&db)) ||
+        FAILED(db->GetResource(IID_PPV_ARGS(&tex)))) return -1;
+    db->GetSubresourceIndex(&sub);
+
+    AcquireSRWLockExclusive(&v->lock);
+    if (!v->sc || v->broken || !v->shown) { ReleaseSRWLockExclusive(&v->lock); return -1; }
+    DeviceHold hold;
+    HRESULT hr = S_OK;
+    if (!hold.dev) { ReleaseSRWLockExclusive(&v->lock); return -1; }
+    if (v->want_w > 0 && v->want_h > 0 && (v->want_w != v->sc_w || v->want_h != v->sc_h)) {
+        hr = v->sc->ResizeBuffers(2, v->want_w, v->want_h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+        if (FAILED(hr)) { ReleaseSRWLockExclusive(&v->lock); view_say_once(v, "resize", hr); return -1; }
+        v->sc_w = v->want_w;
+        v->sc_h = v->want_h;
+    }
+    if (!v->scale_told) { view_scale(v); v->scale_told = true; }
+
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<ID3D11VideoDevice> vd;
+    ComPtr<ID3D11VideoContext> vc;
+    hold.dev->GetImmediateContext(&ctx);
+    if (FAILED(hold.dev.As(&vd)) || FAILED(ctx.As(&vc))) {
+        ReleaseSRWLockExclusive(&v->lock);
+        view_say_once(v, "no video device", E_NOINTERFACE);
+        return -1;
+    }
+    if (!v->vp || v->vp_iw != f->width || v->vp_ih != f->height || v->vp_ow != v->sc_w || v->vp_oh != v->sc_h) {
+        v->vp.Reset();
+        v->vpe.Reset();
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd;
+        memset(&cd, 0, sizeof(cd));
+        cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        cd.InputFrameRate.Numerator = 30; cd.InputFrameRate.Denominator = 1;
+        cd.InputWidth = f->width; cd.InputHeight = f->height;
+        cd.OutputFrameRate = cd.InputFrameRate;
+        cd.OutputWidth = v->sc_w; cd.OutputHeight = v->sc_h;
+        cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        hr = vd->CreateVideoProcessorEnumerator(&cd, &v->vpe);
+        if (SUCCEEDED(hr)) hr = vd->CreateVideoProcessor(v->vpe.Get(), 0, &v->vp);
+        if (FAILED(hr)) { ReleaseSRWLockExclusive(&v->lock); view_say_once(v, "no video processor", hr); return -1; }
+        v->vp_iw = f->width; v->vp_ih = f->height; v->vp_ow = v->sc_w; v->vp_oh = v->sc_h;
+        D3D11_VIDEO_COLOR bg;
+        memset(&bg, 0, sizeof(bg));
+        bg.RGBA.A = 1;
+        vc->VideoProcessorSetOutputBackgroundColor(v->vp.Get(), FALSE, &bg);
+    }
+
+    /* the picture, and where it goes */
+    int pw = f->crop_right - f->crop_left + 1, ph = f->crop_bottom - f->crop_top + 1;
+    if (pw <= 0 || ph <= 0) { pw = f->width; ph = f->height; }
+    RECT src = { f->crop_left, f->crop_top, f->crop_left + pw, f->crop_top + ph };
+    RECT dst = { 0, 0, v->sc_w, v->sc_h };
+    double sa = (double)pw / ph, da = (double)v->sc_w / v->sc_h;
+    if (v->fit) {
+        if (sa > da) { int h = (int)(v->sc_w / sa + 0.5); dst.top = (v->sc_h - h) / 2; dst.bottom = dst.top + h; }
+        else         { int w = (int)(v->sc_h * sa + 0.5); dst.left = (v->sc_w - w) / 2; dst.right = dst.left + w; }
+    } else {
+        if (sa > da) { int w = (int)(ph * da + 0.5); src.left += (pw - w) / 2; src.right = src.left + w; }
+        else         { int h = (int)(pw / da + 0.5); src.top += (ph - h) / 2; src.bottom = src.top + h; }
+    }
+    vc->VideoProcessorSetStreamSourceRect(v->vp.Get(), 0, TRUE, &src);
+    vc->VideoProcessorSetStreamDestRect(v->vp.Get(), 0, TRUE, &dst);
+
+    ComPtr<ID3D11Texture2D> bb;
+    ComPtr<ID3D11VideoProcessorInputView> inv;
+    ComPtr<ID3D11VideoProcessorOutputView> outv;
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv;
+    memset(&iv, 0, sizeof(iv));
+    iv.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    iv.Texture2D.ArraySlice = sub;
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    hr = v->sc->GetBuffer(0, IID_PPV_ARGS(&bb));
+    if (SUCCEEDED(hr)) hr = vd->CreateVideoProcessorInputView(tex.Get(), v->vpe.Get(), &iv, &inv);
+    if (SUCCEEDED(hr)) hr = vd->CreateVideoProcessorOutputView(bb.Get(), v->vpe.Get(), &ov, &outv);
+    D3D11_VIDEO_PROCESSOR_STREAM st;
+    memset(&st, 0, sizeof(st));
+    st.Enable = TRUE;
+    st.pInputSurface = inv.Get();
+    if (SUCCEEDED(hr)) hr = vc->VideoProcessorBlt(v->vp.Get(), outv.Get(), 0, 1, &st);
+    /* Never wait here: the device is held (the decoder needs it too), and a
+       panel the compositor is not taking frames from (out of the tree, or
+       the UI thread waiting for this very lock) would hold the decoder
+       until the engine gave up on it ("decoder call hung").  A frame the
+       swap chain has no room for is dropped. */
+    if (SUCCEEDED(hr)) hr = v->sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+        v->dropped++;
+        ReleaseSRWLockExclusive(&v->lock);
+        return -1;
+    }
+    if (FAILED(hr)) { ReleaseSRWLockExclusive(&v->lock); view_say_once(v, "draw", hr); return -1; }
+    if (v->frames++ == 0)
+        say("[video] a view shows its first frame: %dx%d into %dx%d pixels (%s)", pw, ph, v->sc_w, v->sc_h,
+            v->fit ? "fit" : "cover");
+    v->ms += now_ms() - t0;
+    ReleaseSRWLockExclusive(&v->lock);
+    return 0;
 }
