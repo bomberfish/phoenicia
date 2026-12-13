@@ -38,6 +38,14 @@ int phx_setting_avatars_follow(void);
  * Read at launch; a change is for the next one. */
 int phx_setting_voice(void);
 
+/* A link to open outside the app: a web link is copied to the clipboard
+ * (the default) or sent to the phone's browser ("Open links in the
+ * browser"); any other kind goes to the phone.  Any thread; UTF-8. */
+void phx_open_link(const char *utf8);
+
+/* A line of text shown over the page for a couple of seconds.  Any thread. */
+void phx_notice(const char *utf8);
+
 /* How round corners are: 0 less than Discord draws them, 1 as Discord
  * draws them, 2 more, 3 not at all (the default). */
 int phx_setting_rounding(void);

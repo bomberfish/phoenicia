@@ -11,6 +11,9 @@
 #include "settings.h"
 #include "azimuth.h"
 #include "wp_haptics.h"
+#include "wp_clipboard.h"
+
+#include <string>
 
 using namespace Platform;
 using namespace Windows::Foundation;
@@ -29,6 +32,7 @@ static volatile LONG s_system_emoji = 1;
 static volatile LONG s_avatars_follow = 0;
 static volatile LONG s_haptics = 0;
 static volatile LONG s_voice = -1;      /* not read yet */
+static volatile LONG s_links_browser = 0;
 static uint32_t      s_accent_argb = 0xFF5865F2;
 
 /* Where the choices are kept.  (Earlier builds used "discordFont" and
@@ -42,6 +46,7 @@ static uint32_t      s_accent_argb = 0xFF5865F2;
 #define KEY_AVATARS_FOLLOW "avatars.follow"
 #define KEY_HAPTICS "haptics.on"
 #define KEY_VOICE "voice.engine"
+#define KEY_LINKS_BROWSER "links.browser"
 
 static Panel^     s_overlay;
 static UIElement^ s_view;       /* the settings page while it is open */
@@ -80,6 +85,96 @@ extern "C" int phx_setting_voice(void)
 {
     if (s_voice < 0) InterlockedExchange(&s_voice, read_flag(KEY_VOICE, false) ? 1 : 0);
     return s_voice > 0;
+}
+
+static void set_links_browser(bool on)
+{
+    InterlockedExchange(&s_links_browser, on ? 1 : 0);
+    write_flag(KEY_LINKS_BROWSER, on);
+}
+
+/* ---- a line of text over the page for a moment ---- */
+
+static Border^          s_notice;
+static DispatcherTimer^ s_notice_timer;
+
+static void notice_show(String^ text)
+{
+    if (!s_overlay) return;
+    if (!s_notice) {
+        auto label = ref new TextBlock();
+        label->FontSize = 18;
+        label->Foreground = ref new SolidColorBrush(Colors::White);
+        label->TextWrapping = TextWrapping::Wrap;
+        label->TextAlignment = TextAlignment::Center;
+        s_notice = ref new Border();
+        s_notice->Child = label;
+        s_notice->Background = ref new SolidColorBrush(ColorHelper::FromArgb(0xF0, 0x1F, 0x1F, 0x1F));
+        s_notice->Padding = Thickness(16, 10, 16, 10);
+        s_notice->Margin = Thickness(24, 0, 24, 96);
+        s_notice->HorizontalAlignment = HorizontalAlignment::Center;
+        s_notice->VerticalAlignment = VerticalAlignment::Bottom;
+        s_notice->IsHitTestVisible = false;
+        s_notice_timer = ref new DispatcherTimer();
+        TimeSpan shown;
+        shown.Duration = 2200 * 10000LL;
+        s_notice_timer->Interval = shown;
+        s_notice_timer->Tick += ref new EventHandler<Object^>([](Object^, Object^) {
+            unsigned idx = 0;
+            s_notice_timer->Stop();
+            if (s_overlay && s_notice && s_overlay->Children->IndexOf(s_notice, &idx))
+                s_overlay->Children->RemoveAt(idx);
+        });
+    }
+    safe_cast<TextBlock^>(s_notice->Child)->Text = text;
+    unsigned idx = 0;
+    if (!s_overlay->Children->IndexOf(s_notice, &idx)) s_overlay->Children->Append(s_notice);
+    s_notice_timer->Stop();
+    s_notice_timer->Start();
+}
+
+static String^ widen_utf8(const char *s)
+{
+    if (!s || !*s) return ref new String();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (n <= 1) return ref new String();
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], n);
+    return ref new String(w.c_str());
+}
+
+extern "C" void phx_notice(const char *utf8)
+{
+    if (!s_overlay) return;
+    String^ text = widen_utf8(utf8);
+    s_overlay->Dispatcher->RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,
+        ref new Windows::UI::Core::DispatchedHandler([text]() { notice_show(text); }));
+}
+
+/* A link the guest wants opened outside the app.  The phone's own browser
+   is Internet Explorer 11, which today's web mostly turns away, so by
+   default a web link is copied instead, to be pasted into a browser that
+   works; the switch sends it to the phone's browser.  Anything that is
+   not a web link (mail, telephone, another app's scheme) goes to whatever
+   the phone has for it. */
+extern "C" void phx_open_link(const char *utf8)
+{
+    if (!utf8 || !*utf8 || !s_overlay) return;
+    bool web = _strnicmp(utf8, "http://", 7) == 0 || _strnicmp(utf8, "https://", 8) == 0;
+    if (web && !s_links_browser) {
+        wp_clipboard_set_text(utf8, strlen(utf8));
+        phx_notice("Link copied");
+        return;
+    }
+    String^ link = widen_utf8(utf8);
+    s_overlay->Dispatcher->RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,
+        ref new Windows::UI::Core::DispatchedHandler([link]() {
+            try {
+                Windows::System::Launcher::LaunchUriAsync(ref new Uri(link));
+            } catch (Exception^) {
+                notice_show("That link could not be opened");
+            }
+        }));
 }
 
 /* Kept, and used from the next launch: the engine is set up while the
@@ -304,6 +399,9 @@ static void open_view(void)
     add_toggle(list, "Avatars follow the corners",
                "Off, profile pictures stay round whatever is chosen above. On, they take that setting too, and avatar decorations, which are drawn to sit around a round picture, are left out where it makes the pictures less than round.",
                s_avatars_follow != 0, set_avatars_follow);
+    add_toggle(list, "Open links in the browser",
+               "Off, tapping a web link copies it, to be pasted into a browser of your choosing: the phone's own, Internet Explorer, no longer opens much of the web. On, links go to the phone's browser.",
+               s_links_browser != 0, set_links_browser);
     add_toggle(list, "Voice (experimental)",
                "On, Discord's own voice engine is started with the app, for voice channels and calls: the microphone, the speaker, and end-to-end encryption. Calls last while the app is on screen. Off by default, as it is new and may not work at all. Takes effect the next time the app is opened.",
                phx_setting_voice() != 0, set_voice);
@@ -366,6 +464,7 @@ extern "C" void phx_settings_attach(void *page, void *overlay)
     InterlockedExchange(&s_system_emoji, read_flag(KEY_SYSTEM_EMOJI, true) ? 1 : 0);
     InterlockedExchange(&s_avatars_follow, read_flag(KEY_AVATARS_FOLLOW, false) ? 1 : 0);
     InterlockedExchange(&s_haptics, read_flag(KEY_HAPTICS, false) ? 1 : 0);
+    InterlockedExchange(&s_links_browser, read_flag(KEY_LINKS_BROWSER, false) ? 1 : 0);
     wp_haptics_enable(s_haptics != 0);
     {
         int mode = read_int(KEY_ROUNDING, 3);

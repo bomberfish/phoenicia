@@ -221,18 +221,73 @@ static jobject keyboard_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 /* Linking (37)                                                       */
 /* ------------------------------------------------------------------ */
 
+#ifdef _WIN32
+extern void phx_open_link(const char *utf8);
+#else
+static void phx_open_link(const char *utf8) { (void)utf8; }
+#endif
+
+/* The link a call names (field url, 422) is opened the way the user has
+   chosen (settings.cpp: copied, or sent to the phone's browser).  The log
+   gets its scheme and host and no more. */
+static void open_link_of(const FrameHdr *hdr, const char *what)
+{
+    WireArena arena;
+    Wv args;
+    wire_arena_init(&arena, 2048);
+    if (wire_decode_value(hdr->args, hdr->args_len, &arena, &args) == 0) {
+        const Wv *u = wv_obj_get(&args, 422);
+        if (u && u->tag == WV_STR && u->v.str.len > 0 && u->v.str.len < 4000) {
+            char *url = (char *)malloc((size_t)u->v.str.len + 1);
+            if (url) {
+                char lb[160];
+                const char *host, *end;
+                memcpy(url, u->v.str.data, (size_t)u->v.str.len);
+                url[u->v.str.len] = 0;
+                host = strstr(url, "://");
+                end = host ? host + 3 + strcspn(host + 3, "/?#") : url + strcspn(url, ":");
+                snprintf(lb, sizeof(lb), "[link] %s: %.*s", what, (int)(end - url > 100 ? 100 : end - url), url);
+                host_log(lb);
+                phx_open_link(url);
+                free(url);
+            }
+        } else {
+            char lb[80];
+            snprintf(lb, sizeof(lb), "[link] %s without a url", what);
+            host_log(lb);
+        }
+    }
+    wire_arena_free(&arena);
+}
+
 static jobject linking_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
     (void)ctx;
     switch (hdr->method) {
+    case 150:  /* openURL */
+    case 3061: /* openURLChecked */
+        open_link_of(hdr, "Linking.openURL");
+        return reply_empty(env, hdr);
     case 148: /* openAccessibilitySettings */
     case 149: /* openSettings */
-    case 150: /* openURL */
     case 2141: /* openNotificationSettings */
         return reply_empty(env, hdr);
     default:
         return NULL;
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Browser (13): Android's in-app browser tab.  There is none here, so  */
+/* a link meant for it is opened like any other.                        */
+/* ------------------------------------------------------------------ */
+
+static jobject browser_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
+{
+    (void)env; (void)ctx;
+    if (hdr->method == 96 || hdr->method == 2410)   /* open, openTracked */
+        open_link_of(hdr, "Browser.open");
+    return NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -418,7 +473,7 @@ void host_stubs_register(void)
     bridge_register_module(MODULE_APP_REVIEW,       null_handler, NULL);
     bridge_register_module(MODULE_APP_SHORTCUTS,    null_handler, NULL);
     bridge_register_module(MODULE_CLIENT_SWITCH,    null_handler, NULL);
-    bridge_register_module(MODULE_BROWSER,          null_handler, NULL);
+    bridge_register_module(MODULE_BROWSER,          browser_handler, NULL);
     bridge_register_module(MODULE_ANNOUNCER,        null_handler, NULL);
     bridge_register_module(MODULE_USER_ACTIVITY,    null_handler, NULL);
     bridge_register_module(MODULE_DATE_PICKER_DIALOG, null_handler, NULL);
