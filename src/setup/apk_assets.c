@@ -51,6 +51,51 @@ static char *path_in_root(const char *rel)
     return p;
 }
 
+/* ---- the guest's data files: assets/data/<name> ---- */
+
+/* A plain file name, nothing that could lead out of the folder. */
+static int data_name_ok(const char *name)
+{
+    const char *c;
+    if (!name || !name[0] || name[0] == '.' || strlen(name) > 100) return 0;
+    for (c = name; *c; c++)
+        if (*c == '/' || *c == '\\' || *c == ':' || (unsigned char)*c < 0x20) return 0;
+    return 1;
+}
+
+static char *data_path(const char *name)
+{
+    char rel[128];
+    if (!data_name_ok(name) || !s_root[0]) return NULL;
+    snprintf(rel, sizeof(rel), "assets/data/%s", name);
+    return path_in_root(rel);
+}
+
+int apk_assets_has_data(const char *name)
+{
+    char *p = data_path(name);
+    int has = p && sfs_file_size(p) > 0;
+    free(p);
+    return has;
+}
+
+uint8_t *apk_assets_read_data(const char *name, size_t *len)
+{
+    char *p = data_path(name);
+    uint8_t *d = p ? sfs_read_all(p, len) : NULL;
+    free(p);
+    return d;
+}
+
+int apk_assets_write_data(const char *name, const void *data, size_t len)
+{
+    char *p = data_path(name);
+    int r = -1;
+    if (p && sfs_mkdirs_for_file(p) == 0) r = sfs_write_atomic(p, data, len);
+    free(p);
+    return r;
+}
+
 static char *load(const char *rel)
 {
     char *p = path_in_root(rel);

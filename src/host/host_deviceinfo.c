@@ -22,6 +22,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "apk_assets.h"
+
+extern void host_log(const char *msg);
+
 #ifdef _WIN32
 #include "wp_sysinfo.h"
 #endif
@@ -240,11 +244,20 @@ static jobject handle_constants(JNIEnv *env, const FrameHdr *hdr)
     f_opt_str(&f, 682, provider);                       /* serviceProvider */
     f_opt_str(&f, 683, cell_gen);                       /* cellularGeneration */
 
-    f_key(&f, 565);                                     /* capabilities */
-    ww_u8(&f.w, 7);
-    ww_i32(&f.w, (int32_t)NUM_CAPS);
-    for (i = 0; i < NUM_CAPS; i++)
-        ww_string_c(&f.w, g_capabilities[i]);
+    /* "Data" is said only when the guest's time zone rules are in the
+       store: with it the guest asks for its data files by name (Data.read
+       in host_stubs.c), without it it does not ask and shows times in UTC. */
+    {
+        int with_data = apk_assets_has_data("tzdb.bin");
+        f_key(&f, 565);                                 /* capabilities */
+        ww_u8(&f.w, 7);
+        ww_i32(&f.w, (int32_t)NUM_CAPS + (with_data ? 1 : 0));
+        if (with_data) ww_string_c(&f.w, "Data");
+        for (i = 0; i < NUM_CAPS; i++)
+            ww_string_c(&f.w, g_capabilities[i]);
+        host_log(with_data ? "[deviceinfo] time zone rules are in the store: the guest may ask for its data files"
+                           : "[deviceinfo] no time zone rules in the store yet: times will show in UTC");
+    }
 
     f_opt_str(&f, 4560, device_name);                   /* deviceName */
 

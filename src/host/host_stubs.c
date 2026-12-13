@@ -7,6 +7,9 @@
 #include "bridge_modules.h"
 #include "wire.h"
 
+#include "apk_assets.h"
+
+extern void host_log(const char *msg);
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -67,23 +70,59 @@ static jobject hostrules_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 /* Data (21)                                                          */
 /* ------------------------------------------------------------------ */
 
+/* read: one of the guest's own data files, by name.  The guest asks only
+ * when the host lists "Data" among its capabilities (host_deviceinfo.c
+ * does once the time zone rules are in the store): "tzdb.bin", without
+ * which it shows every time in UTC, and "intl-locales.bin".  The reply is
+ * {found} and, when found, the file as the body.  Language packs are asked
+ * for compressed ("zstd"), which is not done here: not found, and the
+ * guest keeps the English it has built in. */
 static jobject data_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 {
     (void)ctx;
     switch (hdr->method) {
-    case 112: { /* read → null data */
+    case 112: { /* read */
+        WireArena arena;
+        Wv args;
         WireWriter w;
-        uint8_t *a;
-        size_t al;
+        uint8_t *a, *data = NULL;
+        size_t al, len = 0;
+        char name[128], lb[220];
+        int32_t i;
+        int strings = 0, packed = 0;
         jobject r;
+
+        name[0] = 0;
+        wire_arena_init(&arena, 1024);
+        if (wire_decode_value(hdr->args, hdr->args_len, &arena, &args) == 0 && args.tag == WV_OBJ) {
+            /* the name is the first text among the arguments; an encoding,
+               if one is asked for, the second */
+            for (i = 0; i < args.v.obj.n; i++) {
+                const Wv *v = &args.v.obj.vals[i];
+                if (v->tag != WV_STR) continue;
+                if (strings++ == 0) {
+                    size_t n = (size_t)v->v.str.len < sizeof(name) - 1 ? (size_t)v->v.str.len : sizeof(name) - 1;
+                    memcpy(name, v->v.str.data, n);
+                    name[n] = 0;
+                } else if (v->v.str.len > 0) {
+                    packed = 1;
+                }
+            }
+        }
+        wire_arena_free(&arena);
+        if (name[0] && !packed) data = apk_assets_read_data(name, &len);
+        snprintf(lb, sizeof(lb), "[data] read %.80s%s: %s (%u bytes)", name[0] ? name : "(no name)",
+                 packed ? " (compressed)" : "", data ? "served" : "not here", (unsigned)len);
+        host_log(lb);
 
         ww_init(&w);
         ww_object(&w, 1);
-        ww_u16(&w, 0);
-        ww_null(&w);
+        ww_u16(&w, 406);            /* found */
+        ww_bool(&w, data != NULL);
         a = ww_take(&w, &al);
-        r = bridge_make_reply(env, hdr, a, al, NULL, 0);
+        r = bridge_make_reply(env, hdr, a, al, data, data ? len : 0);
         free(a);
+        free(data);
         return r;
     }
     case 462: /* installLanguage → ack */

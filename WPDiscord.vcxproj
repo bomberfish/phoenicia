@@ -475,6 +475,7 @@
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
     <ClCompile Include="src\setup\setup_sources.cpp" />
+    <ClCompile Include="src\setup\setup_topup.cpp" />
     <ClCompile Include="src\setup\SetupPage.xaml.cpp" />
     <ClInclude Include="src\setup\inflate.h" />
     <ClInclude Include="src\setup\apk_extract.h" />

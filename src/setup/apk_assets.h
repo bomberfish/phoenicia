@@ -9,6 +9,7 @@
 #define PHOENIX_APK_ASSETS_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -43,6 +44,18 @@ int apk_assets_resolve_drawable(const char *name, char *out_path, size_t n,
 
 /* Drop the loaded tables; the next call reloads them (after setup). */
 void apk_assets_reload(void);
+
+/* The guest's own data files (assets/data/<name> in Discord's package:
+   "tzdb.bin", the time zone rules, and "intl-locales.bin", how each
+   locale writes dates and numbers).  The guest asks for them by name
+   through the Data module.  read gives a malloc'd copy, or NULL. */
+int      apk_assets_has_data(const char *name);
+uint8_t *apk_assets_read_data(const char *name, size_t *len);
+int      apk_assets_write_data(const char *name, const void *data, size_t len);
+
+/* Fetch the data files a store made by an earlier version lacks, in the
+   background (setup_topup.cpp).  They are there from the next launch. */
+void apk_assets_top_up(void);
 
 #ifdef __cplusplus
 }

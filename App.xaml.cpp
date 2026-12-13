@@ -192,8 +192,11 @@ void App::OnLaunched(LaunchActivatedEventArgs^ e)
     Window::Current->Activate();
     write_crash_log("OnLaunched: activated");
 
-    if (ready)
+    if (ready) {
         StartPhoenixHost();
+        /* files a store set up by an earlier version lacks */
+        apk_assets_top_up();
+    }
 }
 
 void App::OnActivated(IActivatedEventArgs^ e)

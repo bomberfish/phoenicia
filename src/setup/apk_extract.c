@@ -92,7 +92,9 @@ int apkx_wanted(const char *n)
             !strcmp(a, "phoenix_fat_client_aliases.txt") ||
             !strcmp(a, "phoenix_rn_animations.txt") ||
             !strcmp(a, "phoenix_rn_packed.txt") ||
-            !strcmp(a, "build_stamp.json"))
+            !strcmp(a, "build_stamp.json") ||
+            !strcmp(a, "data/tzdb.bin") ||
+            !strcmp(a, "data/intl-locales.bin"))
             return 1;
         if (starts_with(a, "fonts/") && a[6] && !strchr(a + 6, '/')) return 1;
         if (starts_with(a, "emoji-") && !strchr(a, '/') && ends_with(a, ".png")) return 1;
