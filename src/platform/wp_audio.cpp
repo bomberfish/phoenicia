@@ -82,12 +82,12 @@ static HRESULT open_client(bool capture, int purpose, ComPtr<IAudioClient2> &out
 {
     String^ id;
     try {
-        /* The call's playback is a communications stream on the communications
-           endpoint, like the microphone: a communications capture stream makes
-           Windows duck every other ("Other") playback, which silenced the call
-           when the speaker was opened as media.  As a communications stream it
-           is the call, not something ducked by it.  AudioRoutingManager then
-           puts it on the loudspeaker or the earpiece (see set_audio_route). */
+        /* Playback is a communications stream on the communications endpoint:
+           a live communications stream makes Windows duck every other
+           ("Other") playback, which once silenced the call.  As a
+           communications stream it is the call, not something ducked by it.
+           AudioRoutingManager then puts it on the loudspeaker or the earpiece
+           (see set_audio_route).  A call's microphone is one too. */
         AudioDeviceRole role = (!capture || purpose == WP_AUDIO_CALL)
                                    ? AudioDeviceRole::Communications : AudioDeviceRole::Default;
         id = capture ? MediaDevice::GetDefaultAudioCaptureId(role) : MediaDevice::GetDefaultAudioRenderId(role);
@@ -212,11 +212,19 @@ struct Stream {
     void *ctx;
     Resampler rs;
     std::vector<float> pending;     /* capture: at the caller's rate; render: at the device's */
+    UINT32 target_frames;           /* render: how much is kept queued on the device */
+    /* glitch counts since the last report: render ran dry, capture lost
+       data, and the slowest turn (which is mostly the engine's callback) */
+    LONG dry, lost, turns;
+    double slowest_ms;
+    LARGE_INTEGER last_report;
     Stream() : capture(false), running(0), thread(NULL), wake(NULL), rate(0), buffer_frames(0),
-               on_capture(NULL), on_render(NULL), ctx(NULL) { }
+               on_capture(NULL), on_render(NULL), ctx(NULL), target_frames(0),
+               dry(0), lost(0), turns(0), slowest_ms(0) { last_report.QuadPart = 0; }
 };
 
 static Stream s_cap, s_ren;
+
 static CRITICAL_SECTION s_lock;
 static volatile LONG s_lock_state;      /* 0 none, 1 being made, 2 ready */
 
@@ -245,6 +253,7 @@ static void capture_turn(Stream &S)
         UINT32 frames = 0;
         DWORD flags = 0;
         if (FAILED(S.in->GetBuffer(&data, &frames, &flags, NULL, NULL))) break;
+        if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) S.lost++;
         mono.resize(frames);
         int stride = S.dev.channels * (S.dev.bits / 8);
         for (UINT32 i = 0; i < frames; i++)
@@ -269,7 +278,12 @@ static void render_turn(Stream &S)
 {
     UINT32 padding = 0;
     if (FAILED(S.client->GetCurrentPadding(&padding))) return;
-    UINT32 room = S.buffer_frames > padding ? S.buffer_frames - padding : 0;
+    /* Kept topped up to target_frames, not to the whole buffer: the rest of
+       the buffer is slack for a late turn, not latency. */
+    if (padding == 0) S.dry++;
+    UINT32 want = S.target_frames ? S.target_frames : S.buffer_frames;
+    if (want > S.buffer_frames) want = S.buffer_frames;
+    UINT32 room = want > padding ? want - padding : 0;
     if (room == 0) return;
     int block = S.rate / 100;
     while (S.pending.size() < room) {
@@ -295,9 +309,29 @@ static DWORD WINAPI stream_thread(LPVOID p)
     while (S.running) {
         if (WaitForSingleObjectEx(S.wake, 200, FALSE) != WAIT_OBJECT_0) continue;
         if (!S.running) break;
+        LARGE_INTEGER t0, t1, f;
+        QueryPerformanceCounter(&t0);
         try {
             if (S.capture) capture_turn(S); else render_turn(S);
         } catch (...) {
+        }
+        QueryPerformanceCounter(&t1);
+        QueryPerformanceFrequency(&f);
+        double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
+        if (ms > S.slowest_ms) S.slowest_ms = ms;
+        S.turns++;
+        if (!S.last_report.QuadPart) S.last_report = t1;
+        if (t1.QuadPart - S.last_report.QuadPart > f.QuadPart * 10) {
+            char lb[200];
+            _snprintf(lb, sizeof(lb), S.capture
+                      ? "[audio] microphone, last 10 s: %ld turns, %ld with data lost, slowest %d ms"
+                      : "[audio] speaker, last 10 s: %ld turns, %ld ran dry, slowest %d ms",
+                      (long)S.turns, (long)(S.capture ? S.lost : S.dry), (int)S.slowest_ms);
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+            S.turns = S.lost = S.dry = 0;
+            S.slowest_ms = 0;
+            S.last_report = t1;
         }
     }
     CoUninitialize();
@@ -357,6 +391,9 @@ static int stream_open(Stream &S, bool capture, int rate, int purpose)
     AudioClientProperties props;
     memset(&props, 0, sizeof(props));
     props.cbSize = sizeof(props);
+    /* Playback is Communications (see open_client), and so is a call's
+       microphone: while a communications stream plays, the phone hands an
+       Other capture stream about a second of sound and then only zeros. */
     props.eCategory = (!capture || purpose == WP_AUDIO_CALL) ? AudioCategory_Communications : AudioCategory_Other;
     hr = S.client->SetClientProperties(&props);
     if (FAILED(hr)) say("[audio] the stream's category was not taken (hr=%08lx)", hr);
@@ -375,14 +412,22 @@ static int stream_open(Stream &S, bool capture, int rate, int purpose)
     }
     if (!known) { CoTaskMemFree(wf); return -1; }
 
-    /* 20 ms asked for; the phone gives what it gives */
-    hr = S.client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 0, wf, NULL);
+    /* The engine's callbacks run on this stream's thread, so the buffer is
+       what absorbs a slow one; at 20 ms the phone clicked whenever one ran
+       long.  The microphone gets 200 ms, which costs nothing (it is read as
+       soon as it has data).  The speaker gets 200 ms too but is kept only
+       60 ms full (render_turn): that is its latency, and the rest is slack. */
+    hr = S.client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 2000000, 0, wf, NULL);
     CoTaskMemFree(wf);
     if (FAILED(hr)) { say("[audio] the stream would not initialise (hr=%08lx)", hr); return -1; }
 
     S.wake = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
     if (!S.wake || FAILED(S.client->SetEventHandle(S.wake))) return -1;
     S.client->GetBufferSize(&S.buffer_frames);
+    S.target_frames = (UINT32)(S.dev.rate * 60 / 1000);
+    S.dry = S.lost = S.turns = 0;
+    S.slowest_ms = 0;
+    S.last_report.QuadPart = 0;
     hr = capture ? S.client->GetService(__uuidof(IAudioCaptureClient), &S.in)
                  : S.client->GetService(__uuidof(IAudioRenderClient), &S.out);
     if (FAILED(hr)) { say("[audio] no stream service (hr=%08lx)", hr); return -1; }
