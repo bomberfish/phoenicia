@@ -1184,7 +1184,21 @@ static void apply_image(Border^ box, const ViewNode *node, bool fresh)
     else if (!fresh) box->ClearValue(FrameworkElement::MaxHeightProperty);
 
     CornerRadius cr;
-    double all = (prop_number(node, RK_RADIUS, &v) && v > 0) ? corner(v, node) : 0;
+    double all = 0;
+    if (prop_number(node, RK_RADIUS, &v) && v > 0) {
+        double least = has_w && has_h ? (w < h ? w : h) : has_w ? w : h;
+        bool circle = v >= 1000 || (least > 0 && v >= least / 2 - 0.5);
+        if (!circle) {
+            all = corner(v, node);
+        } else if (!phx_setting_avatars_follow()) {
+            all = v;                        /* a round picture stays round */
+        } else {
+            /* as the corner setting has it: square, a rounded square, or
+               the circle it was */
+            int mode = phx_setting_rounding();
+            all = mode == 3 ? 0 : mode == 0 && least > 0 ? least / 2 * 0.4 : v;
+        }
+    }
     cr.TopLeft     = (prop_number(node, RK_RADIUS_TL, &v) && v > 0) ? corner(v, node) : all;
     cr.TopRight    = (prop_number(node, RK_RADIUS_TR, &v) && v > 0) ? corner(v, node) : all;
     cr.BottomRight = (prop_number(node, RK_RADIUS_BR, &v) && v > 0) ? corner(v, node) : all;
@@ -1208,6 +1222,19 @@ static void apply_image(Border^ box, const ViewNode *node, bool fresh)
     const char *src = view_tree_node_str(node, PROP_SRC);
     if (!src)
         src = view_tree_node_str(node, PROP_URI);
+    /* An avatar decoration is drawn to sit around a round picture: where
+       the pictures are not round, it is left out. */
+    if (src && phx_setting_avatars_follow() &&
+        (phx_setting_rounding() == 3 || phx_setting_rounding() == 0) &&
+        (strstr(src, "avatar-decoration") || strstr(src, "/collectibles-shop/"))) {
+        String^ tag = L"(no decoration)";
+        if (String::CompareOrdinal(dynamic_cast<String^>(box->Tag), tag) != 0) {
+            box->Tag = tag;
+            brush->ImageSource = nullptr;
+            if (box->Child != nullptr) box->Child = nullptr;
+        }
+        return;
+    }
     /* an emoji as the phone's own glyph, in the picture's box */
     std::wstring glyph;
     if (src && strncmp(src, "emoji://", 8) == 0 && phx_setting_system_emoji() &&

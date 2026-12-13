@@ -27,6 +27,12 @@ int phx_setting_phone_accent(void);
  * otherwise; 0: always the Twemoji picture. */
 int phx_setting_system_emoji(void);
 
+/* 0: profile pictures are round whatever the corner setting says (the
+ * default); 1: they take the corner setting like everything else, and
+ * avatar decorations, which are drawn for a round picture, are left out
+ * where that makes the pictures less than round. */
+int phx_setting_avatars_follow(void);
+
 /* How round corners are: 0 less than Discord draws them, 1 as Discord
  * draws them, 2 more, 3 not at all (the default). */
 int phx_setting_rounding(void);

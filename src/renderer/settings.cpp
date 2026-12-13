@@ -25,6 +25,7 @@ static volatile LONG s_discord_font = 0;
 static volatile LONG s_phone_accent = 1;
 static volatile LONG s_rounding = 3;
 static volatile LONG s_system_emoji = 1;
+static volatile LONG s_avatars_follow = 0;
 static uint32_t      s_accent_argb = 0xFF5865F2;
 
 /* Where the choices are kept.  (Earlier builds used "discordFont" and
@@ -35,6 +36,7 @@ static uint32_t      s_accent_argb = 0xFF5865F2;
 #define KEY_PHONE_ACCENT "accent.phone"
 #define KEY_ROUNDING     "corners.rounding"
 #define KEY_SYSTEM_EMOJI "emoji.system"
+#define KEY_AVATARS_FOLLOW "avatars.follow"
 
 static Panel^     s_overlay;
 static UIElement^ s_view;       /* the settings page while it is open */
@@ -43,6 +45,7 @@ extern "C" int phx_setting_discord_font(void) { return s_discord_font != 0; }
 extern "C" int phx_setting_phone_accent(void) { return s_phone_accent != 0; }
 extern "C" int phx_setting_rounding(void)     { return (int)s_rounding; }
 extern "C" int phx_setting_system_emoji(void) { return s_system_emoji != 0; }
+extern "C" int phx_setting_avatars_follow(void) { return s_avatars_follow != 0; }
 extern "C" uint32_t phx_accent_argb(void)     { return s_accent_argb; }
 
 static bool read_flag(String^ key, bool fallback)
@@ -188,6 +191,13 @@ static void set_rounding(int choice)
     azimuth_restyle();
 }
 
+static void set_avatars_follow(bool on)
+{
+    InterlockedExchange(&s_avatars_follow, on ? 1 : 0);
+    write_flag(KEY_AVATARS_FOLLOW, on);
+    azimuth_restyle();
+}
+
 static void set_system_emoji(bool on)
 {
     InterlockedExchange(&s_system_emoji, on ? 1 : 0);
@@ -259,6 +269,9 @@ static void open_view(void)
     add_steps(list, "Rounded corners",
                "How round the corners of cards, buttons and pictures are. With less or more, circles and pills stay as they are; with none, everything is square.",
                rounding, 4, chosen, set_rounding);
+    add_toggle(list, "Avatars follow the corners",
+               "Off, profile pictures stay round whatever is chosen above. On, they take that setting too, and avatar decorations, which are drawn to sit around a round picture, are left out where it makes the pictures less than round.",
+               s_avatars_follow != 0, set_avatars_follow);
     scroll->Content = list;
     Grid::SetRow(scroll, 1);
     root->Children->Append(scroll);
@@ -316,6 +329,7 @@ extern "C" void phx_settings_attach(void *page, void *overlay)
                         read_flag(KEY_SYSTEM_FONT, !read_flag(KEY_DISCORD_FONT, false)) ? 0 : 1);
     InterlockedExchange(&s_phone_accent, read_flag(KEY_PHONE_ACCENT, true) ? 1 : 0);
     InterlockedExchange(&s_system_emoji, read_flag(KEY_SYSTEM_EMOJI, true) ? 1 : 0);
+    InterlockedExchange(&s_avatars_follow, read_flag(KEY_AVATARS_FOLLOW, false) ? 1 : 0);
     {
         int mode = read_int(KEY_ROUNDING, 3);
         InterlockedExchange(&s_rounding, mode >= 0 && mode <= 3 ? mode : 3);
