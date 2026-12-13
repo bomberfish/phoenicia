@@ -370,6 +370,92 @@ void borg_video_window_size(void *p, int w, int h)
 
 void borg_video_window_release(void *p) { win_release(p); }
 
+/* ---- frames targets: tiles whose stream the engine decodes into a reader ----
+ * A stream id that is not a remote video SSRC (a screen share, "1-<ssrc>",
+ * on the stream connection) gets no decoder window: the engine decodes
+ * into an image reader and draws its images with EGL, which this host does
+ * not have.  The host knows which tile shows such a stream (video_surface
+ * state "frames"); a decoder that renders into a reader, and has no tile
+ * of its own, takes the oldest such tile no other decoder has and shows
+ * its frames there, as it would on a window it had been given. */
+
+#define N_TARGET 8
+typedef struct {
+    NWin *win;                /* the tile's window (held) */
+    void *taker;              /* the codec showing its frames there; NULL: none yet */
+    char stream[64];
+    unsigned long seq;        /* order made: the oldest is taken first */
+} FramesTarget;
+static FramesTarget s_targets[N_TARGET];
+static SRWLOCK s_targets_lock = SRWLOCK_INIT;
+static unsigned long s_target_seq;
+
+/* on: the stream's tile (window) wants frames; off: it does not any more
+   (window NULL: whatever stream; stream NULL: whatever window). */
+void borg_video_frames_target(const char *stream, void *window, int on)
+{
+    NWin *w = win_of(window);
+    NWin *gone[N_TARGET];
+    int i, ngone = 0;
+    AcquireSRWLockExclusive(&s_targets_lock);
+    for (i = 0; i < N_TARGET; i++) {
+        FramesTarget *t = &s_targets[i];
+        if (!t->win) continue;
+        if ((stream && !strcmp(t->stream, stream)) || (!stream && w && t->win == w) || (on && w && t->win == w)) {
+            gone[ngone++] = t->win;
+            memset(t, 0, sizeof(*t));
+        }
+    }
+    if (on && w && stream) {
+        for (i = 0; i < N_TARGET; i++) {
+            FramesTarget *t = &s_targets[i];
+            if (t->win) continue;
+            win_acquire(w);
+            t->win = w;
+            t->taker = NULL;
+            t->seq = ++s_target_seq;
+            snprintf(t->stream, sizeof(t->stream), "%s", stream);
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_targets_lock);
+    for (i = 0; i < ngone; i++) win_release(gone[i]);
+    if (on && w && stream) say("[mediacodec] stream %s is decoded into a reader: its tile takes the frames", stream);
+}
+
+/* The tile window a reader-bound codec shows its frames in (held), or NULL. */
+static NWin *frames_target_take(void *codec)
+{
+    NWin *w = NULL;
+    FramesTarget *best = NULL;
+    int i;
+    AcquireSRWLockExclusive(&s_targets_lock);
+    for (i = 0; i < N_TARGET; i++)
+        if (s_targets[i].win && s_targets[i].taker == codec) { best = &s_targets[i]; break; }
+    if (!best) {
+        for (i = 0; i < N_TARGET; i++) {
+            FramesTarget *t = &s_targets[i];
+            if (t->win && !t->taker && (!best || t->seq < best->seq)) best = t;
+        }
+        if (best) {
+            best->taker = codec;
+            say("[mediacodec] a decoder with no window shows its frames in the tile of stream %s", best->stream);
+        }
+    }
+    if (best) { w = best->win; win_acquire(w); }
+    ReleaseSRWLockExclusive(&s_targets_lock);
+    return w;
+}
+
+static void frames_target_drop(void *codec)
+{
+    int i;
+    AcquireSRWLockExclusive(&s_targets_lock);
+    for (i = 0; i < N_TARGET; i++)
+        if (s_targets[i].taker == codec) s_targets[i].taker = NULL;
+    ReleaseSRWLockExclusive(&s_targets_lock);
+}
+
 static void *win_fromSurface(void *env, void *surface)
 {
     NWin *w = win_of(surface);
@@ -718,6 +804,7 @@ static int32_t mc_delete(void *p)
     for (i = 0; i < N_IN; i++) free(c->in_buf[i]);
     win_release(c->window);
     c->window = NULL;
+    frames_target_drop(c);
     c->magic = 0;
     DeleteCriticalSection(&c->lock);
     free(c);
@@ -888,13 +975,19 @@ static int32_t mc_releaseOutputBuffer(void *p, size_t idx, int render)
     if (c->out_state[idx] != OUT_APP) { LeaveCriticalSection(&c->lock); return AMEDIA_ERROR_INVALID_OPERATION; }
     /* Rendered into a tile's window, the frame is shown; into a reader's it
        goes nowhere (its images are never read here). */
+    int to_reader = 0;
     if (render) {
         c->rendered++;
         w = win_of(c->window);
         if (w && w->kind == WIN_TILE && c->out[idx].gpu) win_acquire(w);
-        else w = NULL;
+        else {
+            /* a decoder reader (not the 16x16 placeholder a codec is parked on) */
+            to_reader = w && w->kind == WIN_READER && w->width >= 64 && c->out[idx].gpu;
+            w = NULL;
+        }
     }
     LeaveCriticalSection(&c->lock);
+    if (to_reader) w = frames_target_take(c);
     if (w) {
         /* the frame stays the engine's (OUT_APP) while it is drawn */
         if (wp_video_view_present(w->view, &c->out[idx]) == 0) c->shown++;
@@ -924,6 +1017,7 @@ static int32_t mc_setOutputSurface(void *p, void *window)
     win_release(c->window);
     c->window = window;
     LeaveCriticalSection(&c->lock);
+    frames_target_drop(c);      /* a window of its own now, or parked */
     say("[mediacodec] output moved to %s window %dx%d",
         w ? (w->kind == WIN_READER ? "a reader's" : "a tile's") : "an unknown",
         w ? w->width : 0, w ? w->height : 0);

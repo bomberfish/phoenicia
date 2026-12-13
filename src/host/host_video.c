@@ -44,6 +44,7 @@ extern void host_video_view_event(int32_t node_id, int first_frame, int width, i
 #include <windows.h>
 extern void *wp_dlsym(void *handle, const char *name);
 extern void borg_video_window_release(void *w);
+extern void borg_video_frames_target(const char *stream, void *window, int on);
 
 typedef jlong    (*fn_j_o)(JNIEnv *, jclass, jobject);
 typedef jint     (*fn_i_jj)(JNIEnv *, jclass, jlong, jlong);
@@ -338,7 +339,23 @@ void host_video_engine_event(const char *kind, const char *json)
         else if (!strcmp(type, "first_frame"))
             host_video_view_event(node, 1, 0, 0);
     } else if (!strcmp(kind, "video_surface")) {
+        char stream[160], state[32];
         if (T.logged++ < 60) say("[video] engine: %s %.300s", kind, json);
+        if (!json_str(json, "stream_id", stream, sizeof(stream)) || !json_str(json, "state", state, sizeof(state)))
+            return;
+        if (!strcmp(state, "frames")) {
+            /* no decoder window for it (a screen share): its tile takes the
+               frames of the decoder that has none */
+            HostTile *t;
+            void *window = NULL;
+            lock();
+            for (t = T.list; t; t = t->next)
+                if (t->stream && !strcmp(t->stream, stream)) { window = t->window; break; }
+            if (window) borg_video_frames_target(stream, window, 1);
+            unlock();
+        } else if (!strcmp(state, "window") || !strcmp(state, "sink_off") || !strcmp(state, "released")) {
+            borg_video_frames_target(stream, NULL, 0);
+        }
     }
 }
 
@@ -446,6 +463,7 @@ static void job_run(Job *j)
             if (destroy) destroy(env, tiles_class(env), tiles, t->handle);
             say("[video] tile %lld (node %d) gone", (long long)t->handle, t->node);
         }
+        borg_video_frames_target(NULL, t->window, 0);
         borg_video_window_release(t->window);
         free(t->stream);
         free(t);
