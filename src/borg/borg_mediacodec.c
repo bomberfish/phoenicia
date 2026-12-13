@@ -296,6 +296,7 @@ typedef struct {
     volatile LONG refs;
     int32_t width, height, format;
     void *owner;              /* the reader, for WIN_READER */
+    WpVideoView *view;        /* WIN_TILE: where its frames are shown */
 } NWin;
 
 typedef struct {
@@ -315,7 +316,17 @@ static NWin *win_of(void *p) { NWin *w = (NWin *)p; return (w && w->magic == WIN
 static Reader *reader_of(void *p) { Reader *r = (Reader *)p; return (r && r->magic == READER_MAGIC) ? r : NULL; }
 
 static void win_acquire(void *p) { NWin *w = win_of(p); if (w) InterlockedIncrement(&w->refs); }
-static void win_release(void *p) { NWin *w = win_of(p); if (w) InterlockedDecrement(&w->refs); }
+static void win_release(void *p)
+{
+    NWin *w = win_of(p);
+    if (!w) return;
+    /* a reader's window lives in the reader; a tile's goes with its last reference */
+    if (InterlockedDecrement(&w->refs) == 0 && w->kind == WIN_TILE) {
+        w->magic = 0;
+        wp_video_view_release(w->view);
+        free(w);
+    }
+}
 static int32_t win_getWidth(void *p) { NWin *w = win_of(p); return w ? w->width : -22; }
 static int32_t win_getHeight(void *p) { NWin *w = win_of(p); return w ? w->height : -22; }
 static int32_t win_getFormat(void *p) { NWin *w = win_of(p); return w ? w->format : -22; }
@@ -328,6 +339,58 @@ static int32_t win_setBuffersGeometry(void *p, int32_t w_, int32_t h_, int32_t f
     if (fmt > 0) w->format = fmt;
     return 0;
 }
+
+/* ---- a tile's window: the "Surface" the host gives a video tile ----
+ * The jobject the host passes as the tile's Surface is the window itself,
+ * so ANativeWindow_fromSurface has only to recognise it.  A codec whose
+ * output is moved onto it shows its frames in the view. */
+
+void *borg_video_window_new(WpVideoView *view, int w, int h)
+{
+    NWin *win = (NWin *)calloc(1, sizeof(NWin));
+    if (!win) return NULL;
+    win->magic = WIN_MAGIC;
+    win->kind = WIN_TILE;
+    win->refs = 1;
+    win->width = w > 0 ? w : 16;
+    win->height = h > 0 ? h : 16;
+    win->format = 1;          /* RGBA_8888 */
+    win->view = view;
+    wp_video_view_retain(view);
+    return win;
+}
+
+void borg_video_window_size(void *p, int w, int h)
+{
+    NWin *win = win_of(p);
+    if (!win || w <= 0 || h <= 0) return;
+    win->width = w;
+    win->height = h;
+}
+
+void borg_video_window_release(void *p) { win_release(p); }
+
+static void *win_fromSurface(void *env, void *surface)
+{
+    NWin *w = win_of(surface);
+    (void)env;
+    if (!w) {
+        say("[mediacodec] ANativeWindow_fromSurface(%p): not a surface of this host", surface);
+        return NULL;
+    }
+    win_acquire(w);
+    return w;
+}
+
+/* Nothing draws into a window with the CPU here. */
+static int32_t win_lock(void *p, void *buffer, void *dirty)
+{
+    static int told;
+    (void)buffer; (void)dirty;
+    if (!told++) say("[mediacodec] ANativeWindow_lock(%p) refused: no CPU drawing into a window", p);
+    return -22;
+}
+static int32_t win_unlockAndPost(void *p) { (void)p; return -22; }
 
 static int32_t reader_make(int32_t w, int32_t h, int32_t format, uint64_t usage, int32_t max_images, void **out)
 {
@@ -447,7 +510,7 @@ typedef struct Codec {
     Layout told;              /* the layout the engine was last given (-2) */
     int told_any;
 
-    long frames_in, frames_out, rendered, dropped;
+    long frames_in, frames_out, rendered, dropped, shown;
 } Codec;
 
 static Codec *codec_of(void *p) { Codec *c = (Codec *)p; return (c && c->magic == CODEC_MAGIC) ? c : NULL; }
@@ -497,6 +560,8 @@ static int32_t mc_configure(void *p, void *format, void *window, void *crypto, u
     EnterCriticalSection(&c->lock);
     c->width = w > 0 ? w : 1280;
     c->height = h > 0 ? h : 720;
+    win_acquire(window);
+    win_release(c->window);
     c->window = window;
     c->cpu = window == NULL;
     c->configured = 1;
@@ -639,8 +704,8 @@ static int32_t mc_stop(void *p)
     wp_video_dec_close(c->dec);
     c->dec = NULL;
     c->started = 0;
-    say("[mediacodec] stopped: %ld access units in, %ld frames out (%ld rendered, %ld dropped)",
-        c->frames_in, c->frames_out, c->rendered, c->dropped);
+    say("[mediacodec] stopped: %ld access units in, %ld frames out (%ld rendered, %ld shown, %ld dropped)",
+        c->frames_in, c->frames_out, c->rendered, c->shown, c->dropped);
     return AMEDIA_OK;
 }
 
@@ -651,6 +716,8 @@ static int32_t mc_delete(void *p)
     if (!c) return AMEDIA_ERROR_INVALID_OBJECT;
     mc_stop(c);
     for (i = 0; i < N_IN; i++) free(c->in_buf[i]);
+    win_release(c->window);
+    c->window = NULL;
     c->magic = 0;
     DeleteCriticalSection(&c->lock);
     free(c);
@@ -814,13 +881,26 @@ static uint8_t *mc_getOutputBuffer(void *p, size_t idx, size_t *out_size)
 static int32_t mc_releaseOutputBuffer(void *p, size_t idx, int render)
 {
     Codec *c = codec_of(p);
+    NWin *w = NULL;
     if (!c) return AMEDIA_ERROR_INVALID_OBJECT;
     if (idx >= N_OUT) return AMEDIA_ERROR_INVALID_PARAMETER;
     EnterCriticalSection(&c->lock);
     if (c->out_state[idx] != OUT_APP) { LeaveCriticalSection(&c->lock); return AMEDIA_ERROR_INVALID_OPERATION; }
-    /* Rendering into a reader's window goes nowhere: its images are never
-       read here.  A tile's window will present it (not yet). */
-    if (render) c->rendered++;
+    /* Rendered into a tile's window, the frame is shown; into a reader's it
+       goes nowhere (its images are never read here). */
+    if (render) {
+        c->rendered++;
+        w = win_of(c->window);
+        if (w && w->kind == WIN_TILE && c->out[idx].gpu) win_acquire(w);
+        else w = NULL;
+    }
+    LeaveCriticalSection(&c->lock);
+    if (w) {
+        /* the frame stays the engine's (OUT_APP) while it is drawn */
+        if (wp_video_view_present(w->view, &c->out[idx]) == 0) c->shown++;
+        win_release(w);
+    }
+    EnterCriticalSection(&c->lock);
     wp_video_dec_release(c->dec, &c->out[idx]);
     c->out_state[idx] = OUT_FREE;
     LeaveCriticalSection(&c->lock);
@@ -839,7 +919,9 @@ static int32_t mc_setOutputSurface(void *p, void *window)
     Codec *c = codec_of(p);
     NWin *w = win_of(window);
     if (!c) return AMEDIA_ERROR_INVALID_OBJECT;
+    win_acquire(window);
     EnterCriticalSection(&c->lock);
+    win_release(c->window);
     c->window = window;
     LeaveCriticalSection(&c->lock);
     say("[mediacodec] output moved to %s window %dx%d",
@@ -932,6 +1014,9 @@ void borg_mediacodec_register(void)
     REG("ANativeWindow_getHeight", win_getHeight);
     REG("ANativeWindow_getFormat", win_getFormat);
     REG("ANativeWindow_setBuffersGeometry", win_setBuffersGeometry);
+    REG("ANativeWindow_fromSurface", win_fromSurface);
+    REG("ANativeWindow_lock", win_lock);
+    REG("ANativeWindow_unlockAndPost", win_unlockAndPost);
 #undef REG
 }
 
