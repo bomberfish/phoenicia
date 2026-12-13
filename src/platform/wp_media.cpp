@@ -694,6 +694,44 @@ extern "C" void wp_media_read(int32_t id, const char *handle, int64_t offset, in
     });
 }
 
+/* A file of the app's own becomes a handle (a recorded voice message, to
+   be uploaded like a picked file).  Waits for the file: worker threads
+   only.  0, or -1 if the file cannot be had.  The caller's thread may be
+   one the system's storage calls cannot be made on (a plain thread of the
+   host's), so they are made on a pool thread and waited for. */
+extern "C" int wp_media_adopt(const wchar_t *path, char *handle_out, size_t cap, int64_t *size_out)
+{
+    HANDLE done = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
+    std::wstring where = path ? path : L"";
+    std::string handle;
+    int64_t size = 0;
+    int result = -1;
+    if (!done) return -1;
+    create_task([&]() {
+        try {
+            StorageFile^ file = create_task(StorageFile::GetFileFromPathAsync(ref new String(where.c_str()))).get();
+            auto basic = create_task(file->GetBasicPropertiesAsync()).get();
+            char name[40];
+            size = (int64_t)basic->Size;
+            lock();
+            _snprintf_s(name, sizeof(name), _TRUNCATE, "picked://p%u", s_next++);
+            s_files[name] = file;
+            unlock();
+            handle = name;
+            result = 0;
+        } catch (...) {
+        }
+        SetEvent(done);
+    });
+    WaitForSingleObjectEx(done, INFINITE, FALSE);
+    CloseHandle(done);
+    if (result == 0) {
+        strncpy_s(handle_out, cap, handle.c_str(), _TRUNCATE);
+        if (size_out) *size_out = size;
+    }
+    return result;
+}
+
 extern "C" void wp_media_release(const char *handle)
 {
     if (!handle) return;

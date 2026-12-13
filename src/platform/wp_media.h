@@ -65,6 +65,11 @@ void wp_media_read(int32_t id, const char *handle, int64_t offset, int64_t max_b
 
 void wp_media_release(const char *handle);
 
+/* A file of the app's own (by its full Windows path) becomes a handle like
+ * a picked file's, to be read and uploaded the same way.  Waits for the
+ * file, so not for the UI thread.  0, or -1. */
+int wp_media_adopt(const wchar_t *path, char *handle_out, size_t cap, int64_t *size_out);
+
 #ifdef __cplusplus
 }
 #endif

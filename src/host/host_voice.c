@@ -28,6 +28,9 @@
  * persistedKeys says the identity key survives a restart, which it does
  * once the engine has its folder.
  *
+ * Voice messages, recorded and played, are the same module's and use the
+ * same engine: host_voicemsg.c.
+ *
  * Not done here: the JSON pipe (connect/op/close and the engine's events
  * back), which Android has as the other transport and does not use: a call
  * of one of those is logged, so that a guest that did not link is seen at
@@ -53,7 +56,12 @@ extern void host_log(const char *msg);
 extern int phx_setting_voice(void);
 extern const char *phoenix_host_data_path(void);
 
+/* host_voicemsg.c: recording and playing voice messages, on the same engine */
+extern jobject host_voicemsg_call(JNIEnv *env, const FrameHdr *hdr, const Wv *args);
+extern void host_voicemsg_engine_event(const char *kind, const char *json);
+
 #ifdef _WIN32
+#include <windows.h>
 extern void *wp_dlsym(void *handle, const char *name);
 extern void borg_set_sdk_level(int level);
 extern void borg_set_guest_data_dir(const char *utf8_dir);
@@ -91,7 +99,6 @@ static void borg_aaudio_set_speaker(int on) { (void)on; }
 #define M_CLOSE          248
 #define M_CONNECT        249
 #define M_ENGINE         250
-#define M_MSG_CAPS       252
 #define M_MUTE_STATE     253
 #define M_OP             254
 #define M_PERMISSION     255
@@ -131,6 +138,8 @@ static void say(const char *fmt, long a, long b)
     snprintf(lb, sizeof(lb), fmt, a, b);
     host_log(lb);
 }
+
+static jlong engine(void);
 
 static void *native(const char *name)
 {
@@ -275,6 +284,8 @@ static void on_engine_event(const char *kind, const char *json)
         char cause[48] = "device_rebuilt";
         json_text(json, "cause", cause, sizeof(cause));
         voice_event("audioRestarted", K_CAUSE, cause, 0, 0, NULL, 0, 0, NULL, 0);
+    } else if (!strncmp(kind, "voice_recording_", 16)) {
+        host_voicemsg_engine_event(kind, json);
     } else if (!strcmp(kind, "host_event") && !V.told_pipe) {
         V.told_pipe = 1;
         host_log("[voice] the engine is sending the JSON pipe's events: the guest did not link to it, "
@@ -302,6 +313,63 @@ static void engine_call(const char *op)
         snprintf(lb, sizeof(lb), "[voice] engine op %.60s answered %.200s", op, answer);
         host_log(lb);
     }
+}
+
+/* ---- for host_voicemsg.c ---- */
+
+/* An engine op and its answer (JSON text), the engine being made first if
+   it has to be; NULL without an engine.  For a thread whose stack is
+   committed (see host_voice_on_guest_stack). */
+const char *host_voice_engine_op(const char *op)
+{
+    JNIEnv *env = host_env();
+    fn_s_js call = (fn_s_js)native("nativeCall");
+    jlong h = engine();
+    if (!call || !h) return NULL;
+    return text_of(env, call(env, media_class(env), h, (*env)->NewStringUTF(env, op)));
+}
+
+void *host_voice_native(const char *name)
+{
+    return V.usable ? native(name) : NULL;
+}
+
+/* Runs fn(arg) on a thread fit for the guest's code.  That code is built
+   for Linux and does not probe its stack, so on a thread whose stack grows
+   a guard page at a time (the UI thread, the thread pool) a big frame
+   steps over the guard and the process is gone: such callers send their
+   call into the guest's library through here.  wait: until it has run. */
+#ifdef _WIN32
+typedef struct { void (*fn)(void *); void *arg; } Job;
+
+static DWORD WINAPI job_main(LPVOID p)
+{
+    Job job = *(Job *)p;
+    free(p);
+    job.fn(job.arg);
+    return 0;
+}
+#endif
+
+void host_voice_on_guest_stack(void (*fn)(void *), void *arg, int wait)
+{
+#ifdef _WIN32
+    Job *job = (Job *)malloc(sizeof(Job));
+    HANDLE t;
+    if (!job) return;
+    job->fn = fn;
+    job->arg = arg;
+    t = CreateThread(NULL, 2 * 1024 * 1024, job_main, job, 0, NULL);
+    if (!t) {
+        free(job);
+        return;
+    }
+    if (wait) WaitForSingleObjectEx(t, INFINITE, FALSE);
+    CloseHandle(t);
+#else
+    (void)wait;
+    fn(arg);
+#endif
 }
 
 /* Before the guest is made, as on Android: the engine is told of the
@@ -416,14 +484,18 @@ static jlong engine(void)
     return h;
 }
 
+static void app_state_job(void *arg)
+{
+    JNIEnv *env = host_env();
+    fn_i_ji set = (fn_i_ji)native("nativeSetAppState");
+    if (set && V.engine) set(env, media_class(env), V.engine, arg ? 0 : 1);
+}
+
 /* The app went to the background or came back.  Any thread. */
 void host_voice_app_state(int foreground)
 {
-    JNIEnv *env = host_env();
-    fn_i_ji set;
     if (!V.engine) return;
-    set = (fn_i_ji)native("nativeSetAppState");
-    if (set) set(env, media_class(env), V.engine, foreground ? 0 : 1);
+    host_voice_on_guest_stack(app_state_job, foreground ? (void *)1 : NULL, 0);
 }
 
 /* ---- the module ---- */
@@ -646,9 +718,10 @@ static jobject voice_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
                 "and the pipe is not served by this host yet", hdr->method, 0);
         }
         break;
-    case M_MSG_CAPS:        /* voice messages: not yet, so the guest's own default */
     case M_MUTE_STATE:      /* for a system call screen, which there is not */
-    default:
+        break;
+    default:                /* voice messages */
+        reply = host_voicemsg_call(env, hdr, &args);
         break;
     }
     wire_arena_free(&arena);

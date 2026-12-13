@@ -364,9 +364,9 @@ static int stream_open(Stream &S, bool capture, int rate, int purpose)
     S.pending.clear();
     InterlockedExchange(&S.running, 1);
     /* The callbacks may be guest code, which is built for Linux and does
-       not probe its stack: the megabyte is committed up front (it is the
-       commit size, as given here), not grown a guard page at a time. */
-    S.thread = CreateThread(NULL, 1024 * 1024, stream_thread, &S, 0, NULL);
+       not probe its stack: the two megabytes are committed up front (it is
+       the commit size, as given here), not grown a guard page at a time. */
+    S.thread = CreateThread(NULL, 2 * 1024 * 1024, stream_thread, &S, 0, NULL);
     if (!S.thread) return -1;
     hr = S.client->Start();
     if (FAILED(hr)) { say("[audio] the stream would not start (hr=%08lx)", hr); return -1; }
