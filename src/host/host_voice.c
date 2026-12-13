@@ -132,6 +132,18 @@ static struct {
     int    told_pipe;       /* the "not served" line was logged */
 } V;
 
+/* The engine is made once, by whoever comes first: the thread that starts
+   it when the guest first calls the module, or a call that needs it. */
+#ifdef _WIN32
+static CRITICAL_SECTION s_make_lock;
+static int s_make_lock_ready;
+#define MAKE_LOCK()   do { if (s_make_lock_ready) EnterCriticalSection(&s_make_lock); } while (0)
+#define MAKE_UNLOCK() do { if (s_make_lock_ready) LeaveCriticalSection(&s_make_lock); } while (0)
+#else
+#define MAKE_LOCK()
+#define MAKE_UNLOCK()
+#endif
+
 static void say(const char *fmt, long a, long b)
 {
     char lb[240];
@@ -384,6 +396,12 @@ void host_voice_before_guest(void *app_lib)
 
     V.lib = app_lib;
     V.speaker = 1;
+#ifdef _WIN32
+    if (!s_make_lock_ready) {
+        InitializeCriticalSectionEx(&s_make_lock, 0, 0);
+        s_make_lock_ready = 1;
+    }
+#endif
     V.on = phx_setting_voice();
     if (!V.on) {
         host_log("[voice] off (Phoenicia Settings): the media engine is left alone");
@@ -414,9 +432,30 @@ void host_voice_before_guest(void *app_lib)
     V.usable = 1;
 }
 
-/* The engine, made at the first call that needs it (Android makes it at
-   the same moment, on the calling thread).  0 if there is none. */
+static jlong engine_make(void);
+
+/* The engine; 0 if there is none.  It is made when the guest first calls
+   the module, on a thread of its own (host_voice_start_engine), as Android
+   makes it when its main screen starts: a guest that is linked to the
+   engine calls it directly and expects the host's half to be there, and
+   asks the host for nothing first.  A call that needs it before then
+   makes it there and then. */
 static jlong engine(void)
+{
+    jlong h;
+    MAKE_LOCK();
+    h = engine_make();
+    MAKE_UNLOCK();
+    return h;
+}
+
+static void engine_job(void *unused)
+{
+    (void)unused;
+    engine();
+}
+
+static jlong engine_make(void)
 {
     JNIEnv *env = host_env();
     fn_j_o create;
@@ -624,6 +663,15 @@ static jobject voice_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
 
     /* off, or no engine in this library: nothing is answered, as before */
     if (!V.usable) return NULL;
+
+    /* the guest is up and using the module: the engine's turn */
+    {
+        static int s_kicked;
+        if (!s_kicked) {
+            s_kicked = 1;
+            host_voice_on_guest_stack(engine_job, NULL, 0);
+        }
+    }
 
     wire_arena_init(&arena, 2048);
     if (wire_decode_value(hdr->args, hdr->args_len, &arena, &args) != 0) {
