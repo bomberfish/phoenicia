@@ -361,6 +361,7 @@
     <ClCompile Include="src\renderer\renderer.cpp" />
     <ClCompile Include="src\renderer\xaml_bridge.cpp" />
     <ClCompile Include="src\renderer\azimuth.cpp" />
+    <ClCompile Include="src\renderer\az_layout.cpp" />
     <ClCompile Include="src\renderer\MainPage.xaml.cpp" />
     <ClCompile Include="src\renderer\settings.cpp" />
     <ClCompile Include="src\renderer\viewkinds\vk_view.cpp" />
@@ -386,6 +387,7 @@
     <ClInclude Include="src\renderer\tree_parser.h" />
     <ClInclude Include="src\renderer\xaml_bridge.h" />
     <ClInclude Include="src\renderer\azimuth.h" />
+    <ClInclude Include="src\renderer\az_layout.h" />
     <ClInclude Include="src\renderer\MainPage.xaml.h" />
     <ClInclude Include="src\renderer\settings.h" />
     <Page Include="src\renderer\MainPage.xaml">

@@ -22,11 +22,13 @@
 #include "apk_assets.h"
 #include "settings.h"
 #include "wp_media.h"
+#include "az_layout.h"
 
 #include <collection.h>
 #include <string>
 #include <map>
 #include <set>
+#include <limits>
 #include <memory>
 #include <vector>
 #include <math.h>
@@ -273,6 +275,7 @@ static bool prop_is(const ViewNode *node, uint16_t key, const char *value)
 struct Realized {
     UIElement^ el;          /* the node's element: what its parent places */
     Panel^     container;   /* where its children go; null for a leaf */
+    Phoenicia::AzPanel^ az; /* container, when it is Azimuth's own panel */
     Panel^     parent;      /* the panel currently holding el, or null */
     Control^   input;       /* input: the TextBox/PasswordBox inside el */
     TextBlock^ label;       /* text with a background: the TextBlock inside el */
@@ -317,6 +320,7 @@ static void realized_defaults(Realized &r)
     r.at_row = r.at_col = 0;
     r.at_rspan = r.at_cspan = 1;
     r.is_box = false;
+    r.az = nullptr;
     r.box_grid = false;
     r.box_ha = r.box_va = 3;
     r.box_horizontal = false;
@@ -378,6 +382,13 @@ static bool is_layer_kind(viewkind_t vk)
     return vk == PVK_STACK || vk == PVK_FLOW || vk == PVK_SHEET;
 }
 
+/* The kinds whose children Azimuth's own panel lays out, by Leyline's
+   rules (az_layout.h): rows and columns, z-stacks, wrapping rows. */
+static bool is_az_kind(viewkind_t vk)
+{
+    return vk == PVK_VIEW || vk == PVK_MODAL || vk == PVK_BANNER || vk == PVK_STACK || vk == PVK_FLOW;
+}
+
 static bool is_scroll_kind(viewkind_t vk)
 {
     return vk == PVK_SCROLL || vk == PVK_HSCROLL || vk == PVK_LIST;
@@ -427,16 +438,6 @@ static Thickness get_thickness(const ViewNode *node, uint16_t prop_key)
         }
     }
     return Thickness(0);
-}
-
-/* How much of the leftover main-axis space a child takes: its flex, or 1
-   when its main-axis size is "fill". */
-static double child_flex(const ViewNode *c, bool horizontal)
-{
-    double f = 0;
-    if (prop_number(c, PROP_FLEX, &f) && f > 0) return f;
-    if (prop_is(c, horizontal ? PROP_WIDTH : PROP_HEIGHT, "fill")) return 1;
-    return 0;
 }
 
 /* "absolute" children are taken out of their parent's flow and laid over
@@ -812,9 +813,11 @@ static void apply_view(Border^ border, const ViewNode *node, bool fresh)
     if (!fresh || pad.Left > 0 || pad.Top > 0 || pad.Right > 0 || pad.Bottom > 0)
         border->Padding = pad;
 
-    if (prop_number(node, PROP_WIDTH, &v) && v > 0) border->Width = v;
+    /* nought is a size too: a clipped box of no size hides what is in it
+       (the icon a server folder shows only while it is being opened) */
+    if (prop_number(node, PROP_WIDTH, &v) && v >= 0) border->Width = v;
     else if (!fresh) border->ClearValue(FrameworkElement::WidthProperty);
-    if (prop_number(node, PROP_HEIGHT, &v) && v > 0) border->Height = v;
+    if (prop_number(node, PROP_HEIGHT, &v) && v >= 0) border->Height = v;
     else if (!fresh) border->ClearValue(FrameworkElement::HeightProperty);
     double opacity = prop_number(node, PROP_OPACITY, &v) ? v : 1.0;
     if (!fresh || opacity != 1.0) border->Opacity = opacity;
@@ -2525,8 +2528,10 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
         } else {
             r.el = tb;
         }
+    } else if (is_az_kind(vk)) {
+        r.el = ref new Border();        /* its panel comes with its first children */
     } else if (is_layer_kind(vk)) {
-        /* a z-stack: a Grid for the layers, in a Border for what a Grid
+        /* a sheet: a Grid for what is in it, in a Border for what a Grid
            cannot have (padding, rounded corners, a border) */
         auto border = ref new Border();
         auto grid = ref new Grid();
@@ -2563,6 +2568,8 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
     } else if (vk == PVK_SPINNER) {
         auto pr = ref new ProgressRing();
         pr->IsActive = true;
+        pr->MinWidth = 0;               /* the phone's style would not let it be small */
+        pr->MinHeight = 0;
         r.el = pr;
     } else {
         /* A kind Azimuth does not draw yet (swipeFill, lottie, canvas, ...):
@@ -2570,7 +2577,7 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
         r.el = ref new Border();
     }
 
-    r.is_box = r.container != nullptr || is_flow_kind(vk);
+    r.is_box = r.container != nullptr || is_az_kind(vk);
     /* taps, holds and presses reach it through the root's handlers */
     element_remember(r.el, nid);
     s_stat_created++;
@@ -2633,7 +2640,7 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
 {
     viewkind_t vk = r.vk;
     double opacity;
-    if (is_flow_kind(vk) || is_layer_kind(vk)) {
+    if (is_az_kind(vk) || is_layer_kind(vk)) {
         apply_view(safe_cast<Border^>(r.el), node, fresh);
     } else if (is_text_kind(vk)) {
         if (r.label) {
@@ -2664,6 +2671,23 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
         if (vk == PVK_LIST) list_changed(node, r, fresh);
         r.el->Opacity = prop_number(node, PROP_OPACITY, &opacity) ? opacity : 1.0;
     } else if (vk != PVK_INPUT) {
+        auto fe = dynamic_cast<FrameworkElement^>(r.el);
+        double v;
+        bool has_w = prop_number(node, PROP_WIDTH, &v) && v >= 0;
+        if (vk == PVK_SPINNER) {
+            /* Android's ring is 48 dp unless told otherwise, and white */
+            double w = has_w ? v : 48;
+            double h = prop_number(node, PROP_HEIGHT, &v) && v >= 0 ? v : w;
+            fe->Width = w;
+            fe->Height = h;
+            SolidColorBrush^ ink = prop_brush(node, PROP_COLOR);
+            if (auto ring = dynamic_cast<ProgressRing^>(r.el))
+                ring->Foreground = ink ? ink : plain_brush(s_dark ? 1 : 2);
+        } else if (fe) {
+            if (has_w) fe->Width = v; else if (!fresh) fe->ClearValue(FrameworkElement::WidthProperty);
+            if (prop_number(node, PROP_HEIGHT, &v) && v >= 0) fe->Height = v;
+            else if (!fresh) fe->ClearValue(FrameworkElement::HeightProperty);
+        }
         r.el->Opacity = prop_number(node, PROP_OPACITY, &opacity) ? opacity : 1.0;
     }
     apply_transform(node, r, fresh);
@@ -2696,7 +2720,7 @@ static void apply_motion(const ViewNode *node, Realized &r)
         double a = m_val(m, 7);
         r.el->Opacity = !(a > 0) ? 0 : a > 1 ? 1 : a;
     }
-    bool box = is_flow_kind(r.vk) || is_layer_kind(r.vk);      /* a Border with a background */
+    bool box = is_az_kind(r.vk) || is_layer_kind(r.vk);        /* a Border with a background */
     if (m_has(m, 8)) {
         if (border) {
             if (box) border->Background = brush_argb((uint32_t)m->bits[8]);
@@ -3027,131 +3051,166 @@ static void grid_place(int32_t id, UIElement^ el, int row, int col, int rspan, i
     if (cspan != r.at_cspan) { Grid::SetColumnSpan(fe, cspan); r.at_cspan = (int16_t)cspan; }
 }
 
-/* Lay the children of a row/column container out.
- * Without flexible children a StackPanel does it.  With them (flex > 0:
- * spacers, "take the rest" areas) a Grid is used, with star-sized
- * rows/columns for the flexible children and auto-sized ones for the rest.
- * The panel is only swapped when that choice changes. */
-static void layout_flow(const ViewNode *node, Realized &r, const std::vector<Kid> &kids)
-{
-    bool horizontal = flow_is_horizontal(node);
-    double gap = get_gap(node);
-    bool any_flex = false, any_abs = false;
-    for (size_t i = 0; i < kids.size(); i++) {
-        if (child_absolute(kids[i].node)) any_abs = true;
-        else if (child_flex(kids[i].node, horizontal) > 0) any_flex = true;
-    }
-    /* overlaid (absolute) children need a Grid too: they span all of it */
-    bool want_grid = any_flex || any_abs;
+/* ---- Children of a view, a stack or a flow: Azimuth's own panel ---- */
+#define PHX_ROW_ID      (-7001)     /* Phoenicia's row in Discord's settings (below) */
+#define RK_GAP_X        221
+#define RK_GAP_Y        222
+#define RK_FLEX_BASIS   199
+#define RK_SHRINK       460
+#define RK_MARGIN_AUTO  288
+#define RK_INSET_PCT    254
+#define RK_HAIRLINE     228
 
-    if (!r.container && kids.empty())
-        return;                 /* nothing to hold yet */
-    if (!r.container || r.box_grid != want_grid) {
-        release_children(r);
-        Panel^ p;
-        if (want_grid) p = ref new Grid();
-        else p = ref new StackPanel();
-        safe_cast<Border^>(r.el)->Child = p;
-        r.container = p;
-        r.box_grid = want_grid;
-        r.box_ha = r.box_va = 3;
-        r.box_horizontal = false;
-        r.defs.clear();
+static float az_nan(void) { return std::numeric_limits<float>::quiet_NaN(); }
+
+/* A size prop: a number, "fill", or "N%". */
+static void az_size(const ViewNode *c, uint16_t key, float *own, float *pct, bool *fill)
+{
+    *own = *pct = az_nan();
+    *fill = false;
+    for (int32_t i = 0; i < c->prop_count; i++) {
+        const VtProp *p = &c->props[i];
+        if (p->key != key) continue;
+        if (p->tag == WV_F64) { if (p->v.f64 >= 0) *own = (float)p->v.f64; }
+        else if (p->tag == WV_I32) { if (p->v.i32 >= 0) *own = (float)p->v.i32; }
+        else if (p->tag == WV_STR && p->v.str.data) {
+            const char *t = p->v.str.data;
+            size_t n = strlen(t);
+            if (strcmp(t, "fill") == 0) *fill = true;
+            else if (n > 1 && t[n - 1] == '%') *pct = (float)(atof(t) / 100.0);
+        }
+        return;
+    }
+}
+
+static float az_number(const ViewNode *c, uint16_t key)
+{
+    double v;
+    return prop_number(c, key, &v) ? (float)v : az_nan();
+}
+
+/* What a child asks of its parent's layout. */
+static void az_child(const ViewNode *c, viewkind_t vk, Phoenicia::AzChild &a)
+{
+    az_size(c, PROP_WIDTH, &a.w, &a.pct_w, &a.fill_w);
+    az_size(c, PROP_HEIGHT, &a.h, &a.pct_h, &a.fill_h);
+    if (view_tree_node_bool(c, RK_HAIRLINE)) a.h = 0.5f;        /* one screen pixel */
+    if (vk == PVK_SPINNER) {
+        if (!(a.w == a.w)) a.w = 48;
+        if (!(a.h == a.h)) a.h = a.w;
+    }
+    a.min_w = az_number(c, RK_MIN_WIDTH);
+    a.min_h = az_number(c, RK_MIN_HEIGHT);
+    a.max_w = az_number(c, RK_MAX_WIDTH);
+    a.max_h = az_number(c, RK_MAX_HEIGHT);
+    if (!(a.max_w > 0)) a.max_w = az_nan();
+    if (!(a.max_h > 0)) a.max_h = az_nan();
+    Thickness m = get_thickness(c, PROP_MARGIN);
+    a.m[0] = (float)m.Left; a.m[1] = (float)m.Top; a.m[2] = (float)m.Right; a.m[3] = (float)m.Bottom;
+    a.auto_m[0] = a.auto_m[1] = a.auto_m[2] = a.auto_m[3] = false;
+    a.inset[0] = a.inset[1] = a.inset[2] = a.inset[3] = az_nan();
+    a.gh = a.gv = 0;
+    a.shrink = false;
+    a.absolute = a.hidden = false;
+    a.basis = az_nan();
+    a.flex = 0;
+    for (int32_t i = 0; i < c->prop_count; i++) {
+        const VtProp *p = &c->props[i];
+        switch (p->key) {
+        case RK_MARGIN_AUTO:
+            if (p->tag == WV_ARR)
+                for (int32_t k = 0; k < 4 && k < p->v.arr.nwords; k++) a.auto_m[k] = p->v.arr.words[k] != 0;
+            break;
+        case RK_INSET_PCT:
+            if (p->tag == WV_RECT)
+                for (int k = 0; k < 4; k++) a.inset[k] = p->v.rect[k];
+            break;
+        case RK_SHRINK:   a.shrink = p->tag == WV_BOOL && p->v.boolean; break;
+        case RK_ABSOLUTE: a.absolute = p->tag == WV_BOOL && p->v.boolean; break;
+        case RK_HIDDEN:   a.hidden = p->tag == WV_BOOL && p->v.boolean; break;
+        case PROP_FLEX:
+            if (p->tag == WV_F64 && p->v.f64 > 0) a.flex = (float)p->v.f64;
+            else if (p->tag == WV_I32 && p->v.i32 > 0) a.flex = (float)p->v.i32;
+            break;
+        case RK_FLEX_BASIS:
+            if (p->tag == WV_F64) a.basis = (float)p->v.f64;
+            else if (p->tag == WV_I32) a.basis = (float)p->v.i32;
+            break;
+        case RK_GRAVITY:
+            if (p->tag == WV_STR && p->v.str.data) {
+                /* tokens joined by '|'; "center" alone is both axes */
+                const char *t = p->v.str.data;
+                while (*t) {
+                    const char *e = strchr(t, '|');
+                    size_t n = e ? (size_t)(e - t) : strlen(t);
+                    if (n == 3 && !strncmp(t, "top", 3)) a.gv = 1;
+                    else if (n == 6 && !strncmp(t, "bottom", 6)) a.gv = 3;
+                    else if (n == 15 && !strncmp(t, "center_vertical", 15)) a.gv = 2;
+                    else if (n == 17 && !strncmp(t, "center_horizontal", 17)) a.gh = 2;
+                    else if ((n == 5 && !strncmp(t, "start", 5)) || (n == 4 && !strncmp(t, "left", 4))) a.gh = 1;
+                    else if ((n == 3 && !strncmp(t, "end", 3)) || (n == 5 && !strncmp(t, "right", 5))) a.gh = 3;
+                    else if (n == 6 && !strncmp(t, "center", 6)) a.gh = a.gv = 2;
+                    t += n;
+                    if (*t == '|') t++;
+                }
+            }
+            break;
+        }
+    }
+    a.mw = a.mh = 0;
+    a.line = 0;
+}
+
+static void layout_az(const ViewNode *node, Realized &r, const std::vector<Kid> &kids)
+{
+    if (!r.az) {
+        if (kids.empty()) return;           /* nothing to hold yet */
+        r.az = ref new Phoenicia::AzPanel();
+        safe_cast<Border^>(r.el)->Child = r.az;
+        r.container = r.az;
     }
     place_children(node->id, r, kids);
 
-    Grid^ grid = r.box_grid ? safe_cast<Grid^>(r.container) : nullptr;
-    if (!grid && horizontal != r.box_horizontal) {
-        safe_cast<StackPanel^>(r.container)->Orientation = horizontal ? Orientation::Horizontal
-                                                                      : Orientation::Vertical;
-        r.box_horizontal = horizontal;
-    }
+    Phoenicia::AzPanel^ p = r.az;
+    p->mode = r.vk == PVK_STACK ? 0 : r.vk == PVK_FLOW ? 2 : 1;
+    p->row = r.vk == PVK_FLOW || flow_is_horizontal(node);
+    p->align = prop_is(node, RK_ALIGN, "center") ? 1 : prop_is(node, RK_ALIGN, "end") ? 2 :
+               prop_is(node, RK_ALIGN, "stretch") ? 3 : 0;
+    p->justify = prop_is(node, RK_JUSTIFY, "center") ? 1 : prop_is(node, RK_JUSTIFY, "end") ? 2 :
+                 prop_is(node, RK_JUSTIFY, "between") ? 3 : 0;
+    double v, gap = get_gap(node);
+    p->gap_x = prop_number(node, RK_GAP_X, &v) ? (float)v : (float)gap;
+    p->gap_y = prop_number(node, RK_GAP_Y, &v) ? (float)v : (float)gap;
+    if (p->gap_x < 0) p->gap_x = 0;
+    if (p->gap_y < 0) p->gap_y = 0;
+    /* overlaid children are placed in the box inside the border, which is
+       the panel and the padding around it */
+    double bw = (prop_number(node, PROP_BORDER_WIDTH, &v) && v > 0 && find_prop(node, PROP_BORDER_COLOR)) ? v : 0;
+    Thickness pad = get_thickness(node, PROP_PADDING);
+    p->pad[0] = (float)(pad.Left > bw ? pad.Left - bw : 0);
+    p->pad[1] = (float)(pad.Top > bw ? pad.Top - bw : 0);
+    p->pad[2] = (float)(pad.Right > bw ? pad.Right - bw : 0);
+    p->pad[3] = (float)(pad.Bottom > bw ? pad.Bottom - bw : 0);
 
-    /* main-axis centring (buttons: a row with justify=center) */
-    HorizontalAlignment pha = HorizontalAlignment::Stretch;
-    VerticalAlignment pva = VerticalAlignment::Stretch;
-    if (!any_flex && prop_is(node, RK_JUSTIFY, "center")) {
-        if (horizontal) pha = HorizontalAlignment::Center;
-        else            pva = VerticalAlignment::Center;
-    }
-    if (r.box_ha != (uint8_t)(int)pha) {
-        r.container->HorizontalAlignment = pha;
-        r.box_ha = (uint8_t)(int)pha;
-    }
-    if (r.box_va != (uint8_t)(int)pva) {
-        r.container->VerticalAlignment = pva;
-        r.box_va = (uint8_t)(int)pva;
-    }
-
-    bool centre = prop_is(node, RK_ALIGN, "center");
-    bool start  = prop_is(node, RK_ALIGN, "start");
-    bool end    = prop_is(node, RK_ALIGN, "end");
-
-    int slot = 0;            /* grid row/column of the next in-flow child */
-    int flow_count = 0;
-    for (size_t i = 0; i < kids.size(); i++)
-        if (!child_absolute(kids[i].node)) flow_count++;
-    std::vector<float> defs;        /* the Grid's rows or columns */
-
+    p->kids.resize(kids.size());
+    p->els.resize(kids.size());
     for (size_t i = 0; i < kids.size(); i++) {
-        const ViewNode *c = kids[i].node;
-        Thickness extra = Thickness(0);
-
-        if (grid && child_absolute(c)) {
-            /* laid over the whole container, placed by its own gravity/margin */
-            int span = flow_count > 0 ? flow_count : 1;
-            base_slot(kids[i].id, kids[i].el, c, kids[i].vk, extra);
-            grid_place(kids[i].id, kids[i].el, 0, 0, horizontal ? 1 : span, horizontal ? span : 1);
-            continue;
-        }
-
-        if (gap > 0 && slot > 0) {
-            if (horizontal) extra.Left = gap; else extra.Top = gap;
-        }
-        SlotWant w = slot_want(c, kids[i].vk, extra);
-        /* cross-axis alignment, unless the child asks to fill */
-        if (!horizontal && !prop_is(c, PROP_WIDTH, "fill")) {
-            if (centre) w.ha = HorizontalAlignment::Center;
-            else if (start) w.ha = HorizontalAlignment::Left;
-            else if (end) w.ha = HorizontalAlignment::Right;
-        } else if (horizontal && !prop_is(c, PROP_HEIGHT, "fill")) {
-            if (centre) w.va = VerticalAlignment::Center;
-            else if (start) w.va = VerticalAlignment::Top;
-            else if (end) w.va = VerticalAlignment::Bottom;
-        }
+        az_child(kids[i].node, kids[i].vk, p->kids[i]);
+        if (kids[i].id == PHX_ROW_ID) p->kids[i].fill_w = true;
+        p->els[i] = kids[i].el;
+        /* the panel has the margin and the place: the element keeps
+           neither, only whether it shows and takes touches */
+        SlotWant w;
+        double z = 0;
+        w.ha = HorizontalAlignment::Stretch;
+        w.va = VerticalAlignment::Stretch;
+        w.m = Thickness(0);
+        w.hidden = p->kids[i].hidden;
+        w.z = prop_number(kids[i].node, RK_ZINDEX, &z) ? (int)z : 0;
+        w.hit = !prop_is(kids[i].node, RK_POINTER_EVENTS, "none");
         slot_apply(kids[i].id, kids[i].el, w);
-
-        if (grid) {
-            double f = child_flex(c, horizontal);
-            defs.push_back(f > 0 ? (float)f : -1.0f);
-            grid_place(kids[i].id, kids[i].el, horizontal ? 0 : slot, horizontal ? slot : 0, 1, 1);
-        }
-        slot++;
     }
-
-    /* the rows or columns, if they are not the ones the Grid has */
-    if (grid && (defs != r.defs || horizontal != r.defs_horizontal)) {
-        if (!r.defs.empty()) {
-            if (r.defs_horizontal) grid->ColumnDefinitions->Clear();
-            else grid->RowDefinitions->Clear();
-        }
-        for (size_t i = 0; i < defs.size(); i++) {
-            bool flex = defs[i] > 0;
-            GridLength len = GridLengthHelper::FromValueAndType(
-                flex ? defs[i] : 1, flex ? GridUnitType::Star : GridUnitType::Auto);
-            if (horizontal) {
-                auto cd = ref new ColumnDefinition();
-                cd->Width = len;
-                grid->ColumnDefinitions->Append(cd);
-            } else {
-                auto rd = ref new RowDefinition();
-                rd->Height = len;
-                grid->RowDefinitions->Append(rd);
-            }
-        }
-        r.defs = defs;
-        r.defs_horizontal = horizontal;
-    }
+    p->Changed();
 }
 
 static void layout_children(const ViewNode *node, Realized &r, const std::vector<Kid> &kids)
@@ -3159,8 +3218,8 @@ static void layout_children(const ViewNode *node, Realized &r, const std::vector
     viewkind_t vk = r.vk;
     s_stat_relaid++;
 
-    if (is_flow_kind(vk)) {
-        layout_flow(node, r, kids);
+    if (is_az_kind(vk)) {
+        layout_az(node, r, kids);
         return;
     }
 
@@ -3233,7 +3292,6 @@ static void discard_node(int32_t id, bool with_parent = false)
  * among its parent's children.  The card is no node of the view tree; it
  * has an id no guest node has, and wears the Account row's colours, so it
  * follows Discord's theme. */
-#define PHX_ROW_ID      (-7001)
 #define RK_TEST_ID      9
 
 static int32_t   s_sync_path[260];          /* the nodes above the one being synced */
