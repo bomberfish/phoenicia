@@ -23,6 +23,7 @@
 #include "settings.h"
 #include "wp_media.h"
 #include "az_layout.h"
+#include "../platform/wp_video.h"
 
 #include <collection.h>
 #include <string>
@@ -2843,6 +2844,134 @@ static void root_listen(void)
         [](Object^ o, PointerRoutedEventArgs^ e) { try { root_pressed(o, e); } catch (...) { } }), true);
 }
 
+/* ---- video ----
+ * A node of kind "video" is a SwapChainPanel.  Its frames come from the
+ * phone's decoder through the media engine's tile for it (host_video.c):
+ * the panel's WpVideoView is wrapped in a window of borg's, which the tile
+ * takes as its Surface, and a decoder the engine moves onto that window
+ * draws into the panel's swap chain.  streamId says which stream the tile
+ * shows ("camera": this phone's own); scale "fit" letterboxes, anything
+ * else covers; faded counts as not seen. */
+#define RK_STREAM_ID      486
+#define RK_MIRROR         302
+#define RK_FADED          785
+
+struct HostTile;
+extern "C" void *borg_video_window_new(WpVideoView *view, int w, int h);
+extern "C" void borg_video_window_size(void *w, int px_w, int px_h);
+extern "C" HostTile *host_video_tile_new(int32_t node, int fit, int mirror, void *window);
+extern "C" void host_video_tile_bind(HostTile *t, const char *stream);
+extern "C" void host_video_tile_view(HostTile *t, float w, float h, int buf_w, int buf_h, int visible);
+extern "C" void host_video_tile_free(HostTile *t);
+
+struct VideoUi {
+    WpVideoView *view;
+    void *window;
+    HostTile *tile;
+    std::string stream;
+    int fit;
+    bool faded;
+    int px_w, px_h;
+    bool seen;
+};
+static std::map<int32_t, VideoUi> s_videos;
+
+static int video_fit(const ViewNode *node)
+{
+    const char *sc = view_tree_node_str(node, RK_SCALE);
+    return sc && strcmp(sc, "fit") == 0;
+}
+
+/* The panel's size or scale changed, or whether it is seen. */
+static void video_resized(int32_t nid)
+{
+    auto v = s_videos.find(nid);
+    auto n = s_nodes.find(nid);
+    if (v == s_videos.end() || n == s_nodes.end()) return;
+    auto panel = dynamic_cast<SwapChainPanel^>(n->second.el);
+    if (!panel) return;
+    float sx = panel->CompositionScaleX, sy = panel->CompositionScaleY;
+    if (sx <= 0) sx = 1;
+    if (sy <= 0) sy = 1;
+    int w = (int)(panel->ActualWidth * sx + 0.5), h = (int)(panel->ActualHeight * sy + 0.5);
+    bool seen = w > 0 && h > 0 && !v->second.faded;
+    if (w == v->second.px_w && h == v->second.px_h && seen == v->second.seen) return;
+    v->second.px_w = w;
+    v->second.px_h = h;
+    v->second.seen = seen;
+    if (w > 0 && h > 0) {
+        wp_video_view_size(v->second.view, w, h, sx, sy, v->second.fit);
+        borg_video_window_size(v->second.window, w, h);
+    }
+    host_video_tile_view(v->second.tile, (float)w, (float)h, w, h, seen ? 1 : 0);
+}
+
+static void video_create(const ViewNode *node, SwapChainPanel^ panel)
+{
+    int32_t nid = node->id;
+    VideoUi v;
+    v.view = wp_video_view_new();
+    v.window = NULL;
+    v.tile = NULL;
+    v.fit = video_fit(node);
+    v.faded = view_tree_node_bool(node, RK_FADED) != 0;
+    v.px_w = v.px_h = 0;
+    v.seen = false;
+    if (!v.view) return;
+    wp_video_view_attach(v.view, reinterpret_cast<IUnknown *>(panel));
+    v.window = borg_video_window_new(v.view, 16, 16);
+    /* the window's reference is the tile's from here */
+    v.tile = host_video_tile_new(nid, v.fit, view_tree_node_bool(node, RK_MIRROR) != 0, v.window);
+    s_videos[nid] = v;
+    panel->SizeChanged += ref new SizeChangedEventHandler(
+        [nid](Object^, SizeChangedEventArgs^) { video_resized(nid); });
+    /* drawn into only while it is in the tree (a portal's content is out
+       of it until the engine places it) */
+    panel->Loaded += ref new RoutedEventHandler([nid](Object^, RoutedEventArgs^) {
+        auto it = s_videos.find(nid);
+        if (it != s_videos.end()) wp_video_view_shown(it->second.view, 1);
+    });
+    panel->Unloaded += ref new RoutedEventHandler([nid](Object^ sender, RoutedEventArgs^) {
+        /* moved (into a slot), XAML may say Loaded there before Unloaded here */
+        auto it = s_videos.find(nid);
+        auto el = dynamic_cast<DependencyObject^>(sender);
+        bool still = el && Windows::UI::Xaml::Media::VisualTreeHelper::GetParent(el) != nullptr;
+        if (it != s_videos.end()) wp_video_view_shown(it->second.view, still ? 1 : 0);
+    });
+    panel->CompositionScaleChanged += ref new Windows::Foundation::TypedEventHandler<SwapChainPanel^, Object^>(
+        [nid](SwapChainPanel^, Object^) { video_resized(nid); });
+}
+
+static void video_props(const ViewNode *node)
+{
+    auto v = s_videos.find(node->id);
+    if (v == s_videos.end()) return;
+    const char *sid = view_tree_node_str(node, RK_STREAM_ID);
+    std::string stream = sid ? sid : "";
+    if (stream != v->second.stream) {
+        v->second.stream = stream;
+        host_video_tile_bind(v->second.tile, sid);
+    }
+    int fit = video_fit(node);
+    bool faded = view_tree_node_bool(node, RK_FADED) != 0;
+    if (fit != v->second.fit || faded != v->second.faded) {
+        v->second.fit = fit;
+        v->second.faded = faded;
+        v->second.px_w = -1;            /* tell it all again */
+        video_resized(node->id);
+    }
+}
+
+static void video_discard(int32_t nid, UIElement^ el)
+{
+    auto v = s_videos.find(nid);
+    if (v == s_videos.end()) return;
+    wp_video_view_detach(v->second.view, el ? reinterpret_cast<IUnknown *>(el) : NULL);
+    wp_video_view_release(v->second.view);
+    host_video_tile_free(v->second.tile);
+    s_videos.erase(v);
+}
+
 static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
 {
     int32_t nid = node->id;
@@ -2907,6 +3036,10 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
         auto wrapper = ref new Border();
         wrapper->Child = r.input;
         r.el = wrapper;
+    } else if (vk == PVK_VIDEO) {
+        auto panel = ref new SwapChainPanel();
+        r.el = panel;
+        video_create(node, panel);
     } else if (vk == PVK_SPINNER) {
         auto pr = ref new ProgressRing();
         pr->IsActive = true;
@@ -3037,6 +3170,7 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
         }
         r.el->Opacity = prop_number(node, PROP_OPACITY, &opacity) ? opacity : 1.0;
     }
+    if (vk == PVK_VIDEO) video_props(node);
     apply_transform(node, r, fresh);
     if (r.is_box) apply_clip(node, r);
     if (vk != PVK_INPUT) pan_update(node, r);
@@ -3589,6 +3723,7 @@ static void discard_node(int32_t id, bool with_parent = false)
             remove_from_panel(it->second.parent, it->second.el);
     } catch (...) { }
     element_forget(it->second.el);
+    if (it->second.vk == PVK_VIDEO) video_discard(id, it->second.el);
     s_nodes.erase(it);
     s_known_text.erase(id);
     s_forced_serial.erase(id);
@@ -4101,6 +4236,10 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
 
 static void reset_all(void)
 {
+    while (!s_videos.empty()) {
+        auto n = s_nodes.find(s_videos.begin()->first);
+        video_discard(s_videos.begin()->first, n != s_nodes.end() ? n->second.el : nullptr);
+    }
     try { s_root_panel->Children->Clear(); } catch (...) { }
     s_sheets.clear();
     s_sheet_layer = nullptr;
