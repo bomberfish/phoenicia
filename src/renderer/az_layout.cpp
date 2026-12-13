@@ -489,9 +489,41 @@ void AzPanel::ArrangeOverlaid(float w, float h)
 
 /* ---- */
 
+void AzPanel::Forget(UIElement^ el)
+{
+    for (size_t i = 0; i < els.size(); i++) {
+        if (els[i] != el) continue;
+        els.erase(els.begin() + i);
+        if (i < kids.size()) kids.erase(kids.begin() + i);
+        InvalidateMeasure();
+        return;
+    }
+}
+
+/* The lists describe the panel's children one for one, or nothing is laid
+   out: better a panel that shows nothing for a moment than a layout run
+   over elements that are not its own. */
+extern "C" void host_log(const char *msg);
+
+bool AzPanel::InStep()
+{
+    static int s_said = 0;
+    unsigned int have = Children->Size;
+    if (els.size() == kids.size() && have == (unsigned int)els.size()) return true;
+    if (s_said < 8) {
+        char lb[120];
+        s_said++;
+        _snprintf(lb, sizeof(lb), "[azimuth] a panel is out of step: %u children, %u listed, %u described",
+                  have, (unsigned)els.size(), (unsigned)kids.size());
+        lb[sizeof(lb) - 1] = 0;
+        host_log(lb);
+    }
+    return false;
+}
+
 Size AzPanel::MeasureOverride(Size avail)
 {
-    if (els.size() != kids.size()) return Size(0, 0);
+    if (!InStep()) return Size(0, 0);
     float aw = avail.Width, ah = avail.Height;
     Size want = mode == 1 ? MeasureView(aw, ah) : mode == 2 ? MeasureFlow(aw, ah) : MeasureStack(aw, ah);
     /* the overlaid children, in the box as far as it is known by now */
@@ -509,7 +541,7 @@ Size AzPanel::MeasureOverride(Size avail)
 
 Size AzPanel::ArrangeOverride(Size size)
 {
-    if (els.size() != kids.size()) return size;
+    if (!InStep()) return size;
     float w = size.Width, h = size.Height;
     if (mode == 1) ArrangeView(w, h);
     else if (mode == 2) ArrangeFlow(w, h);

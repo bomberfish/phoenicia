@@ -60,11 +60,20 @@ internal:
     /* The renderer changed kids or the fields above. */
     void Changed() { InvalidateMeasure(); }
 
+    /* An element was taken out of the panel's Children by someone other
+       than the layout that fills kids and els (a node moved to another
+       parent, or deleted, before this panel's own node was laid out
+       again): it must leave the lists too.  The panel measures and
+       arranges what is in els, and an element that is another panel's
+       child by now, or nobody's, must not be laid out from here. */
+    void Forget(Windows::UI::Xaml::UIElement^ el);
+
 protected:
     virtual Windows::Foundation::Size MeasureOverride(Windows::Foundation::Size avail) override;
     virtual Windows::Foundation::Size ArrangeOverride(Windows::Foundation::Size size) override;
 
 private:
+    bool InStep();
     void Measure1(size_t i, float w, float h);
     Windows::Foundation::Size MeasureStack(float aw, float ah);
     Windows::Foundation::Size MeasureView(float aw, float ah);

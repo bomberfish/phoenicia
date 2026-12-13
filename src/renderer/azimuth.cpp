@@ -2934,6 +2934,8 @@ static void remove_from_panel(Panel^ panel, UIElement^ el)
     unsigned int idx = 0;
     if (panel && el && panel->Children->IndexOf(el, &idx))
         panel->Children->RemoveAt(idx);
+    /* a panel of ours lays out from a list of its own: the element leaves that too */
+    if (auto az = dynamic_cast<Phoenicia::AzPanel^>(panel)) az->Forget(el);
 }
 
 /* Empty a container (it is about to be replaced). */
