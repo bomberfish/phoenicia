@@ -392,7 +392,6 @@ void host_stubs_register(void)
     bridge_register_module(MODULE_BACKGROUND_UPLOADS, null_handler, NULL);
 
     /* Ack-only modules — empty reply so the guest knows we received it */
-    bridge_register_module(MODULE_PUSH,             ack_handler, NULL);
     bridge_register_module(MODULE_PUSH_CONTENT,     ack_handler, NULL);
     bridge_register_module(MODULE_CRASH_REPORTS,    ack_handler, NULL);
     bridge_register_module(MODULE_CRASH_REPORTER,   ack_handler, NULL);

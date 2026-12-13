@@ -32,6 +32,10 @@ void host_voice_register(void);
 void host_voice_before_guest(void *app_lib);
 void host_voice_app_state(int foreground);
 
+/* host_push.c: the app was started, or brought up, with a launch string
+ * (a tapped toast carries one).  Any thread; UTF-8. */
+void host_push_launch(const char *arg);
+
 #ifdef __cplusplus
 }
 #endif

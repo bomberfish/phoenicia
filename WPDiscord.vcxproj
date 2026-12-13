@@ -169,6 +169,11 @@
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
+    <ClCompile Include="src\host\host_push.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
     <ClCompile Include="src\host\host_motion.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
@@ -420,6 +425,7 @@
     <ClCompile Include="src\platform\wp_clipboard.cpp" />
     <ClCompile Include="src\platform\wp_haptics.cpp" />
     <ClCompile Include="src\platform\wp_audio.cpp" />
+    <ClCompile Include="src\platform\wp_toast.cpp" />
     <ClCompile Include="src\platform\wp_http.cpp" />
     <ClCompile Include="src\platform\wp_media.cpp" />
     <ClCompile Include="src\platform\wp_sysinfo.cpp" />
@@ -428,6 +434,7 @@
     <ClInclude Include="src\platform\wp_clipboard.h" />
     <ClInclude Include="src\platform\wp_haptics.h" />
     <ClInclude Include="src\platform\wp_audio.h" />
+    <ClInclude Include="src\platform\wp_toast.h" />
     <ClInclude Include="src\platform\wp_http.h" />
     <ClInclude Include="src\platform\wp_sysinfo.h" />
     <ClInclude Include="src\platform\wp_websocket.h" />

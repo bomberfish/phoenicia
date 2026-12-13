@@ -32,7 +32,8 @@
           Square44x44Logo="Assets\SmallLogo.png"
           Description="Discord for Windows Phone"
           ForegroundText="light"
-          BackgroundColor="transparent">
+          BackgroundColor="transparent"
+          ToastCapable="true">
         <m3:DefaultTile Square71x71Logo="Assets\Square71x71Logo.png" ShortName="Discord">
           <m3:ShowNameOnTiles>
             <m3:ShowOn Tile="square150x150Logo" />

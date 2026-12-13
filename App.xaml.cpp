@@ -163,6 +163,13 @@ void App::OnLaunched(LaunchActivatedEventArgs^ e)
 {
     write_crash_log("OnLaunched enter");
 
+    /* a tapped toast brings its launch string (host_push.c) */
+    if (e->Arguments != nullptr && e->Arguments->Length() > 0) {
+        char arg[1024];
+        int n = WideCharToMultiByte(CP_UTF8, 0, e->Arguments->Data(), -1, arg, sizeof(arg), NULL, NULL);
+        if (n > 0) host_push_launch(arg);
+    }
+
     auto rootFrame = EnsureFrame();
 
     write_crash_log("OnLaunched: frame created");
