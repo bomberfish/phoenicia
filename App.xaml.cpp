@@ -20,6 +20,7 @@ using namespace Windows::UI::Xaml::Controls;
 
 extern "C" void host_log(const char *msg);
 extern "C" void wp_haptics_stop(void);
+extern "C" void wp_voip_probe(void);
 
 static void write_crash_log(const char *msg)
 {
@@ -198,6 +199,11 @@ void App::OnLaunched(LaunchActivatedEventArgs^ e)
         apk_assets_top_up();
         /* the photo drawer's listing, before it is first opened */
         wp_media_prewarm();
+        /* DIAGNOSTIC (off): does the phone's call screen take a call from this
+           app?  Answered on a Lumia 1020: the capability is honoured, but the
+           phone's VoIP host won't grant a Runtime app a call context.  See
+           wp_voip_probe.cpp. */
+        /* wp_voip_probe(); */
     }
 }
 

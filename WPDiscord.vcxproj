@@ -103,6 +103,9 @@
     <None Include="Assets\liblibdiscord_wasm_host.so">
       <DeploymentContent>true</DeploymentContent>
     </None>
+    <None Include="WindowsPhoneReservedAppInfo.xml">
+      <DeploymentContent>true</DeploymentContent>
+    </None>
     <None Include="Assets\libapp.so">
       <DeploymentContent>true</DeploymentContent>
     </None>
@@ -431,6 +434,7 @@
     <ClCompile Include="src\platform\wp_haptics.cpp" />
     <ClCompile Include="src\platform\wp_audio.cpp" />
     <ClCompile Include="src\platform\wp_toast.cpp" />
+    <ClCompile Include="src\platform\wp_voip_probe.cpp" />
     <ClCompile Include="src\platform\wp_voiceplay.cpp" />
     <ClCompile Include="src\platform\wp_http.cpp" />
     <ClCompile Include="src\platform\wp_media.cpp" />
