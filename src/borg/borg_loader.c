@@ -2469,6 +2469,12 @@ void *wp_dlsym(void *handle, const char *name)
 static char g_guest_dlerror[300];
 static int  g_guest_dlerror_set;
 static elf_soinfo_t g_global_handle_tag;   /* dlopen(NULL) pseudo-handle */
+/* The handle of a system library borg provides (libandroid.so, libmediandk.so
+   ...).  dlsym on it finds only borg's own functions, as dlsym on the real
+   library finds only that library's: libapp.so exports lazy stand-ins of
+   some of these names (AImageReader_newWithUsage and others) that look the
+   real one up by dlopen + dlsym, and must not be handed themselves. */
+static elf_soinfo_t g_shim_handle_tag;
 
 static void *guest_dlopen(const char *name, int flags)
 {
@@ -2492,11 +2498,17 @@ static void *guest_dlopen(const char *name, int flags)
 
     /* System libraries are provided by the shim, not by files. */
     if (strcmp(base, "libc.so") == 0 || strcmp(base, "libm.so") == 0 ||
-        strcmp(base, "libdl.so") == 0 || strcmp(base, "liblog.so") == 0 ||
-        strcmp(base, "libandroid.so") == 0 || strcmp(base, "libaaudio.so") == 0) {
+        strcmp(base, "libdl.so") == 0 || strcmp(base, "liblog.so") == 0) {
         snprintf(lb, sizeof(lb), "[dl] dlopen(%s) -> shim (global scope)", name);
         host_log(lb);
         return &g_global_handle_tag;
+    }
+    if (strcmp(base, "libandroid.so") == 0 || strcmp(base, "libaaudio.so") == 0 ||
+        strcmp(base, "libmediandk.so") == 0 || strcmp(base, "libnativewindow.so") == 0 ||
+        strcmp(base, "libcamera2ndk.so") == 0) {
+        snprintf(lb, sizeof(lb), "[dl] dlopen(%s) -> shim", name);
+        host_log(lb);
+        return &g_shim_handle_tag;
     }
 
     path[0] = 0;
@@ -2532,7 +2544,9 @@ static void *guest_dlsym(void *handle, const char *symbol)
 
     if (!symbol) return NULL;
 
-    if (handle && handle != GUEST_RTLD_DEFAULT && handle != GUEST_RTLD_NEXT &&
+    if (handle == (void*)&g_shim_handle_tag) {
+        r = resolve_symbol(symbol);
+    } else if (handle && handle != GUEST_RTLD_DEFAULT && handle != GUEST_RTLD_NEXT &&
         handle != (void*)&g_global_handle_tag) {
         /* Only accept handles we actually issued. */
         for (i = 0; i < MAX_LOADED; i++) {
