@@ -727,20 +727,6 @@ static const elf_symbol_entry_t fortify_symbols[] = {
 };
 
 /* ======================================================================
- * OpenSSL / BoringSSL memory allocator hooks
- * ====================================================================== */
-
-static const elf_symbol_entry_t openssl_symbols[] = {
-    SYM("OPENSSL_memory_alloc",                       OPENSSL_memory_alloc),
-    SYM("OPENSSL_memory_free",                        OPENSSL_memory_free),
-    SYM("OPENSSL_memory_realloc",                     OPENSSL_memory_realloc),
-    SYM("OPENSSL_memory_get_size",                    OPENSSL_memory_get_size),
-    SYM("DISCORD_DAVE_BSSL_OPENSSL_memory_alloc",     DISCORD_DAVE_BSSL_OPENSSL_memory_alloc),
-    SYM("DISCORD_DAVE_BSSL_OPENSSL_memory_free",      DISCORD_DAVE_BSSL_OPENSSL_memory_free),
-    SYM("DISCORD_DAVE_BSSL_OPENSSL_memory_get_size",  DISCORD_DAVE_BSSL_OPENSSL_memory_get_size),
-};
-
-/* ======================================================================
  * Additional math symbols
  * ====================================================================== */
 
@@ -893,7 +879,6 @@ void borg_register_all_symbols(void)
 
     /* Extended symbol tables (borg_libc_ext.c) */
     REGISTER_TABLE(fortify_symbols);
-    REGISTER_TABLE(openssl_symbols);
     REGISTER_TABLE(math_ext_symbols);
     REGISTER_TABLE(stdio_ext_symbols);
     REGISTER_TABLE(wchar_symbols);

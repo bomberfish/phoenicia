@@ -37,18 +37,6 @@ void    borg___stack_chk_fail(void);
 extern uintptr_t __stack_chk_guard;
 
 /* ======================================================================
- * 2. OPENSSL_memory / DISCORD_DAVE_BSSL allocator hooks
- * ====================================================================== */
-
-void  *OPENSSL_memory_alloc(size_t size);
-void   OPENSSL_memory_free(void *ptr);
-void  *OPENSSL_memory_realloc(void *ptr, size_t size);
-size_t OPENSSL_memory_get_size(void *ptr);
-void  *DISCORD_DAVE_BSSL_OPENSSL_memory_alloc(size_t size);
-void   DISCORD_DAVE_BSSL_OPENSSL_memory_free(void *ptr);
-size_t DISCORD_DAVE_BSSL_OPENSSL_memory_get_size(void *ptr);
-
-/* ======================================================================
  * 3. getrandom
  * ====================================================================== */
 

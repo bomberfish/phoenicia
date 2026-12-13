@@ -181,20 +181,17 @@ void borg___stack_chk_fail(void)
 }
 
 /* ======================================================================
- * 2. OPENSSL_memory_* and DISCORD_DAVE_BSSL_* allocator hooks
+ * 2. BoringSSL's allocator hooks: deliberately absent
  *
- * BoringSSL (and Discord's Dave fork) let the embedder override the
- * allocator.  The .so imports these symbols; we just forward to CRT.
+ * OPENSSL_memory_alloc/_free/_get_size (and the DISCORD_DAVE_BSSL_ copies
+ * in the media engine) are weak references an embedder may define to
+ * replace BoringSSL's allocator.  Android defines none of them, and then
+ * BoringSSL keeps each block's size in front of it.  Defining them means
+ * defining all three truthfully: OPENSSL_realloc copies get_size() bytes
+ * into the new block, so a get_size that answers 0 empties every buffer
+ * that grows (which is how DAVE's signature checks came to fail).  They
+ * are left unresolved here, as on Android.
  * ====================================================================== */
-
-void *OPENSSL_memory_alloc(size_t size)            { return malloc(size); }
-void  OPENSSL_memory_free(void *ptr)               { free(ptr); }
-void *OPENSSL_memory_realloc(void *ptr, size_t s)  { return realloc(ptr, s); }
-size_t OPENSSL_memory_get_size(void *ptr)           { (void)ptr; return 0; }
-
-void  *DISCORD_DAVE_BSSL_OPENSSL_memory_alloc(size_t size) { return malloc(size); }
-void   DISCORD_DAVE_BSSL_OPENSSL_memory_free(void *ptr)    { free(ptr); }
-size_t DISCORD_DAVE_BSSL_OPENSSL_memory_get_size(void *ptr){ (void)ptr; return 0; }
 
 /* ======================================================================
  * 3. getrandom — entropy source for BoringSSL / TLS
