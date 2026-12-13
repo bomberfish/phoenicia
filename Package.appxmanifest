@@ -47,5 +47,6 @@
     <Capability Name="internetClientServer" />
     <Capability Name="privateNetworkClientServer" />
     <Capability Name="picturesLibrary" />
+    <DeviceCapability Name="microphone" />
   </Capabilities>
 </Package>

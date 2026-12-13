@@ -20,6 +20,11 @@ void borg_register_all_symbols(void);
  * take precedence over the static tables. */
 void borg_register_abi_overrides(void);
 
+/* Android's AAudio over the phone's audio, for the guest's voice engine
+ * (borg_aaudio.c). */
+void borg_aaudio_register(void);
+void borg_aaudio_set_speaker(int on);   /* output to the loudspeaker (1) or the earpiece (0) */
+
 /* Initialize the entire shim stack (call once at startup) */
 void borg_shim_init(void);
 

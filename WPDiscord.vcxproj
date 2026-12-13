@@ -288,6 +288,11 @@
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
+    <ClCompile Include="src\borg\borg_aaudio.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
     <ClCompile Include="src\borg\borg_time.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
@@ -409,6 +414,7 @@
     </ClCompile>
     <ClCompile Include="src\platform\wp_clipboard.cpp" />
     <ClCompile Include="src\platform\wp_haptics.cpp" />
+    <ClCompile Include="src\platform\wp_audio.cpp" />
     <ClCompile Include="src\platform\wp_http.cpp" />
     <ClCompile Include="src\platform\wp_media.cpp" />
     <ClCompile Include="src\platform\wp_sysinfo.cpp" />
@@ -416,6 +422,7 @@
     <ClInclude Include="src\platform\dev_websocket.h" />
     <ClInclude Include="src\platform\wp_clipboard.h" />
     <ClInclude Include="src\platform\wp_haptics.h" />
+    <ClInclude Include="src\platform\wp_audio.h" />
     <ClInclude Include="src\platform\wp_http.h" />
     <ClInclude Include="src\platform\wp_sysinfo.h" />
     <ClInclude Include="src\platform\wp_websocket.h" />

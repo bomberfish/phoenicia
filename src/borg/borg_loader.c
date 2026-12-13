@@ -2493,7 +2493,7 @@ static void *guest_dlopen(const char *name, int flags)
     /* System libraries are provided by the shim, not by files. */
     if (strcmp(base, "libc.so") == 0 || strcmp(base, "libm.so") == 0 ||
         strcmp(base, "libdl.so") == 0 || strcmp(base, "liblog.so") == 0 ||
-        strcmp(base, "libandroid.so") == 0) {
+        strcmp(base, "libandroid.so") == 0 || strcmp(base, "libaaudio.so") == 0) {
         snprintf(lb, sizeof(lb), "[dl] dlopen(%s) -> shim (global scope)", name);
         host_log(lb);
         return &g_global_handle_tag;

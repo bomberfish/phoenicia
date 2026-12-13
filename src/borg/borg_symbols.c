@@ -921,6 +921,8 @@ void borg_shim_init(void)
     borg_register_abi_overrides();
 
     /* The descriptor calls that know sockets and event objects from files,
-       with epoll, eventfd and timerfd (borg_event.c). */
+       with epoll, eventfd and timerfd (borg_event.c); and AAudio, which
+       the voice engine looks up by name (borg_aaudio.c). */
     borg_event_register();
+    borg_aaudio_register();
 }
