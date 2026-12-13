@@ -34,6 +34,12 @@ typedef struct {
     double font_scale;       /* 1.0 unless the text size setting is raised */
     int  dark;
     int  reduce_motion;
+    /* The kernel's major version: 6 on Windows Phone 8.1, 10 on Windows 10
+       Mobile, 0 if it could not be read (treated as 8.1). */
+    int  nt_major;
+    /* The app's window in view pixels and the screen pixels per view pixel,
+       as measured at start; 0 when not known. */
+    double window_w, window_h, window_scale;
 } wp_sysinfo_t;
 
 /* Collect the details.  Call once on the UI thread (it uses WinRT) after

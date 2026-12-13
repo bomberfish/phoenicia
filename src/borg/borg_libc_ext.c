@@ -23,16 +23,70 @@
 typedef long NTSTATUS;
 typedef NTSTATUS (__stdcall *PFN_BCryptGenRandom)(void *, unsigned char *,
                                                    unsigned long, unsigned long);
+/* ProcessPrng (bcryptprimitives.dll): the same system generator, under
+   the name it has below bcrypt.dll.  Nonzero on success. */
+typedef int (__stdcall *PFN_ProcessPrng)(unsigned char *, size_t);
+/* In WindowsPhoneCore.lib, but outside the headers' app partition. */
+WINBASEAPI HMODULE WINAPI GetModuleHandleW(LPCWSTR lpModuleName);
+WINBASEAPI HMODULE WINAPI LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile,
+                                         DWORD dwFlags);
 static PFN_BCryptGenRandom s_BCryptGenRandom;
+static PFN_ProcessPrng     s_ProcessPrng;
 static int bcrypt_init_done;
+
+/* The kernel's major version (6 on Windows Phone 8.1, 10 on Windows 10
+   Mobile, which runs this same package), from the page of data that NT
+   maps read-only at the same address into every process: NtMajorVersion
+   is at 0x26C in it.  0 if it cannot be read. */
+static unsigned nt_major_version(void)
+{
+    unsigned v = 0;
+    __try {
+        v = *(const volatile ULONG *)(ULONG_PTR)0x7FFE026C;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        v = 0;
+    }
+    return v;
+}
+
 static void ensure_bcrypt(void)
 {
+    extern void host_log(const char *msg);
     HMODULE h;
+    const char *how = "none";
+    char lb[160];
     if (bcrypt_init_done) return;
     bcrypt_init_done = 1;
     h = LoadPackagedLibrary(L"bcrypt.dll", 0);
-    if (!h) h = GetModuleHandleW(L"bcrypt.dll");
+    if (h) how = "bcrypt.dll (LoadPackagedLibrary)";
+    if (!h) {
+        h = GetModuleHandleW(L"bcrypt.dll");
+        if (h) how = "bcrypt.dll (already loaded)";
+    }
     if (h) s_BCryptGenRandom = (PFN_BCryptGenRandom)GetProcAddress(h, "BCryptGenRandom");
+    if (!s_BCryptGenRandom) how = "none";
+
+    /* Windows 10 Mobile only, and only when the above found nothing there
+       (LoadPackagedLibrary is for DLLs of the package, and may not hand
+       out a system one as the 8.1 phone does): load bcrypt.dll by name,
+       then take the generator from the DLL underneath it.  On 8.1 nothing
+       more is tried, so that getrandom() answers there as it always has. */
+    if (!s_BCryptGenRandom && nt_major_version() >= 10) {
+        h = LoadLibraryExW(L"bcrypt.dll", NULL, 0);
+        if (h) s_BCryptGenRandom = (PFN_BCryptGenRandom)GetProcAddress(h, "BCryptGenRandom");
+        if (s_BCryptGenRandom) {
+            how = "bcrypt.dll (LoadLibraryExW)";
+        } else {
+            h = GetModuleHandleW(L"bcryptprimitives.dll");
+            if (!h) h = LoadLibraryExW(L"bcryptprimitives.dll", NULL, 0);
+            if (h) s_ProcessPrng = (PFN_ProcessPrng)GetProcAddress(h, "ProcessPrng");
+            if (s_ProcessPrng) how = "ProcessPrng (bcryptprimitives.dll)";
+        }
+    }
+    snprintf(lb, sizeof(lb), "[borg] getrandom source: %s%s (NT %u)", how,
+             (s_BCryptGenRandom || s_ProcessPrng) ? "" : ": getrandom() will fail",
+             nt_major_version());
+    host_log(lb);
 }
 #else
 #include <sys/types.h>
@@ -157,6 +211,9 @@ ssize_t borg_getrandom(void *buf, size_t buflen, unsigned int flags)
                                             BCRYPT_USE_SYSTEM_PREFERRED_RNG);
         return (status >= 0) ? (ssize_t)buflen : -1;
     }
+    /* the Windows 10 Mobile fallback of ensure_bcrypt() */
+    if (s_ProcessPrng)
+        return s_ProcessPrng((unsigned char *)buf, buflen) ? (ssize_t)buflen : -1;
     return -1;
 #else
     /* Dev build: use /dev/urandom */

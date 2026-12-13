@@ -48,6 +48,7 @@ WINBASEAPI BOOL WINAPI FlushInstructionCache(HANDLE hProcess, LPCVOID lpBaseAddr
                                              SIZE_T dwSize);
 WINBASEAPI PVOID WINAPI AddVectoredExceptionHandler(ULONG First,
                                                     PVECTORED_EXCEPTION_HANDLER Handler);
+WINBASEAPI HMODULE WINAPI GetModuleHandleW(LPCWSTR lpModuleName);
 
 /* ========================================================================
  * ARM64 ELF structures (for aarch64 .so support)
@@ -283,6 +284,8 @@ struct elf_soinfo {
     size_t         init_array64_count;
 
     int            ref_count;
+    int            loaded_rw;    /* executable memory was refused: the image is
+                                    read-write until elf_dlopen re-protects it */
 };
 
 static elf_soinfo_t g_loaded[MAX_LOADED];
@@ -414,6 +417,69 @@ static uint32_t g_reloc_skipped = 0;
 static uint32_t g_unresolved_count = 0;
 
 /* ------------------------------------------------------------------------
+ * Memory that guest code and our own thunks run from.
+ *
+ * Windows Phone 8.1 gives a read-write-execute region to a plain
+ * VirtualAlloc, and that is what is asked for first, always.  Windows 10
+ * Mobile runs this same package and is expected to do the same: there
+ * VirtualAlloc is a thin wrapper around the system call, and executable
+ * private pages are known to be given to an app's JIT.  Nobody has tried
+ * it with this package, though.  So when the plain call is refused, the
+ * system call is made directly (ntdll), which goes past any check a newer
+ * kernelbase may have put in front of it.
+ *
+ * VirtualAllocFromApp and VirtualProtectFromApp are no way round and are
+ * not tried: the first refuses every executable protection, the second is
+ * VirtualProtect behind a check for the codeGeneration capability, which
+ * an 8.1 manifest cannot declare.
+ *
+ * What was refused, and whether the direct call got through, is logged
+ * (the first few times: this is also called from the exception handler).
+ * ------------------------------------------------------------------------ */
+typedef LONG (WINAPI *pfn_NtAllocateVirtualMemory)(HANDLE process, PVOID *base,
+                                                   ULONG_PTR zero_bits, SIZE_T *size,
+                                                   ULONG type, ULONG protect);
+
+static void *exec_alloc(SIZE_T size, const char *what)
+{
+    static volatile LONG s_said = 0;
+    pfn_NtAllocateVirtualMemory nt = NULL;
+    HMODULE ntdll;
+    DWORD err;
+    LONG status = 0;
+    void *p;
+
+    p = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (p) return p;                    /* always, on Windows Phone 8.1 */
+    err = GetLastError();
+
+    ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll)
+        nt = (pfn_NtAllocateVirtualMemory)GetProcAddress(ntdll, "NtAllocateVirtualMemory");
+    if (nt) {
+        PVOID base = NULL;
+        SIZE_T got = size;
+        status = nt(GetCurrentProcess(), &base, 0, &got, MEM_COMMIT | MEM_RESERVE,
+                    PAGE_EXECUTE_READWRITE);
+        if (status >= 0) p = base;
+    }
+    if (InterlockedIncrement(&s_said) <= 4) {
+        char lb[320];
+        snprintf(lb, sizeof(lb),
+                 "[borg] exec memory (%s, %u KB): VirtualAlloc(RWX) refused, err=%u%s; "
+                 "NtAllocateVirtualMemory %s (status %08x) -> %p",
+                 what, (unsigned)(size >> 10), (unsigned)err,
+                 err == 1655 ? " (dynamic code is blocked for this process)" :
+                 (err == 8 || err == 14 || err == 1455) ? " (out of memory or commit)" :
+                 err == 87 ? " (the protection itself was rejected)" : "",
+                 nt ? "tried" : "not found", (unsigned)status, p);
+        host_log(lb);
+    }
+    if (!p) SetLastError(err);
+    return p;
+}
+
+/* ------------------------------------------------------------------------
  * Unresolved-import trap stubs.
  *
  * An import we have no shim for used to be bound to address 0, so the first
@@ -465,9 +531,7 @@ static void *get_trap_stub(const char *name)
             return g_trap_index[i].addr;
     }
     if (!g_trap_pool) {
-        g_trap_pool = (uint8_t*)VirtualAlloc(NULL, MAX_TRAP_STUBS * TRAP_STUB_SIZE,
-                                             MEM_COMMIT | MEM_RESERVE,
-                                             PAGE_EXECUTE_READWRITE);
+        g_trap_pool = (uint8_t*)exec_alloc(MAX_TRAP_STUBS * TRAP_STUB_SIZE, "trap stubs");
         if (!g_trap_pool) return NULL;
     }
     if (g_trap_count >= MAX_TRAP_STUBS) return NULL;
@@ -553,8 +617,7 @@ static void *get_trace_thunk(const char *name, void *real)
     if (!real || trace_is_hot(name)) return real;
     if (!((uintptr_t)real & 1)) return real;            /* not Thumb code: leave alone */
     if (!g_trace_pool) {
-        g_trace_pool = (uint8_t*)VirtualAlloc(NULL, MAX_TRACE_THUNKS * TRACE_THUNK_SIZE,
-                                              MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        g_trace_pool = (uint8_t*)exec_alloc(MAX_TRACE_THUNKS * TRACE_THUNK_SIZE, "trace thunks");
         if (!g_trace_pool) return real;
     }
     if (g_trace_count >= MAX_TRACE_THUNKS) return real;
@@ -830,9 +893,19 @@ static int load_elf32(elf_soinfo_t *si, const uint8_t *file_data, size_t file_si
     host_log(lb);
 
     /* MEM_COMMIT already zeros pages — no memset needed */
-    si->base = (uint8_t*)VirtualAlloc(NULL, si->size,
-                                       MEM_COMMIT | MEM_RESERVE,
-                                       PAGE_EXECUTE_READWRITE);
+    si->base = (uint8_t*)exec_alloc(si->size, "image");
+    if (!si->base) {
+        /* No read-write-execute memory to be had (see exec_alloc; not seen
+           on Windows Phone 8.1).  The image can do without: load it
+           read-write, and elf_dlopen makes the text read-execute once the
+           relocations are in, if the exec probe says such pages run. */
+        si->base = (uint8_t*)VirtualAlloc(NULL, si->size, MEM_COMMIT | MEM_RESERVE,
+                                          PAGE_READWRITE);
+        if (si->base) {
+            si->loaded_rw = 1;
+            host_log("[borg] image loaded read-write: its text is made read-execute after relocation");
+        }
+    }
     if (!si->base) {
         snprintf(lb, sizeof(lb), "[elf32] VirtualAlloc FAILED for %u bytes, err=%u",
                  (unsigned)si->size, (unsigned)GetLastError());
@@ -1353,8 +1426,7 @@ static uint32_t a2t_snippet_for(uint32_t pc, int *flags)
         h = (h + 1) & (g_a2t_cap - 1);
     }
     if (!g_a2t_chunk || g_a2t_chunk_used + A2T_MAX_BYTES > A2T_CHUNK_SIZE) {
-        g_a2t_chunk = (uint8_t*)VirtualAlloc(NULL, A2T_CHUNK_SIZE, MEM_COMMIT | MEM_RESERVE,
-                                             PAGE_EXECUTE_READWRITE);
+        g_a2t_chunk = (uint8_t*)exec_alloc(A2T_CHUNK_SIZE, "ARM-state snippets");
         g_a2t_chunk_used = 0;
         if (!g_a2t_chunk) goto out;
     }
@@ -1735,7 +1807,11 @@ static int exec_probe_page(DWORD alloc_protect, DWORD final_protect, const char 
     DWORD oldp = 0;
     MEMORY_BASIC_INFORMATION mbi;
 
-    code = (uint16_t*)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, alloc_protect);
+    /* the RWX page is got the way the image and the thunks get theirs */
+    if (alloc_protect == PAGE_EXECUTE_READWRITE)
+        code = (uint16_t*)exec_alloc(4096, "exec probe");
+    else
+        code = (uint16_t*)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, alloc_protect);
     if (!code) {
         snprintf(lb, sizeof(lb), "[elf] exec probe (%s): VirtualAlloc(protect=%x) failed err=%u",
                  label, (unsigned)alloc_protect, (unsigned)GetLastError());
@@ -2107,8 +2183,9 @@ elf_soinfo_t *elf_dlopen(const char *path, int flags)
             set_error("executable memory not permitted on this device");
             return NULL;
         }
-        if (mode == 2) {
-            /* RWX is refused but W^X works: flip the whole image to RX is not
+        if (mode == 2 || si->loaded_rw) {
+            /* RWX is refused but W^X works (or the image had to be loaded
+               read-write, see load_elf32): flip the whole image to RX is not
                possible (data must stay writable), so protect per page run
                using the ELF header still present at the image base. */
             const Elf32_Ehdr *eh = (const Elf32_Ehdr*)si->base;

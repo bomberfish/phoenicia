@@ -126,6 +126,7 @@ static jobject handle_constants(JNIEnv *env, const FrameHdr *hdr)
     const char *one_lang[1];
     int nlangs = 0, utc_offset = 0, reduce_motion = 0;
     double font_scale = 1.0;
+    double screen_w = SCREEN_W, screen_h = SCREEN_H, density = DENSITY;
 #ifdef _WIN32
     const char *lang_ptrs[WP_SYSINFO_MAX_LANGS];
     const wp_sysinfo_t *si = wp_sysinfo();
@@ -151,6 +152,17 @@ static jobject handle_constants(JNIEnv *env, const FrameHdr *hdr)
         cell_gen = si->cellular_gen;
         reduce_motion = si->reduce_motion;
         if (si->font_scale > 0) font_scale = si->font_scale;
+        /* Windows 10 Mobile phones are not all a Lumia 1020: there the
+           window as measured is sent, if the measurement is believable.
+           On Windows Phone 8.1 the constants go out as they always have. */
+        if (si->nt_major >= 10 &&
+            si->window_w >= 240 && si->window_w <= 2000 &&
+            si->window_h >= 320 && si->window_h <= 4000 &&
+            si->window_scale >= 1.0 && si->window_scale <= 8.0) {
+            screen_w = si->window_w;
+            screen_h = si->window_h;
+            density = si->window_scale;
+        }
         for (i = 0; i < (size_t)si->nlanguages && i < WP_SYSINFO_MAX_LANGS; i++)
             lang_ptrs[i] = si->languages[i];
         nlangs = (int)i;
@@ -175,7 +187,7 @@ static jobject handle_constants(JNIEnv *env, const FrameHdr *hdr)
     f_str(&f, 646, or_default(brand, "unknown"));       /* deviceBrand */
     f_str(&f, 647, or_default(product, "unknown"));     /* deviceProduct */
     f_str(&f, 648, or_default(manufacturer, "unknown")); /* deviceManufacturer */
-    f_real(&f, 649, SCREEN_W < SCREEN_H ? SCREEN_W : SCREEN_H); /* smallestScreenWidth */
+    f_real(&f, 649, screen_w < screen_h ? screen_w : screen_h); /* smallestScreenWidth */
     f_int(&f, 650, 0);                                  /* mediaPerformanceClass */
     f_opt_str(&f, 651, soc);                            /* socName */
     f_opt_str(&f, 652, ram);                            /* ramSize, GiB */
@@ -208,11 +220,11 @@ static jobject handle_constants(JNIEnv *env, const FrameHdr *hdr)
 
     f_str(&f, 1599, or_default(format_locale, locale)); /* formatLocale */
     f_opt_str(&f, 3080, short_date);                    /* shortDatePattern */
-    f_real(&f, 671, DENSITY);                           /* density */
+    f_real(&f, 671, density);                           /* density */
     f_bool(&f, 672, 0);                                 /* headless */
     f_bool(&f, 583, si ? si->dark : 1);                 /* dark: the phone's theme */
-    f_real(&f, 674, SCREEN_W);                          /* screenWidth */
-    f_real(&f, 675, SCREEN_H);                          /* screenHeight */
+    f_real(&f, 674, screen_w);                          /* screenWidth */
+    f_real(&f, 675, screen_h);                          /* screenHeight */
     f_real(&f, 676, font_scale);                        /* fontScale */
     f_real(&f, 4545, 1.0);                              /* animatorScale */
     f_bool(&f, 677, reduce_motion);                     /* reduceMotion */

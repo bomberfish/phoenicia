@@ -147,7 +147,91 @@ static int reg_str(HKEY k, const wchar_t *name, char *out, size_t cap)
     return out[0] != 0;
 }
 
+/* ---- which Windows this is ----
+ * The package is a Windows Phone 8.1 one (NT 6.3) and Windows 10 Mobile
+ * (NT 10.0) runs it too.  GetVersionEx is not in the phone's headers and
+ * tells old apps an old version anyway; RtlGetVersion says what the kernel
+ * is.  The second opinion is the kernel's own page of shared data, which is
+ * mapped read-only at the same address in every process of every NT:
+ * NtMajorVersion and NtMinorVersion sit at 0x26C and 0x270 in it (and, from
+ * NT 10 on, NtBuildNumber at 0x260).  Zero when neither could be read,
+ * which is then treated as 8.1. */
+typedef struct {
+    ULONG size, major, minor, build, platform;
+    WCHAR csd[128];
+} si_osver;
+typedef LONG (WINAPI *pfn_RtlGetVersion)(si_osver *);
+
+static unsigned s_nt_major, s_nt_minor, s_nt_build;
+
+static void read_nt_version(void)
+{
+    static const wchar_t *const ntdll[] = { L"ntdll.dll", NULL };
+    pfn_RtlGetVersion rgv = (pfn_RtlGetVersion)find_proc(ntdll, "RtlGetVersion");
+    unsigned shared_major = 0, shared_minor = 0, shared_build = 0;
+    char line[200];
+
+    if (rgv) {
+        si_osver v;
+        memset(&v, 0, sizeof(v));
+        v.size = sizeof(v);
+        if (rgv(&v) == 0) {
+            s_nt_major = v.major;
+            s_nt_minor = v.minor;
+            s_nt_build = v.build;
+        }
+    }
+    __try {
+        shared_major = *(const volatile ULONG *)(ULONG_PTR)0x7FFE026C;
+        shared_minor = *(const volatile ULONG *)(ULONG_PTR)0x7FFE0270;
+        if (shared_major >= 10)
+            shared_build = *(const volatile ULONG *)(ULONG_PTR)0x7FFE0260;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        shared_major = shared_minor = shared_build = 0;
+    }
+    /* A version lie can only make RtlGetVersion say less than the truth. */
+    if (shared_major > s_nt_major && shared_major < 100) {
+        s_nt_major = shared_major;
+        s_nt_minor = shared_minor;
+        s_nt_build = shared_build;
+    }
+
+    _snprintf(line, sizeof(line),
+              "[deviceinfo] kernel: NT %u.%u build %u (RtlGetVersion %s, shared data says %u.%u): %s",
+              s_nt_major, s_nt_minor, s_nt_build, rgv ? "found" : "absent",
+              shared_major, shared_minor,
+              s_nt_major >= 10 ? "Windows 10 Mobile" : "Windows Phone 8.1");
+    line[sizeof(line) - 1] = 0;
+    host_log(line);
+}
+
 /* ---- OS build: MajorVersion.MinorVersion.QFELevel.BuildNumber ---- */
+
+/* Windows 10 Mobile: "10.0.<build>.<update revision>".  Only reached when
+   the 8.1 key below gave nothing and the kernel is NT 10. */
+static void read_os_version_10(void)
+{
+    char build[16] = "", ubr[16] = "";
+    HKEY k = reg_open(L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    if (k) {
+        reg_str(k, L"CurrentBuildNumber", build, sizeof(build));
+        reg_str(k, L"UBR", ubr, sizeof(ubr));
+        reg_close(k);
+    }
+    if (!build[0] && s_nt_build)
+        _snprintf(build, sizeof(build), "%u", s_nt_build);
+    build[sizeof(build) - 1] = 0;
+    if (build[0] && ubr[0])
+        _snprintf(s_info.os_version, sizeof(s_info.os_version),
+                  "%u.%u.%s.%s", s_nt_major, s_nt_minor, build, ubr);
+    else if (build[0])
+        _snprintf(s_info.os_version, sizeof(s_info.os_version),
+                  "%u.%u.%s", s_nt_major, s_nt_minor, build);
+    else
+        _snprintf(s_info.os_version, sizeof(s_info.os_version),
+                  "%u.%u", s_nt_major, s_nt_minor);
+    s_info.os_version[sizeof(s_info.os_version) - 1] = 0;
+}
 
 static void read_os_version(void)
 {
@@ -168,7 +252,10 @@ static void read_os_version(void)
                       "%s.%s", major, minor);
         s_info.os_version[sizeof(s_info.os_version) - 1] = 0;
     }
-    /* Every phone this package installs on (OSMinVersion 6.3.1) runs 8.1. */
+    /* Windows 10 Mobile keeps its build elsewhere, if the 8.1 key is gone. */
+    if (!s_info.os_version[0] && s_nt_major >= 10)
+        read_os_version_10();
+    /* Every other phone this package installs on (OSMinVersion 6.3.1) runs 8.1. */
     if (!s_info.os_version[0])
         copy_str(s_info.os_version, sizeof(s_info.os_version), "8.10");
 }
@@ -495,6 +582,20 @@ static void read_ui(void)
     } catch (Exception^) {
     } catch (...) {
     }
+    /* The window and its scale.  host_deviceinfo.c sends the Lumia 1020's
+       (384 x 640 at 2) on 8.1 as it always has, and these on Windows 10
+       Mobile, whose phones come in other sizes. */
+    try {
+        auto win = Windows::UI::Xaml::Window::Current;
+        if (win != nullptr) {
+            s_info.window_w = win->Bounds.Width;
+            s_info.window_h = win->Bounds.Height;
+        }
+        s_info.window_scale = Windows::Graphics::Display::DisplayInformation::GetForCurrentView()
+                                  ->RawPixelsPerViewPixel;
+    } catch (Exception^) {
+    } catch (...) {
+    }
     wp_sysinfo_refresh_dark();
 }
 
@@ -585,6 +686,8 @@ extern "C" void wp_sysinfo_init(void)
         s_reg_err = -1;
     }
 
+    read_nt_version();
+    s_info.nt_major = (int)s_nt_major;
     read_os_version();
     read_device();
     read_hardware();
@@ -594,6 +697,11 @@ extern "C" void wp_sysinfo_init(void)
     read_ui();
     read_vendor_id();
     s_ready = 1;
+
+    _snprintf(line, sizeof(line), "[deviceinfo] window %.0f x %.0f view px at %.2f px per view px",
+              s_info.window_w, s_info.window_h, s_info.window_scale);
+    line[sizeof(line) - 1] = 0;
+    host_log(line);
 
     _snprintf(line, sizeof(line),
               "[deviceinfo] %s %s (%s, %s) os %s soc %s ram %s GiB cpu %s GHz "
