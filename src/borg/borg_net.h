@@ -77,12 +77,37 @@ uint16_t borg_ntohs(uint16_t netshort);
 int borg_inet_pton(int af, const char *src, void *dst);
 const char *borg_inet_ntop(int af, const void *src, char *dst, borg_socklen_t size);
 
-/* translate Linux socket constants to Winsock equivalents */
-int borg_af_to_win(int borg_af);
-int borg_socktype_to_win(int borg_type);
+/* --- messages (struct msghdr as 32-bit Bionic has it) --- */
+struct borg_msghdr {
+    void              *msg_name;
+    borg_socklen_t     msg_namelen;
+    struct borg_iovec *msg_iov;
+    uint32_t           msg_iovlen;
+    void              *msg_control;
+    uint32_t           msg_controllen;
+    int                msg_flags;
+};
+int borg_sendmsg(int sockfd, const struct borg_msghdr *msg, int flags);
+int borg_recvmsg(int sockfd, struct borg_msghdr *msg, int flags);
+
+int borg_close_socket(int sockfd);
+
+/* --- for borg_event.c, which sorts out close/read/write/ioctl/fcntl/poll
+ *     by the kind of descriptor, and watches sockets for epoll --- */
+int       borg_net_is_socket(int fd);
+uintptr_t borg_net_handle(int fd);          /* the SOCKET; all ones for none */
+int       borg_net_get_nonblock(int fd);
+int       borg_net_set_nonblock(int fd, int on, int note_only);
+int       borg_net_bytes_waiting(int fd, int *out);
 
 /* Initialize Winsock */
 void borg_net_init(void);
+void borg_net_shutdown(void);
+
+/* --- borg_event.c: epoll, eventfd, timerfd --- */
+void borg_event_init(void);
+void borg_event_register(void);     /* the symbols, over the plain ones */
+void borg_event_forget(int fd);     /* a descriptor is closing: no epoll watches it any more */
 
 #ifdef __cplusplus
 }

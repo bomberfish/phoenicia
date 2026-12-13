@@ -919,4 +919,8 @@ void borg_shim_init(void)
     /* Overrides that must win over the tables above (soft-float ABI
        wrappers, logging abort paths, previously missing imports). */
     borg_register_abi_overrides();
+
+    /* The descriptor calls that know sockets and event objects from files,
+       with epoll, eventfd and timerfd (borg_event.c). */
+    borg_event_register();
 }
