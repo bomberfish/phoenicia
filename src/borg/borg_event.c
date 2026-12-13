@@ -100,7 +100,8 @@ struct guest_itimerspec {
 };
 
 typedef struct {
-    int      fd;
+    int      fd;            /* the descriptor it was registered by */
+    int      obj;           /* for an event object, which (see s_ev); -1 for a socket */
     uint32_t events;        /* what was asked for, with the ET and ONESHOT bits */
     uint64_t data;
     uint32_t pending;       /* seen at registration, not yet reported */
@@ -109,6 +110,7 @@ typedef struct {
 
 typedef struct {
     int      kind;
+    int      refs;          /* descriptors that name it (dup makes more than one) */
     uint32_t serial;        /* goes up when the slot is closed: a waiter notices */
     int      nonblock;
     /* eventfd */
@@ -128,6 +130,11 @@ typedef struct {
 } EvObj;
 
 static EvObj s_ev[EV_MAX];
+/* Descriptor to object: s_fd_obj[fd - EV_BASE_FD] is the object's index
+   plus one, 0 for a descriptor not in use.  Several descriptors can name
+   one object (dup, F_DUPFD: an event loop clones its epoll that way), and
+   the object lives until the last of them is closed. */
+static int s_fd_obj[EV_MAX];
 static CRITICAL_SECTION s_lock;
 static int s_ready;
 
@@ -153,8 +160,26 @@ static int is_ev(int fd) { return fd >= EV_BASE_FD && fd < EV_BASE_FD + EV_MAX; 
 /* with the lock held */
 static EvObj *ev_get(int fd)
 {
+    int k;
     if (!s_ready || !is_ev(fd)) return NULL;
-    return s_ev[fd - EV_BASE_FD].kind != K_FREE ? &s_ev[fd - EV_BASE_FD] : NULL;
+    k = s_fd_obj[fd - EV_BASE_FD];
+    return k && s_ev[k - 1].kind != K_FREE ? &s_ev[k - 1] : NULL;
+}
+
+static int ev_index(const EvObj *o) { return (int)(o - s_ev); }
+
+/* A descriptor not in use, to name object number obj; -1 for none.  With
+   the lock held. */
+static int fd_for(int obj)
+{
+    int i;
+    for (i = 0; i < EV_MAX; i++) {
+        if (!s_fd_obj[i]) {
+            s_fd_obj[i] = obj + 1;
+            return EV_BASE_FD + i;
+        }
+    }
+    return -1;
 }
 
 /* A new object of that kind; its descriptor, or -1.  The slot's two Win32
@@ -170,6 +195,9 @@ static int ev_new(int kind)
         if (!o->readable) o->readable = CreateEventEx(NULL, NULL, CREATE_EVENT_MANUAL_RESET, EVENT_ALL_ACCESS);
         if (!o->wake) o->wake = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
         if (!o->readable || !o->wake) break;
+        fd = fd_for(i);
+        if (fd < 0) break;
+        o->refs = 1;
         ResetEvent(o->readable);
         ResetEvent(o->wake);
         o->kind = kind;
@@ -181,22 +209,21 @@ static int ev_new(int kind)
         o->expirations = 0;
         o->gen = 0;
         o->n = 0;
-        fd = EV_BASE_FD + i;
         break;
     }
     LeaveCriticalSection(&s_lock);
     return fd;
 }
 
-/* Every epoll that watches fd looks again.  With the lock held. */
-static void wake_watchers(int fd)
+/* Every epoll that watches the event object looks again.  With the lock held. */
+static void wake_watchers(const EvObj *o)
 {
-    int i, k;
+    int i, k, obj = ev_index(o);
     for (i = 0; i < EV_MAX; i++) {
         EvObj *ep = &s_ev[i];
         if (ep->kind != K_EPOLL) continue;
         for (k = 0; k < ep->n; k++) {
-            if (ep->items[k].fd == fd) {
+            if (ep->items[k].obj == obj) {
                 SetEvent(ep->wake);
                 break;
             }
@@ -204,15 +231,16 @@ static void wake_watchers(int fd)
     }
 }
 
-/* fd is going away: no epoll watches it any more.  With the lock held. */
-static void forget_locked(int fd)
+/* A socket (by its descriptor, obj -1) or an event object (by its number)
+   is going away: no epoll watches it any more.  With the lock held. */
+static void forget_locked(int fd, int obj)
 {
     int i, k;
     for (i = 0; i < EV_MAX; i++) {
         EvObj *ep = &s_ev[i];
         if (ep->kind != K_EPOLL) continue;
         for (k = 0; k < ep->n; k++) {
-            if (ep->items[k].fd == fd) {
+            if (obj >= 0 ? ep->items[k].obj == obj : (ep->items[k].obj < 0 && ep->items[k].fd == fd)) {
                 ep->items[k] = ep->items[ep->n - 1];
                 ep->n--;
                 break;
@@ -225,7 +253,7 @@ void borg_event_forget(int fd)
 {
     if (!s_ready) return;
     EnterCriticalSection(&s_lock);
-    forget_locked(fd);
+    forget_locked(fd, -1);
     LeaveCriticalSection(&s_lock);
 }
 
@@ -273,8 +301,8 @@ static int ev_timerfd_create(int clockid, int flags)
     int fd = ev_new(K_TIMERFD);
     if (fd < 0) return fail(L_EMFILE);
     EnterCriticalSection(&s_lock);
-    s_ev[fd - EV_BASE_FD].clock = clockid;
-    s_ev[fd - EV_BASE_FD].nonblock = (flags & L_O_NONBLOCK) != 0;
+    ev_get(fd)->clock = clockid;
+    ev_get(fd)->nonblock = (flags & L_O_NONBLOCK) != 0;
     LeaveCriticalSection(&s_lock);
     return fd;
 }
@@ -310,7 +338,7 @@ static int ev_timerfd_settime(int fd, int flags, const struct guest_itimerspec *
     }
     o->expirations = 0;
     ResetEvent(o->readable);
-    wake_watchers(fd);      /* their waits were measured against the old setting */
+    wake_watchers(o);       /* their waits were measured against the old setting */
     LeaveCriticalSection(&s_lock);
     return 0;
 }
@@ -338,7 +366,7 @@ static int ev_eventfd(unsigned initval, int flags)
     EvObj *o;
     if (fd < 0) return fail(L_EMFILE);
     EnterCriticalSection(&s_lock);
-    o = &s_ev[fd - EV_BASE_FD];
+    o = ev_get(fd);
     o->count = initval;
     o->semaphore = (flags & 1) != 0;
     o->nonblock = (flags & L_O_NONBLOCK) != 0;
@@ -418,7 +446,7 @@ static int evobj_write(int fd, const void *buf, unsigned count)
     else o->count += v;
     o->gen++;
     SetEvent(o->readable);
-    wake_watchers(fd);
+    wake_watchers(o);
     LeaveCriticalSection(&s_lock);
     return 8;
 }
@@ -433,6 +461,12 @@ static int evobj_close(int fd)
         LeaveCriticalSection(&s_lock);
         return fail(L_EBADF);
     }
+    s_fd_obj[fd - EV_BASE_FD] = 0;
+    if (--o->refs > 0) {
+        /* another descriptor still names it */
+        LeaveCriticalSection(&s_lock);
+        return 0;
+    }
     if (o->kind == K_EPOLL) {
         for (k = 0; k < o->n; k++) {
             SOCKET ws = (SOCKET)borg_net_handle(o->items[k].fd);
@@ -440,7 +474,7 @@ static int evobj_close(int fd)
         }
         o->n = 0;
     } else {
-        forget_locked(fd);
+        forget_locked(fd, ev_index(o));
     }
     o->kind = K_FREE;
     o->serial++;
@@ -449,6 +483,23 @@ static int evobj_close(int fd)
     SetEvent(o->readable);
     LeaveCriticalSection(&s_lock);
     return 0;
+}
+
+/* Another descriptor for the same object. */
+static int evobj_dup(int fd)
+{
+    EvObj *o;
+    int nfd = -1;
+    EnterCriticalSection(&s_lock);
+    o = ev_get(fd);
+    if (o) {
+        nfd = fd_for(ev_index(o));
+        if (nfd >= 0) o->refs++;
+    }
+    LeaveCriticalSection(&s_lock);
+    if (!o) return fail(L_EBADF);
+    if (nfd < 0) return fail(L_EMFILE);
+    return nfd;
 }
 
 /* ---- epoll ---- */
@@ -516,7 +567,8 @@ static int ev_epoll_ctl(int epfd, int op, int fd, const struct guest_epoll_event
         return fail(e);
     }
     for (k = 0; k < ep->n; k++) {
-        if (ep->items[k].fd == fd) {
+        if (target ? ep->items[k].obj == ev_index(target)
+                   : (ep->items[k].obj < 0 && ep->items[k].fd == fd)) {
             it = &ep->items[k];
             break;
         }
@@ -554,6 +606,7 @@ static int ev_epoll_ctl(int epfd, int op, int fd, const struct guest_epoll_event
         }
         it = &ep->items[ep->n++];
         it->fd = fd;
+        it->obj = target ? ev_index(target) : -1;
         if (is_sock) {
             char lb[100];
             if (WSAEventSelect(ws, ep->wake, FD_READ | FD_WRITE | FD_ACCEPT | FD_CONNECT | FD_CLOSE) == SOCKET_ERROR) {
@@ -595,7 +648,7 @@ static int ep_collect(EvObj *ep, struct guest_epoll_event *out, int max, int64_t
     for (i = 0; i < ep->n; i++) {
         EpItem *it = &ep->items[i];
         uint32_t got = 0, want = it->events;
-        EvObj *o = ev_get(it->fd);
+        EvObj *o = it->obj >= 0 && s_ev[it->obj].kind != K_FREE ? &s_ev[it->obj] : NULL;
         if (o && o->kind == K_TIMERFD) {
             timer_update(o, now);
             if (o->next_ns && (!*next_timer || o->next_ns < *next_timer)) *next_timer = o->next_ns;
@@ -607,7 +660,7 @@ static int ep_collect(EvObj *ep, struct guest_epoll_event *out, int max, int64_t
             it->seen = o->gen;
             got |= it->pending;
             it->pending = 0;
-        } else if (borg_net_is_socket(it->fd)) {
+        } else if (it->obj < 0 && borg_net_is_socket(it->fd)) {
             SOCKET ws = (SOCKET)borg_net_handle(it->fd);
             WSANETWORKEVENTS ne;
             memset(&ne, 0, sizeof(ne));
@@ -871,15 +924,18 @@ static int fd_fcntl(int fd, int cmd, ...)
         if (sock) return borg_net_set_nonblock(fd, (arg & L_O_NONBLOCK) != 0, 0);
         return ev_set_nonblock(fd, (arg & L_O_NONBLOCK) != 0);
     case 0:                                     /* F_DUPFD */
-    case 1030: {                                /* F_DUPFD_CLOEXEC */
-        char lb[100];
-        snprintf(lb, sizeof(lb), "[event] descriptor %d was to be duplicated: not done here", fd);
-        host_log(lb);
-        return fail(L_EINVAL);
-    }
+    case 1030:                                  /* F_DUPFD_CLOEXEC */
+        return sock ? borg_net_dup(fd) : evobj_dup(fd);
     default:
         return 0;
     }
+}
+
+static int fd_dup(int fd)
+{
+    if (is_ev(fd)) return evobj_dup(fd);
+    if (borg_net_is_socket(fd)) return borg_net_dup(fd);
+    return borg_dup(fd);
 }
 
 void borg_event_init(void)
@@ -896,6 +952,7 @@ void borg_event_register(void)
     borg_event_init();
 #define REG(name, fn) elf_register_symbol(name, (void *)(fn))
     REG("close", fd_close);
+    REG("dup", fd_dup);
     REG("read", fd_read);
     REG("write", fd_write);
     REG("readv", fd_readv);

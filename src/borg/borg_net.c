@@ -656,16 +656,41 @@ int borg_getpeername(int sockfd, struct borg_sockaddr *addr, borg_socklen_t *add
     return 0;
 }
 
+/* Another descriptor for the same socket (dup, F_DUPFD: how a socket is
+   "cloned").  The two share the Winsock socket, which is closed with the
+   last of them. */
+int borg_net_dup(int sockfd)
+{
+    sock_slot_t *s = get_slot(sockfd);
+    int slot;
+    char lb[80];
+    if (!s) return fail(9);
+    slot = alloc_slot();
+    if (slot < 0) return fail(24);
+    s_sockets[slot].ws = s->ws;
+    s_sockets[slot].family = s->family;
+    s_sockets[slot].type = s->type;
+    s_sockets[slot].protocol = s->protocol;
+    s_sockets[slot].nonblock = s->nonblock;
+    snprintf(lb, sizeof(lb), "[net] socket %d: also known as %d", sockfd, SOCK_BASE_FD + slot);
+    host_log(lb);
+    return SOCK_BASE_FD + slot;
+}
+
 int borg_close_socket(int sockfd)
 {
     sock_slot_t *s = get_slot(sockfd);
-    int ret = 0;
+    int ret = 0, i, shared = 0;
     char lb[60];
     if (!s) return fail(9);
     borg_event_forget(sockfd);
-    if (closesocket(s->ws) == SOCKET_ERROR) ret = fail_wsa();
+    EnterCriticalSection(&s_sock_lock);
     s->in_use = 0;
-    snprintf(lb, sizeof(lb), "[net] socket %d: closed", sockfd);
+    for (i = 0; i < MAX_SOCKETS; i++)
+        if (s_sockets[i].in_use && s_sockets[i].ws == s->ws) shared = 1;
+    LeaveCriticalSection(&s_sock_lock);
+    if (!shared && closesocket(s->ws) == SOCKET_ERROR) ret = fail_wsa();
+    snprintf(lb, sizeof(lb), "[net] socket %d: closed%s", sockfd, shared ? " (its socket lives on under another number)" : "");
     host_log(lb);
     return ret;
 }

@@ -91,6 +91,7 @@ int borg_sendmsg(int sockfd, const struct borg_msghdr *msg, int flags);
 int borg_recvmsg(int sockfd, struct borg_msghdr *msg, int flags);
 
 int borg_close_socket(int sockfd);
+int borg_net_dup(int sockfd);       /* another descriptor for the same socket */
 
 /* --- for borg_event.c, which sorts out close/read/write/ioctl/fcntl/poll
  *     by the kind of descriptor, and watches sockets for epoll --- */
