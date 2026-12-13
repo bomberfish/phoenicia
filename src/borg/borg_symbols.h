@@ -28,6 +28,7 @@ void borg_aaudio_set_speaker(int on);   /* output to the loudspeaker (1) or the 
 /* Android's NDK media codec (H.264 decode on the phone's video hardware),
  * AMediaFormat, AImageReader and ANativeWindow (borg_mediacodec.c). */
 void borg_mediacodec_register(void);
+void borg_egl_register(void);
 
 /* Initialize the entire shim stack (call once at startup) */
 void borg_shim_init(void);

@@ -912,4 +912,6 @@ void borg_shim_init(void)
     borg_aaudio_register();
     /* the NDK media codec, over the phone's video hardware (borg_mediacodec.c) */
     borg_mediacodec_register();
+    /* libEGL.so over ANGLE, with the setting on (borg_egl.c; untested) */
+    borg_egl_register();
 }

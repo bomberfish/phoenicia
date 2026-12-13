@@ -2510,6 +2510,17 @@ static void *guest_dlopen(const char *name, int flags)
         host_log(lb);
         return &g_shim_handle_tag;
     }
+    /* EGL and GLES over ANGLE, when the setting is on and ANGLE is in the
+       package (borg_egl.c); otherwise there are none, as there were not */
+    if (strcmp(base, "libEGL.so") == 0 || strcmp(base, "libEGL.so.1") == 0 ||
+        strcmp(base, "libGLESv2.so") == 0 || strcmp(base, "libGLESv3.so") == 0) {
+        extern int borg_egl_active(void);
+        if (borg_egl_active()) {
+            snprintf(lb, sizeof(lb), "[dl] dlopen(%s) -> shim (ANGLE)", name);
+            host_log(lb);
+            return &g_shim_handle_tag;
+        }
+    }
 
     path[0] = 0;
     for (i = 0; i < MAX_LOADED; i++) {

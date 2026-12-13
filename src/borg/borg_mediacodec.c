@@ -51,6 +51,7 @@ extern void host_log(const char *msg);
 #define AMEDIA_ERROR_INVALID_PARAMETER  (-10004)
 #define AMEDIA_ERROR_INVALID_OPERATION  (-10005)
 #define AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE (-30001)
+#define AMEDIA_IMGREADER_MAX_IMAGES_ACQUIRED (-30002)
 #define INFO_TRY_AGAIN_LATER            (-1)
 #define INFO_OUTPUT_FORMAT_CHANGED      (-2)
 #define CONFIGURE_FLAG_ENCODE           1
@@ -304,18 +305,110 @@ typedef struct {
     void (*onImageAvailable)(void *context, void *reader);
 } ImageListener;
 
+/* ---- images (with EGL on; untested) ----
+ * A frame rendered into a reader becomes an image whose hardware buffer
+ * holds the decoder's sample; the engine imports it with EGL
+ * (borg_egl.c), which converts it for ANGLE. */
+
+#define AHB_MAGIC   0x41486230u
+#define IMAGE_MAGIC 0x41496d67u
+#define READER_QUEUE 8
+
 typedef struct {
+    uint32_t magic;
+    volatile LONG refs;
+    WpVideoFrame frame;       /* its sample held */
+    int32_t width, height, format;
+    uint64_t usage;
+} Ahb;
+
+typedef struct Reader Reader;
+
+typedef struct {
+    uint32_t magic;
+    Reader *reader;           /* held */
+    Ahb *ahb;                 /* held */
+    int64_t ts_ns;
+} Image;
+
+struct Reader {
     uint32_t magic;
     int32_t width, height, format, max_images;
     uint64_t usage;
     NWin window;
     ImageListener listener;
-} Reader;
+    volatile LONG refs;       /* the engine's, and each image's */
+    SRWLOCK lock;
+    Ahb *queue[READER_QUEUE]; /* frames not acquired yet, oldest first */
+    int64_t queue_ts[READER_QUEUE];
+    int queued, out;          /* out: images acquired and not deleted */
+    long delivered, dropped;
+};
 
 static NWin *win_of(void *p) { NWin *w = (NWin *)p; return (w && w->magic == WIN_MAGIC) ? w : NULL; }
 static Reader *reader_of(void *p) { Reader *r = (Reader *)p; return (r && r->magic == READER_MAGIC) ? r : NULL; }
 
 static void win_acquire(void *p) { NWin *w = win_of(p); if (w) InterlockedIncrement(&w->refs); }
+
+extern int borg_egl_active(void);   /* borg_egl.c: ANGLE is up */
+extern int borg_egl_wanted(void);   /* the setting is on */
+
+static Ahb *ahb_of(void *p) { Ahb *a = (Ahb *)p; return (a && a->magic == AHB_MAGIC) ? a : NULL; }
+static Image *image_of(void *p) { Image *i = (Image *)p; return (i && i->magic == IMAGE_MAGIC) ? i : NULL; }
+
+static void ahb_acquire(void *p) { Ahb *a = ahb_of(p); if (a) InterlockedIncrement(&a->refs); }
+static void ahb_release(void *p)
+{
+    Ahb *a = ahb_of(p);
+    if (!a || InterlockedDecrement(&a->refs) != 0) return;
+    a->magic = 0;
+    wp_video_frame_unhold(&a->frame);
+    free(a);
+}
+
+/* AHardwareBuffer_Desc, as the NDK lays it out */
+typedef struct {
+    uint32_t width, height, layers, format;
+    uint64_t usage;
+    uint32_t stride, rfu0;
+    uint64_t rfu1;
+} AhbDesc;
+
+static void ahb_describe(void *p, AhbDesc *d)
+{
+    Ahb *a = ahb_of(p);
+    if (!d) return;
+    memset(d, 0, sizeof(*d));
+    if (!a) return;
+    d->width = a->width;
+    d->height = a->height;
+    d->layers = 1;
+    d->format = a->format;
+    d->usage = a->usage;
+    d->stride = a->width;
+}
+
+/* Nothing is drawn into or read from one with the CPU, nor made by hand. */
+static int32_t ahb_allocate(const AhbDesc *d, void **out) { (void)d; if (out) *out = NULL; return -22; }
+static int32_t ahb_lock(void *p, uint64_t usage, int32_t fence, const void *rect, void **out)
+{
+    (void)p; (void)usage; (void)fence; (void)rect;
+    if (out) *out = NULL;
+    return -22;
+}
+static int32_t ahb_unlock(void *p, int32_t *fence) { (void)p; if (fence) *fence = -1; return -22; }
+static void *ahb_fromHardwareBuffer(void *env, void *obj) { (void)env; (void)obj; return NULL; }
+
+/* For borg_egl.c: the frame a hardware buffer holds, its picture size. */
+int borg_ahb_frame(void *p, WpVideoFrame *f, int *w, int *h)
+{
+    Ahb *a = ahb_of(p);
+    if (!a) return -1;
+    if (f) *f = a->frame;
+    if (w) *w = a->width;
+    if (h) *h = a->height;
+    return 0;
+}
 static void win_release(void *p)
 {
     NWin *w = win_of(p);
@@ -369,6 +462,19 @@ void borg_video_window_size(void *p, int w, int h)
 }
 
 void borg_video_window_release(void *p) { win_release(p); }
+
+/* For borg_egl.c: a tile window's view and size, the window held (0), or
+   -1 when it is not a tile's. */
+int borg_video_window_hold(void *p, WpVideoView **view, int *w, int *h)
+{
+    NWin *win = win_of(p);
+    if (!win || win->kind != WIN_TILE) return -1;
+    win_acquire(win);
+    if (view) *view = win->view;
+    if (w) *w = win->width;
+    if (h) *h = win->height;
+    return 0;
+}
 
 /* ---- frames targets: tiles whose stream the engine decodes into a reader ----
  * A stream id that is not a remote video SSRC (a screen share, "1-<ssrc>",
@@ -491,9 +597,12 @@ static int32_t reader_make(int32_t w, int32_t h, int32_t format, uint64_t usage,
     r->window.refs = 1;
     r->window.width = w; r->window.height = h; r->window.format = format;
     r->window.owner = r;
+    r->refs = 1;
+    InitializeSRWLock(&r->lock);
     *out = r;
-    say("[mediacodec] image reader %dx%d format %#x usage %#llx, %d images: its images will not come",
-        w, h, format, (unsigned long long)usage, max_images);
+    say("[mediacodec] image reader %dx%d format %#x usage %#llx, %d images: %s",
+        w, h, format, (unsigned long long)usage, max_images,
+        borg_egl_active() ? "its images come (EGL)" : "its images will not come");
     return AMEDIA_OK;
 }
 
@@ -507,13 +616,27 @@ static int32_t reader_newWithUsage(int32_t w, int32_t h, int32_t format, uint64_
     return reader_make(w, h, format, usage, max_images, out);
 }
 
+static void reader_unref(Reader *r)
+{
+    int i;
+    if (!r || InterlockedDecrement(&r->refs) != 0) return;
+    for (i = 0; i < r->queued; i++) ahb_release(r->queue[i]);
+    if (r->delivered || r->dropped)
+        say("[mediacodec] image reader %dx%d gone: %ld images, %ld dropped", r->width, r->height,
+            r->delivered, r->dropped);
+    free(r);
+}
+
 static void reader_delete(void *p)
 {
     Reader *r = reader_of(p);
     if (!r) return;
+    AcquireSRWLockExclusive(&r->lock);
     r->magic = 0;
     r->window.magic = 0;
-    free(r);
+    memset(&r->listener, 0, sizeof(r->listener));
+    ReleaseSRWLockExclusive(&r->lock);
+    reader_unref(r);
 }
 
 static int32_t reader_getWindow(void *p, void **out)
@@ -528,24 +651,207 @@ static int32_t reader_setImageListener(void *p, const ImageListener *l)
 {
     Reader *r = reader_of(p);
     if (!r) return AMEDIA_ERROR_INVALID_PARAMETER;
+    AcquireSRWLockExclusive(&r->lock);
     if (l) r->listener = *l; else memset(&r->listener, 0, sizeof(r->listener));
+    ReleaseSRWLockExclusive(&r->lock);
     return AMEDIA_OK;
 }
 
-static int32_t reader_acquire(void *p, void **image)
+/* ---- telling listeners, on a thread of their own (Android's looper) ---- */
+
+#define NOTIFY_MAX 64
+static Reader *s_notify[NOTIFY_MAX];
+static int s_notify_n;
+static CRITICAL_SECTION s_notify_lock;
+static CONDITION_VARIABLE s_notify_cv;
+static volatile LONG s_notify_started;
+
+static DWORD WINAPI notify_main(LPVOID unused)
 {
-    if (image) *image = NULL;
-    return reader_of(p) ? AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE : AMEDIA_ERROR_INVALID_PARAMETER;
+    (void)unused;
+    for (;;) {
+        Reader *r;
+        ImageListener l;
+        int i;
+        EnterCriticalSection(&s_notify_lock);
+        while (!s_notify_n) SleepConditionVariableCS(&s_notify_cv, &s_notify_lock, INFINITE);
+        r = s_notify[0];
+        for (i = 1; i < s_notify_n; i++) s_notify[i - 1] = s_notify[i];
+        s_notify_n--;
+        LeaveCriticalSection(&s_notify_lock);
+        AcquireSRWLockShared(&r->lock);
+        l = r->listener;
+        i = r->magic == READER_MAGIC;
+        ReleaseSRWLockShared(&r->lock);
+        if (i && l.onImageAvailable) l.onImageAvailable(l.context, r);
+        reader_unref(r);
+    }
+    return 0;
 }
+
+static void notify(Reader *r)
+{
+    if (InterlockedCompareExchange(&s_notify_started, 1, 0) == 0) {
+        HANDLE t;
+        InitializeCriticalSectionEx(&s_notify_lock, 0, 0);
+        InitializeConditionVariable(&s_notify_cv);
+        t = CreateThread(NULL, 1024 * 1024, notify_main, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+        InterlockedExchange(&s_notify_started, 2);
+    }
+    while (s_notify_started != 2) Sleep(0);
+    InterlockedIncrement(&r->refs);
+    EnterCriticalSection(&s_notify_lock);
+    if (s_notify_n < NOTIFY_MAX) {
+        s_notify[s_notify_n++] = r;
+        WakeConditionVariable(&s_notify_cv);
+        r = NULL;
+    }
+    LeaveCriticalSection(&s_notify_lock);
+    if (r) reader_unref(r);      /* full: it will hear of the next one */
+}
+
+/* A frame rendered into a reader: an image to acquire. */
+static void reader_push(Reader *r, const WpVideoFrame *f)
+{
+    Ahb *a, *old = NULL;
+    int pw, ph;
+    if (!f->gpu) return;
+    a = (Ahb *)calloc(1, sizeof(Ahb));
+    if (!a) return;
+    pw = f->crop_right - f->crop_left + 1;
+    ph = f->crop_bottom - f->crop_top + 1;
+    a->magic = AHB_MAGIC;
+    a->refs = 1;
+    a->frame = *f;
+    a->frame.nv12 = NULL;
+    a->width = pw > 0 ? pw : f->width;
+    a->height = ph > 0 ? ph : f->height;
+    a->format = r->format;
+    a->usage = r->usage;
+    wp_video_frame_hold(&a->frame);
+    AcquireSRWLockExclusive(&r->lock);
+    if (r->queued == READER_QUEUE) {          /* nobody is taking them: the oldest goes */
+        int i;
+        old = r->queue[0];
+        for (i = 1; i < r->queued; i++) { r->queue[i - 1] = r->queue[i]; r->queue_ts[i - 1] = r->queue_ts[i]; }
+        r->queued--;
+        r->dropped++;
+    }
+    r->queue[r->queued] = a;
+    r->queue_ts[r->queued] = (int64_t)f->cookie * 1000;
+    r->queued++;
+    ReleaseSRWLockExclusive(&r->lock);
+    if (old) ahb_release(old);
+    notify(r);
+}
+
+static int32_t reader_take(void *p, void **image, int latest)
+{
+    Reader *r = reader_of(p);
+    Image *img;
+    Ahb *a = NULL, *drop[READER_QUEUE];
+    int64_t ts = 0;
+    int ndrop = 0, i, max_out;
+    if (image) *image = NULL;
+    if (!r || !image) return AMEDIA_ERROR_INVALID_PARAMETER;
+    AcquireSRWLockExclusive(&r->lock);
+    max_out = r->max_images > 0 ? r->max_images : 1;
+    if (r->queued == 0) {
+        ReleaseSRWLockExclusive(&r->lock);
+        return AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE;
+    }
+    if (r->out >= max_out) {
+        ReleaseSRWLockExclusive(&r->lock);
+        return AMEDIA_IMGREADER_MAX_IMAGES_ACQUIRED;
+    }
+    if (latest) {
+        for (i = 0; i < r->queued - 1; i++) drop[ndrop++] = r->queue[i];
+        a = r->queue[r->queued - 1];
+        ts = r->queue_ts[r->queued - 1];
+        r->queued = 0;
+    } else {
+        a = r->queue[0];
+        ts = r->queue_ts[0];
+        for (i = 1; i < r->queued; i++) { r->queue[i - 1] = r->queue[i]; r->queue_ts[i - 1] = r->queue_ts[i]; }
+        r->queued--;
+    }
+    r->out++;
+    r->delivered++;
+    r->dropped += ndrop;
+    InterlockedIncrement(&r->refs);
+    ReleaseSRWLockExclusive(&r->lock);
+    for (i = 0; i < ndrop; i++) ahb_release(drop[i]);
+    img = (Image *)calloc(1, sizeof(Image));
+    if (!img) {
+        ahb_release(a);
+        AcquireSRWLockExclusive(&r->lock);
+        r->out--;
+        ReleaseSRWLockExclusive(&r->lock);
+        reader_unref(r);
+        return AMEDIA_ERROR_UNKNOWN;
+    }
+    img->magic = IMAGE_MAGIC;
+    img->reader = r;
+    img->ahb = a;             /* the queue's reference is the image's now */
+    img->ts_ns = ts;
+    *image = img;
+    return AMEDIA_OK;
+}
+
+static int32_t reader_acquireLatest(void *p, void **image) { return reader_take(p, image, 1); }
+static int32_t reader_acquireNext(void *p, void **image) { return reader_take(p, image, 0); }
 
 static int32_t reader_getWidth(void *p, int32_t *v) { Reader *r = reader_of(p); if (!r || !v) return AMEDIA_ERROR_INVALID_PARAMETER; *v = r->width; return 0; }
 static int32_t reader_getHeight(void *p, int32_t *v) { Reader *r = reader_of(p); if (!r || !v) return AMEDIA_ERROR_INVALID_PARAMETER; *v = r->height; return 0; }
 static int32_t reader_getFormat(void *p, int32_t *v) { Reader *r = reader_of(p); if (!r || !v) return AMEDIA_ERROR_INVALID_PARAMETER; *v = r->format; return 0; }
 static int32_t reader_getMaxImages(void *p, int32_t *v) { Reader *r = reader_of(p); if (!r || !v) return AMEDIA_ERROR_INVALID_PARAMETER; *v = r->max_images; return 0; }
 
-/* There are never images: everything about one is an invalid object. */
-static void image_delete(void *p) { (void)p; }
-static int32_t image_bad(void *p, void *a) { (void)p; (void)a; return AMEDIA_ERROR_INVALID_OBJECT; }
+static void image_delete(void *p)
+{
+    Image *img = image_of(p);
+    Reader *r;
+    if (!img) return;
+    img->magic = 0;
+    r = img->reader;
+    ahb_release(img->ahb);
+    AcquireSRWLockExclusive(&r->lock);
+    r->out--;
+    ReleaseSRWLockExclusive(&r->lock);
+    reader_unref(r);
+    free(img);
+}
+static void image_deleteAsync(void *p, int fence) { (void)fence; image_delete(p); }
+
+typedef struct { int32_t left, top, right, bottom; } ImageCrop;
+
+static int32_t image_getTimestamp(void *p, int64_t *ts)
+{
+    Image *img = image_of(p);
+    if (!img || !ts) return AMEDIA_ERROR_INVALID_PARAMETER;
+    *ts = img->ts_ns;
+    return AMEDIA_OK;
+}
+static int32_t image_getCropRect(void *p, ImageCrop *c)
+{
+    Image *img = image_of(p);
+    if (!img || !c) return AMEDIA_ERROR_INVALID_PARAMETER;
+    /* the buffer is the picture: converted from the crop on import */
+    c->left = 0; c->top = 0; c->right = img->ahb->width; c->bottom = img->ahb->height;
+    return AMEDIA_OK;
+}
+static int32_t image_getWidth(void *p, int32_t *v) { Image *i = image_of(p); if (!i || !v) return AMEDIA_ERROR_INVALID_PARAMETER; *v = i->ahb->width; return 0; }
+static int32_t image_getHeight(void *p, int32_t *v) { Image *i = image_of(p); if (!i || !v) return AMEDIA_ERROR_INVALID_PARAMETER; *v = i->ahb->height; return 0; }
+static int32_t image_getFormat(void *p, int32_t *v) { Image *i = image_of(p); if (!i || !v) return AMEDIA_ERROR_INVALID_PARAMETER; *v = i->ahb->format; return 0; }
+static int32_t image_getNumberOfPlanes(void *p, int32_t *v) { Image *i = image_of(p); if (!i || !v) return AMEDIA_ERROR_INVALID_PARAMETER; *v = 0; return 0; }
+/* the image's buffer, which stays the image's (the caller acquires it to keep it) */
+static int32_t image_getHardwareBuffer(void *p, void **out)
+{
+    Image *img = image_of(p);
+    if (!img || !out) return AMEDIA_ERROR_INVALID_PARAMETER;
+    *out = img->ahb;
+    return AMEDIA_OK;
+}
 
 /* ================================================================ */
 /* AMediaCodec                                                       */
@@ -976,6 +1282,7 @@ static int32_t mc_releaseOutputBuffer(void *p, size_t idx, int render)
     /* Rendered into a tile's window, the frame is shown; into a reader's it
        goes nowhere (its images are never read here). */
     int to_reader = 0;
+    Reader *reader = NULL;
     if (render) {
         c->rendered++;
         w = win_of(c->window);
@@ -983,10 +1290,20 @@ static int32_t mc_releaseOutputBuffer(void *p, size_t idx, int render)
         else {
             /* a decoder reader (not the 16x16 placeholder a codec is parked on) */
             to_reader = w && w->kind == WIN_READER && w->width >= 64 && c->out[idx].gpu;
+            if (to_reader && borg_egl_active()) {
+                /* with EGL, the engine reads the reader's images and draws them itself */
+                reader = (Reader *)w->owner;
+                InterlockedIncrement(&reader->refs);
+                to_reader = 0;
+            }
             w = NULL;
         }
     }
     LeaveCriticalSection(&c->lock);
+    if (reader) {
+        if (reader->magic == READER_MAGIC) reader_push(reader, &c->out[idx]);
+        reader_unref(reader);
+    }
     if (to_reader) w = frames_target_take(c);
     if (w) {
         /* the frame stays the engine's (OUT_APP) while it is drawn */
@@ -1091,16 +1408,32 @@ void borg_mediacodec_register(void)
     REG("AImageReader_delete", reader_delete);
     REG("AImageReader_getWindow", reader_getWindow);
     REG("AImageReader_setImageListener", reader_setImageListener);
-    REG("AImageReader_acquireLatestImage", reader_acquire);
-    REG("AImageReader_acquireNextImage", reader_acquire);
+    REG("AImageReader_acquireLatestImage", reader_acquireLatest);
+    REG("AImageReader_acquireNextImage", reader_acquireNext);
     REG("AImageReader_getWidth", reader_getWidth);
     REG("AImageReader_getHeight", reader_getHeight);
     REG("AImageReader_getFormat", reader_getFormat);
     REG("AImageReader_getMaxImages", reader_getMaxImages);
     REG("AImage_delete", image_delete);
-    REG("AImage_getTimestamp", image_bad);
-    REG("AImage_getCropRect", image_bad);
-    REG("AImage_getHardwareBuffer", image_bad);
+    REG("AImage_getTimestamp", image_getTimestamp);
+    REG("AImage_getCropRect", image_getCropRect);
+    REG("AImage_getHardwareBuffer", image_getHardwareBuffer);
+    /* the rest only with EGL wanted: without it, the engine is better off
+       not finding hardware buffers at all (it then never tries them) */
+    if (borg_egl_wanted()) {
+        REG("AImage_getWidth", image_getWidth);
+        REG("AImage_getHeight", image_getHeight);
+        REG("AImage_getFormat", image_getFormat);
+        REG("AImage_getNumberOfPlanes", image_getNumberOfPlanes);
+        REG("AImage_deleteAsync", image_deleteAsync);
+        REG("AHardwareBuffer_acquire", ahb_acquire);
+        REG("AHardwareBuffer_release", ahb_release);
+        REG("AHardwareBuffer_describe", ahb_describe);
+        REG("AHardwareBuffer_allocate", ahb_allocate);
+        REG("AHardwareBuffer_lock", ahb_lock);
+        REG("AHardwareBuffer_unlock", ahb_unlock);
+        REG("AHardwareBuffer_fromHardwareBuffer", ahb_fromHardwareBuffer);
+    }
 
     REG("ANativeWindow_acquire", win_acquire);
     REG("ANativeWindow_release", win_release);
