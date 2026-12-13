@@ -37,6 +37,10 @@ void azimuth_update(void);
  */
 void azimuth_motion_update(void);
 
+/* The motion engine's portal placements (key, x, y, w, h, radius, visible;
+   n of them).  Any thread. */
+void azimuth_portal_placements(const int32_t *words, int32_t n);
+
 /*
  * The guest's theme is dark (1) or light (0): the page behind its views,
  * the status bar and text without a colour of its own follow. Any thread.

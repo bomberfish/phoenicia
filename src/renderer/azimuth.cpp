@@ -2844,6 +2844,193 @@ static void root_listen(void)
         [](Object^ o, PointerRoutedEventArgs^ e) { try { root_pressed(o, e); } catch (...) { } }), true);
 }
 
+/* ---- portals ----
+ * Leyline lets a view be shown somewhere other than where it is in the
+ * tree: a node with portalKey (the content, e.g. a call's video) is drawn
+ * over a node with portalSlot (e.g. a participant's tile), wherever the
+ * motion engine places it.  The host tells the engine where each slot is
+ * (PortalNative.nativeSlot: x, y, w, h, radius in dp) and the engine
+ * answers with placements: key, x, y, w, h, radius, visible.  Android lays
+ * the content out over the rect in an overlay; here the content becomes
+ * the first child of the slot whose rect the placement is (so it is clipped
+ * and rounded with the tile, under its name and icons), and stays where it
+ * is in the tree while it is in no slot. */
+#define RK_PORTAL_KEY     736
+#define RK_PORTAL_SLOT    737
+
+extern "C" void host_motion_slot(int32_t slot, const float rect[5]);
+
+struct PortalSlot { int32_t node; float x, y, w, h; bool told; };
+static std::map<int32_t, PortalSlot> s_pslots;        /* slot id -> its node and rect */
+static std::map<int32_t, int32_t> s_portal_content;   /* key -> content node */
+static std::map<int32_t, int32_t> s_portal_at;        /* key -> slot node it is in */
+static std::set<int32_t> s_portal_dirty;              /* nodes whose children changed by it */
+static Windows::UI::Xaml::DispatcherTimer^ s_portal_timer;
+
+/* An array prop's first word, as it is: slot ids and portal keys are
+   32-bit hashes (0x700004ec), not numbers to convert. */
+static bool prop_first_word(const ViewNode *node, uint16_t key, int32_t *out)
+{
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        const auto &p = node->props[i];
+        if (p.key != key) continue;
+        if (p.tag == WV_I32) { *out = p.v.i32; return true; }
+        if (p.tag == WV_F64) { *out = (int32_t)(int64_t)p.v.f64; return true; }
+        if (p.tag != WV_ARR || p.v.arr.nwords < 1 || !p.v.arr.words) return false;
+        *out = p.v.arr.words[0];
+        return true;
+    }
+    return false;
+}
+
+static void portal_report_slots(void)
+{
+    if (!s_root_panel) return;
+    for (auto it = s_pslots.begin(); it != s_pslots.end(); ++it) {
+        auto n = s_nodes.find(it->second.node);
+        if (n == s_nodes.end()) continue;
+        auto fe = dynamic_cast<FrameworkElement^>(n->second.el);
+        if (!fe) continue;
+        float x = 0, y = 0, w = (float)fe->ActualWidth, h = (float)fe->ActualHeight;
+        try {
+            auto pt = fe->TransformToVisual(s_root_panel)->TransformPoint(Windows::Foundation::Point(0, 0));
+            x = pt.X; y = pt.Y;
+        } catch (...) { continue; }   /* not in the visual tree */
+        if (w <= 0 || h <= 0) continue;     /* not laid out yet */
+        PortalSlot &S = it->second;
+        if (S.told && fabsf(S.x - x) < 0.5f && fabsf(S.y - y) < 0.5f && fabsf(S.w - w) < 0.5f && fabsf(S.h - h) < 0.5f)
+            continue;
+        S.x = x; S.y = y; S.w = w; S.h = h; S.told = true;
+        float r[5] = { x, y, w, h, 0 };
+        {
+            static int s_slot_logs = 0;
+            if (s_slot_logs < 200) {
+                char lb[160];
+                s_slot_logs++;
+                _snprintf(lb, sizeof(lb), "[azimuth] portal slot %d (node %d) at %.0f,%.0f %.0fx%.0f",
+                          (int)it->first, (int)S.node, x, y, w, h);
+                lb[sizeof(lb) - 1] = 0;
+                host_log(lb);
+            }
+        }
+        host_motion_slot(it->first, r);
+    }
+}
+
+static void portal_slot_seen(int32_t nid, const ViewNode *node)
+{
+    int32_t slot;
+    if (!prop_first_word(node, RK_PORTAL_SLOT, &slot)) return;
+    auto it = s_pslots.find(slot);
+    if (it != s_pslots.end() && it->second.node == nid) return;
+    PortalSlot S;
+    S.node = nid; S.x = S.y = S.w = S.h = 0; S.told = false;
+    s_pslots[slot] = S;
+    /* told the moment it has a place, so the content is not late into it */
+    auto n = s_nodes.find(nid);
+    auto fe = n != s_nodes.end() ? dynamic_cast<FrameworkElement^>(n->second.el) : nullptr;
+    if (fe)
+        fe->SizeChanged += ref new SizeChangedEventHandler(
+            [](Object^, SizeChangedEventArgs^) { try { portal_report_slots(); } catch (...) { } });
+    if (!s_portal_timer) {
+        /* slots move without a render (a scroll, a sheet sliding): looked at a few times a second */
+        s_portal_timer = ref new Windows::UI::Xaml::DispatcherTimer();
+        Windows::Foundation::TimeSpan ts;
+        ts.Duration = 2000000;      /* 200 ms */
+        s_portal_timer->Interval = ts;
+        s_portal_timer->Tick += ref new Windows::Foundation::EventHandler<Object^>(
+            [](Object^, Object^) { try { portal_report_slots(); } catch (...) { } });
+        s_portal_timer->Start();
+    }
+}
+
+/* A content node is never shown under its parent: only in the slot the
+   engine places it over, and nowhere while it is placed nowhere (Leyline
+   keeps it in the portal host, hidden, until then). */
+static bool portal_elsewhere(int32_t cid, const ViewNode *node)
+{
+    int32_t key;
+    if (!prop_first_word(node, RK_PORTAL_KEY, &key)) return false;
+    s_portal_content[key] = cid;
+    return true;
+}
+
+static void portal_forget(int32_t id)
+{
+    for (auto it = s_pslots.begin(); it != s_pslots.end(); )
+        if (it->second.node == id) it = s_pslots.erase(it); else ++it;
+    for (auto it = s_portal_content.begin(); it != s_portal_content.end(); )
+        if (it->second == id) it = s_portal_content.erase(it); else ++it;
+    for (auto it = s_portal_at.begin(); it != s_portal_at.end(); )
+        if (it->second == id) it = s_portal_at.erase(it); else ++it;
+}
+
+static void do_render(void);
+
+static void portal_place(const std::vector<int32_t> &words)
+{
+    bool moved = false;
+    for (size_t i = 0; i + 7 <= words.size(); i += 7) {
+        int32_t key = words[i];
+        float f[5];
+        memcpy(f, &words[i + 1], sizeof(f));
+        bool visible = words[i + 6] != 0;
+        /* the slot whose rect this is (by overlap: it may be on its way) */
+        int32_t best = 0;
+        float best_iou = 0.5f;
+        if (visible && f[2] > 0 && f[3] > 0) {
+            for (auto it = s_pslots.begin(); it != s_pslots.end(); ++it) {
+                const PortalSlot &S = it->second;
+                if (!S.told || S.w <= 0 || S.h <= 0) continue;
+                float ix = (std::min)(f[0] + f[2], S.x + S.w) - (std::max)(f[0], S.x);
+                float iy = (std::min)(f[1] + f[3], S.y + S.h) - (std::max)(f[1], S.y);
+                if (ix <= 0 || iy <= 0) continue;
+                float inter = ix * iy, iou = inter / (f[2] * f[3] + S.w * S.h - inter);
+                if (iou > best_iou) { best_iou = iou; best = S.node; }
+            }
+        }
+        auto at = s_portal_at.find(key);
+        int32_t old = at != s_portal_at.end() ? at->second : 0;
+        {
+            static int s_place_logs = 0;
+            if (s_place_logs < 60 && (!best || best != old)) {
+                char lb[200];
+                s_place_logs++;
+                _snprintf(lb, sizeof(lb), "[azimuth] placement key %d: %.0f,%.0f %.0fx%.0f r%.0f vis=%d; %d slots, best node %d (content node %d)",
+                          (int)key, f[0], f[1], f[2], f[3], f[4], (int)visible, (int)s_pslots.size(), (int)best,
+                          s_portal_content.count(key) ? (int)s_portal_content[key] : 0);
+                lb[sizeof(lb) - 1] = 0;
+                host_log(lb);
+            }
+        }
+        if (best == old) continue;
+        {
+            char lb[200];
+            _snprintf(lb, sizeof(lb), "[azimuth] portal %d: %.0f,%.0f %.0fx%.0f %s -> %s node %d (was %d)",
+                      (int)key, f[0], f[1], f[2], f[3], visible ? "shown" : "hidden",
+                      best ? "slot" : "its own place,", (int)best, (int)old);
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+        }
+        if (best) s_portal_at[key] = best; else s_portal_at.erase(key);
+        if (old) s_portal_dirty.insert(old);
+        if (best) s_portal_dirty.insert(best);
+        auto c = s_portal_content.find(key);
+        if (c != s_portal_content.end()) {
+            int32_t parent = view_tree_parent_of(c->second);
+            if (parent) s_portal_dirty.insert(parent);
+        }
+        moved = true;
+    }
+    if (moved) {
+        s_walk_all = true;
+        do_render();
+    }
+}
+
+/* The content a slot node shows, first among its children. */
+static void portal_into_slot(int32_t id, std::vector<Kid> &kids, int depth);
+
 /* ---- video ----
  * A node of kind "video" is a SwapChainPanel.  Its frames come from the
  * phone's decoder through the media engine's tile for it (host_video.c):
@@ -3724,6 +3911,7 @@ static void discard_node(int32_t id, bool with_parent = false)
     } catch (...) { }
     element_forget(it->second.el);
     if (it->second.vk == PVK_VIDEO) video_discard(id, it->second.el);
+    portal_forget(id);
     s_nodes.erase(it);
     s_known_text.erase(id);
     s_forced_serial.erase(id);
@@ -3894,6 +4082,27 @@ static void phx_row_kid(std::vector<Kid> &kids)
     kid.el = el;
     kid.vk = PVK_VIEW;
     kids.push_back(kid);
+}
+
+static UIElement^ sync_node(int32_t id, bool *changed, int depth);
+
+static void portal_into_slot(int32_t id, std::vector<Kid> &kids, int depth)
+{
+    for (auto at = s_portal_at.begin(); at != s_portal_at.end(); ++at) {
+        if (at->second != id) continue;
+        auto c = s_portal_content.find(at->first);
+        if (c == s_portal_content.end()) continue;
+        bool ch = false;
+        UIElement^ el = sync_node(c->second, &ch, depth + 1);
+        const ViewNode *cn = view_tree_get(c->second);
+        if (!el || !cn) continue;
+        Kid kid;
+        kid.id = c->second;
+        kid.node = cn;
+        kid.el = el;
+        kid.vk = s_nodes[c->second].vk;
+        kids.insert(kids.begin(), kid);
+    }
 }
 
 /* Bring the element of node `id` (and everything under it) up to date.
@@ -4205,10 +4414,14 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
                 sheet_place(cid, id, kid.node, s_nodes[cid]);
                 continue;
             }
+            portal_slot_seen(cid, kid.node);
+            if (portal_elsewhere(cid, kid.node)) continue;     /* shown in its slot */
             if (cid == s_settings_section) phx_row_kid(kids);     /* Phoenicia's row goes first */
             kids.push_back(kid);
             if (child_changed) relay = true;
         }
+        portal_into_slot(id, kids, depth);
+        if (s_portal_dirty.erase(id)) relay = true;
         /* a child that sits somewhere else by now has to be fetched back */
         if (!relay) {
             if (r.placed.size() != kids.size()) relay = true;
@@ -4378,6 +4591,7 @@ static void do_render_inner(void)
             }
             sheets_settle(root_id);
             s_walk_all = false;
+            if (!s_pslots.empty()) portal_report_slots();
 
             /* DELETE: forget the elements of nodes that are gone */
             PERF_AGAIN();
@@ -5057,6 +5271,18 @@ extern "C" void azimuth_update(void)
     }
 }
 
+/* Any thread: the motion engine's portal placements, 7 words each. */
+extern "C" void azimuth_portal_placements(const int32_t *words, int32_t n)
+{
+    if (!s_root_panel || n <= 0) return;
+    auto copy = std::make_shared<std::vector<int32_t>>(words, words + (size_t)n * 7);
+    s_root_panel->Dispatcher->RunAsync(
+        Windows::UI::Core::CoreDispatcherPriority::Normal,
+        ref new Windows::UI::Core::DispatchedHandler([copy]() {
+            try { portal_place(*copy); } catch (...) { }
+        }));
+}
+
 extern "C" void azimuth_motion_update(void)
 {
     if (!s_root_panel) return;
@@ -5137,6 +5363,7 @@ extern "C" void azimuth_shutdown(void)
 void azimuth_init(void *root_panel)   { (void)root_panel; }
 void azimuth_update(void)             { }
 void azimuth_motion_update(void)      { }
+void azimuth_portal_placements(const int32_t *words, int32_t n) { (void)words; (void)n; }
 void azimuth_restyle(void)            { }
 void azimuth_set_theme(int dark)      { (void)dark; }
 void azimuth_shutdown(void)           { }

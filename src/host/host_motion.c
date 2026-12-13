@@ -105,6 +105,7 @@ typedef void      (*fn_declare)(JNIEnv *, jclass, jlong, jint, jint, uint32_t);
 typedef void      (*fn_h_int)(JNIEnv *, jclass, jlong, jint);
 typedef void      (*fn_h)(JNIEnv *, jclass, jlong);
 typedef void      (*fn_pan)(JNIEnv *, jclass, jlong, jint, jint, jfloatArray);
+typedef jboolean  (*fn_slot)(JNIEnv *, jclass, jlong, jint, jfloatArray);
 
 static struct {
     jlong         handle;
@@ -118,6 +119,7 @@ static struct {
     fn_h_int      drop_view;
     fn_h          destroy;
     fn_pan        pan_at;
+    fn_slot       slot;         /* PortalNative.nativeSlot */
     jintArray     buf;          /* nativeTick's result buffer, reused */
     int           scheduled;    /* a frame is wanted */
     double        last_ms;      /* when the previous frame ran; 0 after idling */
@@ -151,7 +153,7 @@ static uint32_t f_bits(float f)
 /* ---- Queue: what the engine has to be told, in order ----
  * Records are [op, view, a, b, n, n words]. */
 
-enum { Q_APPLY = 1, Q_VIEW_MOTION, Q_DECLARE, Q_DROP, Q_SIZE, Q_PAN, Q_SYSTEM };
+enum { Q_APPLY = 1, Q_VIEW_MOTION, Q_DECLARE, Q_DROP, Q_SIZE, Q_PAN, Q_SYSTEM, Q_SLOT };
 
 static int32_t *s_q;
 static int32_t  s_q_len, s_q_cap;
@@ -241,6 +243,17 @@ void host_motion_system(int kind, int32_t key, float value)
     q_unlock();
 }
 
+/* Where a portal slot is: x, y, w, h and its corner radius, in dp from the
+   top left of the window.  Any thread. */
+void host_motion_slot(int32_t slot, const float rect[5])
+{
+    int32_t *dst;
+    q_lock();
+    dst = q_put(Q_SLOT, slot, 0, 0, 5);
+    if (dst) memcpy(dst, rect, 5 * sizeof(float));
+    q_unlock();
+}
+
 void host_motion_pan(int32_t view, int state, const float f[11])
 {
     int32_t *dst;
@@ -310,6 +323,16 @@ static int q_flush(void)
                 if (a) {
                     (*env)->SetFloatArrayRegion(env, a, 0, 11, (const jfloat *)words);
                     s_m.pan_at(env, cls, s_m.handle, r[1], r[2], a);
+                    free(a);
+                }
+            }
+            break;
+        case Q_SLOT:
+            if (s_m.slot && n == 5) {
+                jfloatArray a = (*env)->NewFloatArray(env, 5);
+                if (a) {
+                    (*env)->SetFloatArrayRegion(env, a, 0, 5, (const jfloat *)words);
+                    if (s_m.slot(env, cls, s_m.handle, r[1], a)) s_m.scheduled = 1;
                     free(a);
                 }
             }
@@ -390,6 +413,11 @@ static int take_result(const int32_t *r, int32_t n, int32_t *next_ms)
     active = AT(i) != 0;
     nplace = AT(i + 2);                 /* portal placements, 7 words each */
     if (nplace < 0) nplace = 0;
+    if (nplace > 0 && i + 3 + nplace * 7 <= n) {
+#ifdef _WIN32
+        azimuth_portal_placements(r + i + 3, nplace);
+#endif
+    }
     i += 3 + nplace * 7;
     nhap = AT(i);                       /* haptics: indices into the names of oh/b0.java */
     if (nhap < 0) nhap = 0;
@@ -513,6 +541,7 @@ int host_motion_start(void *host_lib)
     s_m.drop_view   = (fn_h_int)sym(host_lib, "MotionNative", "nativeDropView");
     s_m.destroy     = (fn_h)sym(host_lib, "MotionNative", "nativeDestroy");
     s_m.pan_at      = (fn_pan)sym(host_lib, "MotionNative", "nativePanAt");
+    s_m.slot        = (fn_slot)sym(host_lib, "PortalNative", "nativeSlot");
     if (!create_first || !set_reduced || !s_m.system || !s_m.apply || !s_m.tick ||
         !s_m.size || !s_m.view_motion || !s_m.declare || !s_m.drop_view) {
         host_motion_stop();
