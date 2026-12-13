@@ -353,17 +353,104 @@ static void run_tick_loop(GuestRuntime *rt)
 /* Entry point                                                         */
 /* ------------------------------------------------------------------ */
 
-void host_log(const char *msg)
+static void log_write(const char *text, size_t len)
 {
     char path[512];
     FILE *f;
     snprintf(path, sizeof(path), "%s\\host_log.txt", g_data_path);
     f = fopen(path, "a");
-    if (f) { fputs(msg, f); fputc('\n', f); fclose(f); }
+    if (f) { fwrite(text, 1, len, f); fclose(f); }
+}
+
+#if defined(_WIN32) && !defined(_DEBUG)
+/*
+ * The log, in a release build.  The file cannot stay open (the tool that
+ * fetches it from the phone fails on open files), so a line written at
+ * once costs an open, an append and a close: milliseconds of flash and
+ * file system, on whichever thread said it, and the UI thread says a line
+ * for every keystroke and every step of a scroll.  Lines are kept in
+ * memory instead and written out about once a second by a thread of their
+ * own, and at once when a crash is being reported or the app is being
+ * suspended.  A debug build still writes each line as it comes, so that
+ * nothing is lost when the process dies without a word.
+ */
+#define LOG_ROOM 65536
+static CRITICAL_SECTION s_log_lock, s_log_io;
+static volatile LONG s_log_state;       /* 0 none, 1 being made, 2 ready */
+static char   s_log_text[LOG_ROOM];
+static size_t s_log_len;
+
+void host_log_flush(void)
+{
+    static char out[LOG_ROOM];
+    size_t n;
+    if (s_log_state != 2) return;
+    EnterCriticalSection(&s_log_io);        /* keeps what is written in order */
+    EnterCriticalSection(&s_log_lock);
+    n = s_log_len;
+    memcpy(out, s_log_text, n);
+    s_log_len = 0;
+    LeaveCriticalSection(&s_log_lock);
+    if (n) log_write(out, n);
+    LeaveCriticalSection(&s_log_io);
+}
+
+static DWORD WINAPI log_writer(LPVOID p)
+{
+    (void)p;
+    for (;;) {
+        Sleep(1000);
+        host_log_flush();
+    }
+    return 0;
+}
+
+void host_log(const char *msg)
+{
+    size_t n = strlen(msg);
+    int urgent = strncmp(msg, "[crash]", 7) == 0 || strncmp(msg, "[app]", 5) == 0;
+    if (s_log_state != 2) {
+        if (InterlockedCompareExchange(&s_log_state, 1, 0) == 0) {
+            HANDLE th;
+            InitializeCriticalSectionEx(&s_log_lock, 0, 0);
+            InitializeCriticalSectionEx(&s_log_io, 0, 0);
+            InterlockedExchange(&s_log_state, 2);
+            th = CreateThread(NULL, 0, log_writer, NULL, 0, NULL);
+            if (th) CloseHandle(th);
+        } else {
+            while (s_log_state != 2) Sleep(0);
+        }
+    }
+    if (n > LOG_ROOM - 2) n = LOG_ROOM - 2;
+    EnterCriticalSection(&s_log_lock);
+    if (s_log_len + n + 1 > LOG_ROOM) {
+        LeaveCriticalSection(&s_log_lock);
+        host_log_flush();
+        EnterCriticalSection(&s_log_lock);
+        if (s_log_len + n + 1 > LOG_ROOM) s_log_len = 0;   /* cannot be: it was just emptied */
+    }
+    memcpy(s_log_text + s_log_len, msg, n);
+    s_log_len += n;
+    s_log_text[s_log_len++] = '\n';
+    LeaveCriticalSection(&s_log_lock);
+    if (urgent) host_log_flush();
+}
+#else
+void host_log_flush(void) { }
+
+void host_log(const char *msg)
+{
+    char line[1100];
+    size_t n = strlen(msg);
+    if (n > sizeof(line) - 2) n = sizeof(line) - 2;
+    memcpy(line, msg, n);
+    line[n] = '\n';
+    log_write(line, n + 1);
 #ifndef _WIN32
     fputs(msg, stderr); fputc('\n', stderr);
 #endif
 }
+#endif
 
 #ifdef _WIN32
 /* stdio replacements (see host_stderr.h): what is written to stderr goes
