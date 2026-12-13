@@ -1605,6 +1605,7 @@ struct ListState {
     Border^       lead;         /* the rows before the window */
     Border^       trail;        /* the rows after it */
     int32_t       first, count, nrows;
+    int32_t       skip;         /* rows of the window that are not made yet, above the ones that are */
     uint32_t      goto_serial;  /* the node's ScrollTo request that was last taken up */
     bool          goto_due;     /* it is still to be carried out */
     bool          at_top;       /* when the rows last changed, the view was at the very top */
@@ -1660,7 +1661,7 @@ static bool list_row_top(ListState &L, Panel^ rows, FrameworkElement^ row, doubl
 static bool list_spacers(const ViewNode *node, Realized &r, ListState &L)
 {
     double v = 0;
-    L.first = prop_number(node, PROP_FIRST, &v) && v > 0 ? (int32_t)v : 0;
+    L.first = (prop_number(node, PROP_FIRST, &v) && v > 0 ? (int32_t)v : 0) + L.skip;
     L.nrows = (int32_t)r.container->Children->Size;
     L.count = prop_number(node, RK_COUNT, &v) ? (int32_t)v : L.first + L.nrows;
     if (L.count < L.first + L.nrows) L.count = L.first + L.nrows;
@@ -1960,6 +1961,7 @@ static void list_create(int32_t id, Realized &r)
                                 Windows::UI::Xaml::Input::ManipulationModes::System;
     L.sv->VerticalScrollBarVisibility = ScrollBarVisibility::Auto;
     L.first = L.count = L.nrows = 0;
+    L.skip = 0;
     L.goto_serial = 0;
     L.goto_due = false;
     L.at_top = true;
@@ -3674,6 +3676,55 @@ static void sheets_settle(int32_t root_id)
     }
 }
 
+/* ---- A pass does not hold the UI thread for long ----
+ * Opening a chat or scrolling into new rows means hundreds of elements,
+ * and making them all in one pass kept the UI thread, and so every touch
+ * and every frame, waiting for a third of a second or more.  Nearly all
+ * of them are list rows.  So a pass makes only as many new rows as fit in
+ * SLICE_MS, nearest the rows that are there first, and the rest in the
+ * passes that follow, each queued behind whatever else the UI thread has
+ * to do.  The rows not made yet are stood in for by the list's spacers,
+ * exactly as the rows outside the guest's window are. */
+#define SLICE_MS 14.0
+static double s_pass_began;             /* perf_now_ms() when the pass began */
+static double s_row_ms = 8.0;           /* what making one list row has cost lately */
+static int s_rows_made = 0;             /* rows made since the last list finished */
+static std::set<int32_t> s_more;        /* lists with rows still to make */
+static bool s_more_queued = false;
+
+/* Which of the list's rows [*lo, *hi) this pass has: the ones that are
+   made already, and as many more next to them as there is time for. */
+static void list_slice(const ViewNode *node, int32_t *lo, int32_t *hi)
+{
+    int32_t n = node->nchildren, a = -1, b = -1;
+    auto lit = s_lists.find(node->id);
+    if (lit == s_lists.end() || n <= 0) { *lo = 0; *hi = n; return; }
+    ListState &L = lit->second;
+    for (int32_t i = 0; i < n; i++) {
+        auto it = s_nodes.find(node->children[i]);
+        if (it == s_nodes.end()) continue;
+        const ViewNode *c = view_tree_get(node->children[i]);
+        if (!c || c->gen != it->second.gen) continue;
+        if (a < 0) a = i;
+        b = i + 1;
+    }
+    if (a < 0) a = b = L.stick_end ? n : 0;     /* a chat begins at its end */
+    double left = SLICE_MS - (perf_now_ms() - s_pass_began);
+    int32_t room = s_row_ms > 0.1 ? (int32_t)(left / s_row_ms) : 8;
+    if (room < 1) room = 1;                     /* every pass gets somewhere */
+    /* downwards first, unless the list keeps to its end */
+    while (room > 0 && (a > 0 || b < n)) {
+        if (b < n && (!L.stick_end || a == 0)) b++;
+        else a--;
+        room--;
+    }
+    *lo = a;
+    *hi = b;
+    L.skip = a;
+    if (a > 0 || b < n) s_more.insert(node->id);
+    else s_more.erase(node->id);
+}
+
 static std::vector<int32_t> s_goto;     /* lists with a ScrollTo to carry out after this pass */
 
 static UIElement^ sync_node(int32_t id, bool *changed, int depth)
@@ -3756,11 +3807,19 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
     if (r.is_box) {
         bool relay = *changed || r.children_rev != node->children_rev;
         std::vector<Kid> kids;
-        for (int32_t i = 0; i < node->nchildren; i++) {
+        int32_t from = 0, to = node->nchildren, made_before = s_stat_created;
+        double rows_began = 0;
+        if (r.vk == PVK_LIST) {
+            list_slice(node, &from, &to);
+            rows_began = perf_now_ms();
+        }
+        for (int32_t i = from; i < to; i++) {
             bool child_changed = false;
             int32_t cid = node->children[i];
             if (cid == id) continue;
+            bool was_there = s_nodes.find(cid) != s_nodes.end();
             UIElement^ cel = sync_node(cid, &child_changed, depth + 1);
+            if (r.vk == PVK_LIST && !was_there && cel) s_rows_made++;
             if (!cel) continue;
             bool dup = false;
             for (size_t k = 0; k < kids.size(); k++)
@@ -3792,6 +3851,15 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
             PERF_ADD(s_t_layout);
         }
         r.children_rev = node->children_rev;
+        /* what a row costs, from the rows this list just had made (a list
+           inside a row counts with it) */
+        if (r.vk == PVK_LIST && s_rows_made > 0 && s_stat_created > made_before) {
+            double each = (perf_now_ms() - rows_began) / s_rows_made;
+            s_row_ms = s_row_ms * 0.7 + each * 0.3;
+            if (s_row_ms < 0.5) s_row_ms = 0.5;
+            if (s_row_ms > 40) s_row_ms = 40;
+            s_rows_made = 0;
+        }
     }
     return r.el;
 }
@@ -3803,6 +3871,7 @@ static void reset_all(void)
     s_sheet_layer = nullptr;
     s_nodes.clear();
     s_by_element.clear();
+    s_more.clear();
     s_lists.clear();
     s_pans.clear();
     s_known_text.clear();
@@ -3846,37 +3915,53 @@ static void focus_node(int32_t id, int tries_left)
 
 /* Begin a pass: every node the tree says was touched, and every node on
    the way from it up to the root, is one the pass has to look at. */
+static void pass_mark(int32_t cur, int32_t root_id)
+{
+    int guard = 0;
+    for (; cur && guard < 300; guard++) {
+        s_stat_steps++;
+        auto it = s_nodes.find(cur);
+        if (it != s_nodes.end()) {
+            if (it->second.visit == s_pass) break;      /* and so is all above it */
+            it->second.visit = s_pass;
+        }
+        if (cur == root_id) break;
+        int32_t up = view_tree_parent_of(cur);
+        /* The way up ends short of the root.  For a subtree that is not
+           shown that is as it should be; but if the element is on a panel,
+           the tree's links do not tell where it belongs, and everything
+           is looked at. */
+        if (!up && it != s_nodes.end() && it->second.parent != nullptr)
+            s_walk_all = true;
+        cur = up;
+    }
+    if (guard >= 300) s_walk_all = true;
+}
+
+static bool node_reachable(int32_t id, int32_t root_id);
+
 static void pass_begin(int32_t root_id)
 {
     if (!++s_pass) { s_pass = 1; s_walk_all = true; }
     if (root_id != s_root_id) s_walk_all = true;
+    s_pass_began = perf_now_ms();
+    s_rows_made = 0;
     int32_t ids[512], n;
     do {
         n = view_tree_take_touched(ids, 512);
         s_stat_touched += n;
-        for (int32_t i = 0; i < n && !s_walk_all; i++) {
-            int32_t cur = ids[i];
-            int guard = 0;
-            for (; cur && guard < 300; guard++) {
-                s_stat_steps++;
-                auto it = s_nodes.find(cur);
-                if (it != s_nodes.end()) {
-                    if (it->second.visit == s_pass) break;      /* and so is all above it */
-                    it->second.visit = s_pass;
-                }
-                if (cur == root_id) break;
-                int32_t up = view_tree_parent_of(cur);
-                /* The way up ends short of the root.  For a subtree that
-                   is not shown that is as it should be; but if the element
-                   is on a panel, the tree's links do not tell where it
-                   belongs, and everything is looked at. */
-                if (!up && it != s_nodes.end() && it->second.parent != nullptr)
-                    s_walk_all = true;
-                cur = up;
-            }
-            if (guard >= 300) s_walk_all = true;
-        }
+        for (int32_t i = 0; i < n && !s_walk_all; i++)
+            pass_mark(ids[i], root_id);
     } while (n == 512);
+    /* the lists that still have rows to make; one that left the tree has not */
+    for (auto it = s_more.begin(); it != s_more.end(); ) {
+        if (!view_tree_get(*it) || s_nodes.find(*it) == s_nodes.end() || !node_reachable(*it, root_id)) {
+            it = s_more.erase(it);
+            continue;
+        }
+        if (!s_walk_all) pass_mark(*it, root_id);
+        ++it;
+    }
 }
 
 static void do_render_inner(void)
@@ -4227,6 +4312,7 @@ extern "C" void azimuth_init(void *root_panel)
     root_listen();
     s_nodes.clear();
     s_by_element.clear();
+    s_more.clear();
     s_known_text.clear();
     s_forced_serial.clear();
     s_root_id = 0;
@@ -4491,6 +4577,16 @@ static void do_render(void)
                 } catch (...) { }
             }
         }
+        /* rows left to make: after the UI thread has done what else it has */
+        if (!s_more.empty() && !s_more_queued && s_root_panel) {
+            s_more_queued = true;
+            s_root_panel->Dispatcher->RunAsync(
+                Windows::UI::Core::CoreDispatcherPriority::Low,
+                ref new Windows::UI::Core::DispatchedHandler([]() {
+                    s_more_queued = false;
+                    do_render();
+                }));
+        }
     } while (s_again);
 
     s_in_render = false;
@@ -4575,6 +4671,7 @@ extern "C" void azimuth_shutdown(void)
     }
     s_nodes.clear();
     s_by_element.clear();
+    s_more.clear();
     s_known_text.clear();
     s_forced_serial.clear();
     s_root_id = 0;
