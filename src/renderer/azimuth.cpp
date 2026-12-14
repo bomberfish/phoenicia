@@ -5318,11 +5318,20 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
             list_slice(node, &from, &to);
             rows_began = perf_now_ms();
         }
+        /* What is in a view the guest has hidden is not made until it
+           shows: Discord keeps whole panes that way (a list of skeleton
+           rows under every loaded screen, 72 nodes of the 264 the first
+           screen has), and making them cost as much as the ones that
+           show.  The pass that un-hides the view looks at it anyway, its
+           props having changed, and makes them then.  Children it has
+           already stay as they are. */
+        bool hidden_here = view_tree_node_bool(node, RK_HIDDEN) != 0;
         for (int32_t i = from; i < to; i++) {
             bool child_changed = false;
             int32_t cid = node->children[i];
             if (cid == id) continue;
             bool was_there = s_nodes.find(cid) != s_nodes.end();
+            if (hidden_here && !was_there) continue;
             UIElement^ cel = sync_node(cid, &child_changed, depth + 1);
             if (r.vk == PVK_LIST && !was_there && cel) s_rows_made++;
             if (!cel) continue;
