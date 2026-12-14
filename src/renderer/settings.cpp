@@ -85,7 +85,7 @@ static void write_flag(String^ key, bool value)
    settings as a whole are read: so it reads its own. */
 extern "C" int phx_setting_voice(void)
 {
-    if (s_voice < 0) InterlockedExchange(&s_voice, read_flag(KEY_VOICE, false) ? 1 : 0);
+    if (s_voice < 0) InterlockedExchange(&s_voice, read_flag(KEY_VOICE, true) ? 1 : 0);
     return s_voice > 0;
 }
 
@@ -416,8 +416,8 @@ static void open_view(void)
     add_toggle(list, "Open links in the browser",
                "Off, tapping a web link copies it, to be pasted into a browser of your choosing: the phone's own, Internet Explorer, no longer opens much of the web. On, links go to the phone's browser.",
                s_links_browser != 0, set_links_browser);
-    add_toggle(list, "Voice (experimental)",
-               "On, Discord's own voice engine is started with the app, for voice channels and calls: the microphone, the speaker, and end-to-end encryption. Calls last while the app is on screen. Off by default, as it is new and may not work at all. Takes effect the next time the app is opened.",
+    add_toggle(list, "Voice",
+               "On, Discord's own voice engine is started with the app, for voice channels and calls: the microphone, the speaker, video, and end-to-end encryption. Calls last while the app is on screen. Off, voice channels cannot be joined and the app starts a little lighter. Takes effect the next time the app is opened.",
                phx_setting_voice() != 0, set_voice);
     add_toggle(list, "Video through OpenGL (untested)",
                "On, video the engine draws itself (screen shares) goes through OpenGL ES, as on Android, translated to Direct3D by ANGLE. Needs ANGLE's libEGL.dll and libGLESv2.dll for Windows Phone 8.1 in the app package; without them, or with this off, screen shares are drawn by the app directly. Untested. Takes effect the next time the app is opened.",
