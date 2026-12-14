@@ -22,6 +22,10 @@ extern "C" {
  */
 void azimuth_init(void *root_panel);
 
+/* Write the screen and the tree behind it to the app's folder now (the
+   camera button).  UI thread. */
+void azimuth_snapshot_now(void);
+
 /*
  * Re-render the XAML tree from the current view_tree state.
  * Call this after view_tree_apply_ops() to sync the XAML UI.

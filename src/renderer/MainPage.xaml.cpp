@@ -36,6 +36,17 @@ void MainPage::OnPageLoaded(Object^ sender, RoutedEventArgs^ e)
                 if (phx_settings_back() || host_back_pressed())
                     args->Handled = true;
             });
+    /* The camera button, pressed half or all the way: a picture of the
+       screen and the tree behind it, for looking into a screen that is
+       wrong (azimuth_snapshot_now). */
+    try {
+        Windows::Phone::UI::Input::HardwareButtons::CameraHalfPressed +=
+            ref new Windows::Foundation::EventHandler<Windows::Phone::UI::Input::CameraEventArgs^>(
+                [](Object^, Windows::Phone::UI::Input::CameraEventArgs^) { azimuth_snapshot_now(); });
+        Windows::Phone::UI::Input::HardwareButtons::CameraPressed +=
+            ref new Windows::Foundation::EventHandler<Windows::Phone::UI::Input::CameraEventArgs^>(
+                [](Object^, Windows::Phone::UI::Input::CameraEventArgs^) { azimuth_snapshot_now(); });
+    } catch (...) { }
     m_initialized = true;
 }
 

@@ -6437,6 +6437,35 @@ static void snapshot(int n)
     });
 }
 
+/* The camera button: the screen as it is and the tree behind it are
+   written out (snap_NN.bmp, tree_NN.txt; 70 to 89, then round again), to
+   show what a screen that looks wrong is made of. */
+extern "C" void azimuth_snapshot_now(void)
+{
+    static int n = 0;
+    static ULONGLONG last = 0;
+    ULONGLONG now = GetTickCount64();
+    if (last && now - last < 1500) return;      /* the half press and the press of one push */
+    last = now;
+    int at = 70 + (n++ % 20);
+    char lb[80];
+    _snprintf(lb, sizeof(lb), "[azimuth] the camera button: snapshot %d", at);
+    host_log(lb);
+    try { snapshot(at); } catch (...) { host_log("[azimuth] snapshot threw"); }
+    /* said a moment later, so that the notice is not in the picture */
+    auto timer = ref new DispatcherTimer();
+    Windows::Foundation::TimeSpan ts;
+    ts.Duration = 9000000;
+    timer->Interval = ts;
+    timer->Tick += ref new Windows::Foundation::EventHandler<Object^>([timer, at](Object^, Object^) {
+        timer->Stop();
+        char msg[64];
+        _snprintf(msg, sizeof(msg), "Snapshot %d saved", at);
+        try { phx_notice(msg); } catch (...) { }
+    });
+    timer->Start();
+}
+
 /* A panel sheet is up: picture it shortly, and again as it changes (at most
    ten a launch, four seconds apart). */
 static void sheet_snap_request(void)
