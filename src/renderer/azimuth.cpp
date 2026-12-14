@@ -346,7 +346,7 @@ static int s_stat_created, s_stat_updated, s_stat_relaid, s_stat_removed;
 static double s_t_lock, s_t_create, s_t_props, s_t_layout, s_t_begin, s_t_sync, s_t_gone;
 static int s_stat_visited, s_stat_touched, s_stat_steps;
 static double perf_now_ms(void);
-/* #define AZIMUTH_PERF 1 */        /* time the parts of each pass, and log them */
+#define AZIMUTH_PERF 1        /* time the parts of each pass, and log them */
 #ifdef AZIMUTH_PERF
 #define PERF_T0()        double perf_t0 = perf_now_ms()
 #define PERF_AGAIN()     (perf_t0 = perf_now_ms())
