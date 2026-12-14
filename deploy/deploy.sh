@@ -71,6 +71,14 @@ if [ "$SKIP_SYNC" -eq 0 ] && [ "$SKIP_BUILD" -eq 0 ]; then
             XAML_DIRTY=1
         fi
     done
+    # the project file: copied when it changes (it needs no XAML clean-up)
+    for f in WPDiscord.vcxproj; do
+        sum=$(md5 -q "$f" 2>/dev/null || md5sum "$f" | cut -d' ' -f1)
+        if [ "$(cat "$LOCAL_OUT/.synced/$f" 2>/dev/null)" != "$sum" ]; then
+            scp -q "$f" "$VM_HOST:C:/phoenicia/$f" && echo "$sum" > "$LOCAL_OUT/.synced/$f"
+            echo "  synced: $f"
+        fi
+    done
 
     # Copy each file over the same-named one under C:\phoenicia\src. This
     # must stay on one line: cmd.exe (the VM's ssh shell) ends the command
