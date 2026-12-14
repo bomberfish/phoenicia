@@ -353,6 +353,31 @@ void host_row_long_press(int32_t list_id, int32_t index)
     fprintf(stderr, "[input] rowLongPress list=%d index=%d\n", (int)list_id, (int)index);
 }
 
+/* A finger came down on a row (Leyline's ja.java: rowPressDown {index,
+   epoch}), and the press is over: lifted, cancelled, or moved past the
+   slop (rowPressRelease {}).  The guest holds a long-pressed row (the
+   server bar's drag mode) until the release; its menu comes after it. */
+void host_row_press_down(int32_t list_id, int32_t index)
+{
+    send_row_event(list_id, 671, index);            /* rowPressDown */
+    fprintf(stderr, "[input] rowPressDown list=%d index=%d\n", (int)list_id, (int)index);
+}
+
+void host_row_press_release(int32_t list_id, const char *why)
+{
+    WireWriter payload;
+    uint8_t *pbuf;
+    size_t plen;
+    ww_init(&payload);
+    ww_object(&payload, 0);
+    pbuf = ww_take(&payload, &plen);
+    if (pbuf) {
+        send_view_event(list_id, 670, pbuf, plen);  /* rowPressRelease */
+        free(pbuf);
+    }
+    fprintf(stderr, "[input] rowPressRelease list=%d (%s)\n", (int)list_id, why);
+}
+
 void host_long_press(int32_t node_id)
 {
     WireWriter payload;
@@ -401,8 +426,9 @@ void host_list_range(int32_t list_id, int32_t start, int32_t end, int scrolling,
         free(pbuf);
     }
     {
+        /* every one at rest or at the end; the rest while scrolling, a few */
         static int s_logged;
-        if (s_logged < 60) {
+        if (s_logged < 60 || !scrolling || at_end) {
             s_logged++;
             fprintf(stderr, "[input] range list=%d %d..%d epoch=%d scrolling=%d atEnd=%d\n",
                     (int)list_id, (int)start, (int)end, (int)epoch, scrolling, at_end);

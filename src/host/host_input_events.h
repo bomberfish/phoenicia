@@ -75,6 +75,8 @@ int host_overlay_dismiss(int32_t node_id);
  * message's context menu is asked for. */
 void host_long_press(int32_t node_id);
 void host_row_long_press(int32_t list_id, int32_t index);
+void host_row_press_down(int32_t list_id, int32_t index);
+void host_row_press_release(int32_t list_id, const char *why);
 
 /* The rows of a list now on screen: Leyline's range {start, end, epoch,
  * scrolling, atEnd, screenStart, screenEnd}; end is one past the last. */
