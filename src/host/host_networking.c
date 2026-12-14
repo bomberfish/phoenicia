@@ -612,8 +612,27 @@ static void start_request(const FrameHdr *hdr, const uint8_t *body, size_t body_
             lb[at] = 0;
             host_log(lb);
             {
-                extern void elf_check_has_names(const char *when);
-                elf_check_has_names("at the search");
+                /* The guest asks for the Files tab with has ["init"],
+                   which the server refuses (ENUM_TYPE_COERCE), and with
+                   it the whole tabs request: every tab shows its error.
+                   The value is "file".  Where "init" comes from is not
+                   known yet: the library's has-name table and its string
+                   read "file" in memory at every search.  Same length,
+                   so it is put right in place. */
+                static const char bad[] = "\"has\":[\"init\"]";
+                size_t blen = sizeof(bad) - 1, k;
+                int fixed = 0;
+                for (k = 0; k + blen <= req.body_len; k++) {
+                    if (req.body[k] == '"' && memcmp(req.body + k, bad, blen) == 0) {
+                        memcpy(req.body + k + 8, "file", 4);   /* after "has":[" */
+                        fixed++;
+                        k += blen - 1;
+                    }
+                }
+                if (fixed) {
+                    snprintf(lb, sizeof(lb), "[net] #%d search: has \"init\" sent as \"file\" (%d)", (int)id, fixed);
+                    host_log(lb);
+                }
             }
         }
         wp_http_send(&req);

@@ -1349,30 +1349,6 @@ uintptr_t elf_module_base(const char *name)
     return 0;
 }
 
-/* The search's "has" names, as they are in memory now.  The search tabs
-   request goes out with "init" where the Files tab's "file" should be,
-   though in the library's table (+0x3AEE404, nine {name, length} pairs)
-   the fourth is +0x20A210, which reads "file" in the file.  The image is
-   writable throughout (RWX), so this says whether the table or the
-   string was changed, and the call after init says by when. */
-void elf_check_has_names(const char *when)
-{
-    uintptr_t base = elf_module_base("libapp.so");
-    const uint32_t *t;
-    const unsigned char *s, *f;
-    char lb[200];
-    if (!base) return;
-    t = (const uint32_t *)(base + 0x3AEE404);
-    s = (const unsigned char *)(uintptr_t)t[6];
-    f = (const unsigned char *)(base + 0x20A210);
-    snprintf(lb, sizeof(lb),
-             "[probe] has names %s: entry 3 -> libapp+0x%x len %u \"%.4s\"; +0x20A210 \"%c%c%c%c\"; entry 0 -> libapp+0x%x",
-             when, (unsigned)(t[6] - base), (unsigned)t[7],
-             (t[6] > base && t[6] < base + 0x3A20370) ? (const char *)s : "?",
-             f[0], f[1], f[2], f[3], (unsigned)(t[0] - base));
-    host_log(lb);
-}
-
 int elf_describe_addr(uintptr_t addr, char *buf, size_t bufsz)
 {
     int i;
@@ -2505,8 +2481,6 @@ elf_soinfo_t *elf_dlopen(const char *path, int flags)
             }
             host_log("[elf] init_array done");
             elf_a2t_log_stats();
-            if (_stricmp(path_basename(si->path), "libapp.so") == 0)
-                elf_check_has_names("after init");
         }
     } else {
         if (si->init_func64) {
