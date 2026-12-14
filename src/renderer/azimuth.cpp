@@ -2655,6 +2655,13 @@ static void list_create(int32_t id, Realized &r)
     L.outer->ManipulationMode = Windows::UI::Xaml::Input::ManipulationModes::TranslateX |
                                 Windows::UI::Xaml::Input::ManipulationModes::System;
     L.sv->VerticalScrollBarVisibility = ScrollBarVisibility::Auto;
+    /* up and down only.  Left to its default, the phone's scroller also
+       pans across: a row wider than the screen (or the bounce past an
+       edge) let a finger's drift move the whole list from side to side
+       as it scrolled. */
+    L.sv->HorizontalScrollMode = ScrollMode::Disabled;
+    L.sv->HorizontalScrollBarVisibility = ScrollBarVisibility::Disabled;
+    L.sv->IsVerticalRailEnabled = true;
     L.first = L.count = L.nrows = 0;
     L.skip = 0;
     L.goto_serial = 0;
@@ -4169,6 +4176,9 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
         sp->ManipulationMode = Windows::UI::Xaml::Input::ManipulationModes::TranslateX |
                                Windows::UI::Xaml::Input::ManipulationModes::System;
         sv->VerticalScrollBarVisibility = ScrollBarVisibility::Auto;
+        sv->HorizontalScrollMode = ScrollMode::Disabled;      /* as a list's: up and down only */
+        sv->HorizontalScrollBarVisibility = ScrollBarVisibility::Disabled;
+        sv->IsVerticalRailEnabled = true;
         r.el = sv;
         r.container = sp;
     } else if (vk == PVK_IMAGE) {
