@@ -6762,6 +6762,19 @@ static void snapshot(int n)
                         fe->Visibility == Windows::UI::Xaml::Visibility::Collapsed ? " collapsed" : "", fe->Opacity);
             }
         }
+        /* where each node's element is on screen (from the root's top left),
+           for what is laid out: "id x,y wxh" */
+        fprintf(f, "\n--- Geometry ---\n");
+        for (auto it = s_nodes.begin(); it != s_nodes.end(); ++it) {
+            auto fe = dynamic_cast<FrameworkElement^>(it->second.el);
+            if (!fe || (fe->ActualWidth <= 0 && fe->ActualHeight <= 0)) continue;
+            Windows::Foundation::Point p(0, 0);
+            try {
+                p = fe->TransformToVisual(s_root_panel)->TransformPoint(Windows::Foundation::Point(0, 0));
+            } catch (...) { continue; }
+            fprintf(f, "%d %.0f,%.0f %.0fx%.0f%s\n", (int)it->first, p.X, p.Y, fe->ActualWidth, fe->ActualHeight,
+                    fe->Visibility == Windows::UI::Xaml::Visibility::Collapsed ? " collapsed" : "");
+        }
         view_tree_unlock();
         fclose(f);
     }
