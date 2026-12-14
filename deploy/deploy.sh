@@ -55,14 +55,32 @@ if [ "$SKIP_SYNC" -eq 0 ] && [ "$SKIP_BUILD" -eq 0 ]; then
 
     # The app's own files at the top of the tree are built too, and are not
     # under src: they were never synced, so changes to them never shipped.
+    # Copied only when changed (build/.synced keeps what was sent last):
+    # touching them makes MSBuild recompile the XAML sources in its first
+    # pass, before the second pass has written the .g.hpp they include, and
+    # the link then fails.  So when one changes, those objects go too, and
+    # are built from scratch in the right order.
+    XAML_DIRTY=0
+    mkdir -p "$LOCAL_OUT/.synced"
     for f in App.xaml App.xaml.cpp App.xaml.h pch.h pch.cpp; do
-        [ -f "$f" ] && scp -q "$f" "$VM_HOST:C:/phoenicia/$f"
+        [ -f "$f" ] || continue
+        sum=$(md5 -q "$f" 2>/dev/null || md5sum "$f" | cut -d' ' -f1)
+        if [ "$(cat "$LOCAL_OUT/.synced/$f" 2>/dev/null)" != "$sum" ]; then
+            scp -q "$f" "$VM_HOST:C:/phoenicia/$f" && echo "$sum" > "$LOCAL_OUT/.synced/$f"
+            echo "  synced: $f"
+            XAML_DIRTY=1
+        fi
     done
 
     # Copy each file over the same-named one under C:\phoenicia\src. This
     # must stay on one line: cmd.exe (the VM's ssh shell) ends the command
     # at the first newline, which silently skipped the whole copy.
-    ssh "$VM_HOST" "powershell -Command \"Get-ChildItem C:\\tmp\\phoenicia_sync -File | Where-Object { @('.c','.cpp','.h','.inc','.xaml') -contains \$_.Extension } | ForEach-Object { \$s=\$_; Get-ChildItem C:\\phoenicia\\src -Recurse -Filter \$s.Name -File | ForEach-Object { if ((Get-FileHash \$s.FullName).Hash -ne (Get-FileHash \$_.FullName).Hash) { Copy-Item \$s.FullName \$_.FullName -Force; Write-Host ('  synced: ' + \$_.FullName) } } }; echo 'Sync complete.'\"" | tr -d '\r'
+    ssh "$VM_HOST" "powershell -Command \"Get-ChildItem C:\\tmp\\phoenicia_sync -File | Where-Object { @('.c','.cpp','.h','.inc','.xaml') -contains \$_.Extension } | ForEach-Object { \$s=\$_; Get-ChildItem C:\\phoenicia\\src -Recurse -Filter \$s.Name -File | ForEach-Object { if ((Get-FileHash \$s.FullName).Hash -ne (Get-FileHash \$_.FullName).Hash) { Copy-Item \$s.FullName \$_.FullName -Force; Write-Host ('  synced: ' + \$_.FullName) } } }; echo 'Sync complete.'\"" | tr -d '\r' | tee "$LOCAL_OUT/.synced/last.txt"
+    grep -q 'synced: .*\.xaml$' "$LOCAL_OUT/.synced/last.txt" && XAML_DIRTY=1
+    if [ "$XAML_DIRTY" -eq 1 ]; then
+        echo "  XAML sources changed: their objects are rebuilt"
+        ssh "$VM_HOST" "cd /d C:\\phoenicia\\ARM\\$CONFIG 2>NUL && del /q App.xaml.obj MainPage.xaml.obj SetupPage.xaml.obj XamlTypeInfo.g.obj XamlTypeInfo.Impl.g.obj pch.obj WPDiscord.pch 2>NUL" >/dev/null || true
+    fi
 fi
 
 # Step 2: Build
