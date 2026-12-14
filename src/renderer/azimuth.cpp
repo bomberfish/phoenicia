@@ -984,61 +984,75 @@ static void res_loaded(const std::string &key, Imaging::WriteableBitmap^ bmp)
     s_res_waiting.erase(it);
 }
 
+/* The file is read, decoded and tinted on a worker: each of those calls
+   goes to the system's image decoder in another process, and made from
+   the UI thread (as the continuations of a task begun there are) they held
+   it up for most of a slow frame.  Only the bitmap itself, which has to be
+   made on the UI thread, is. */
 static void res_load(const std::string &key, const std::string &path, bool has_tint, uint32_t tint)
 {
     using namespace Windows::Storage;
     using namespace Windows::Storage::Streams;
     namespace gi = Windows::Graphics::Imaging;
-    auto dims = std::make_shared<std::pair<unsigned, unsigned>>();
-    concurrency::create_task(StorageFile::GetFileFromPathAsync(to_pstr(path.c_str())))
-    .then([](StorageFile^ f) {
-        return f->OpenAsync(FileAccessMode::Read);
-    }).then([](IRandomAccessStream^ stream) {
-        return gi::BitmapDecoder::CreateAsync(stream);
-    }).then([dims](gi::BitmapDecoder^ dec) {
-        dims->first = dec->PixelWidth;
-        dims->second = dec->PixelHeight;
-        return dec->GetPixelDataAsync(gi::BitmapPixelFormat::Bgra8, gi::BitmapAlphaMode::Premultiplied,
-                                      ref new gi::BitmapTransform(),
-                                      gi::ExifOrientationMode::IgnoreExifOrientation,
-                                      gi::ColorManagementMode::DoNotColorManage);
-    }).then([key, dims, has_tint, tint](concurrency::task<gi::PixelDataProvider^> t) {
-        Imaging::WriteableBitmap^ bmp = nullptr;
+    if (!s_root_panel) return;
+    auto dispatcher = s_root_panel->Dispatcher;
+    Windows::System::Threading::ThreadPool::RunAsync(
+        ref new Windows::System::Threading::WorkItemHandler(
+            [key, path, has_tint, tint, dispatcher](Windows::Foundation::IAsyncAction^) {
+        Platform::Array<unsigned char>^ px = nullptr;
+        unsigned w = 0, h = 0;
         try {
-            auto px = t.get()->DetachPixelData();
-            unsigned w = dims->first, h = dims->second, count = w * h;
-            if (w && h && w <= 2048 && h <= 2048 && px->Length >= count * 4) {
-                bmp = ref new Imaging::WriteableBitmap((int)w, (int)h);
-                uint8_t *dst = buffer_bytes(bmp->PixelBuffer);
-                const uint8_t *src = px->Data;
-                if (!dst) {
-                    bmp = nullptr;
-                } else if (!has_tint) {
-                    memcpy(dst, src, count * 4);
-                } else {
-                    unsigned ta = (tint >> 24) & 0xFF, tr = (tint >> 16) & 0xFF,
-                             tg = (tint >> 8) & 0xFF, tb = tint & 0xFF;
-                    for (unsigned i = 0; i < count; i++) {
-                        unsigned a = src[i * 4 + 3] * ta / 255;     /* premultiplied BGRA */
-                        dst[i * 4 + 0] = (uint8_t)(tb * a / 255);
-                        dst[i * 4 + 1] = (uint8_t)(tg * a / 255);
-                        dst[i * 4 + 2] = (uint8_t)(tr * a / 255);
-                        dst[i * 4 + 3] = (uint8_t)a;
-                    }
+            auto f = concurrency::create_task(StorageFile::GetFileFromPathAsync(to_pstr(path.c_str()))).get();
+            auto stream = concurrency::create_task(f->OpenAsync(FileAccessMode::Read)).get();
+            auto dec = concurrency::create_task(gi::BitmapDecoder::CreateAsync(stream)).get();
+            w = dec->PixelWidth;
+            h = dec->PixelHeight;
+            auto data = concurrency::create_task(dec->GetPixelDataAsync(
+                gi::BitmapPixelFormat::Bgra8, gi::BitmapAlphaMode::Premultiplied,
+                ref new gi::BitmapTransform(),
+                gi::ExifOrientationMode::IgnoreExifOrientation,
+                gi::ColorManagementMode::DoNotColorManage)).get();
+            px = data->DetachPixelData();
+            unsigned count = w * h;
+            if (!w || !h || w > 2048 || h > 2048 || !px || px->Length < count * 4) {
+                px = nullptr;
+            } else if (has_tint) {
+                unsigned ta = (tint >> 24) & 0xFF, tr = (tint >> 16) & 0xFF,
+                         tg = (tint >> 8) & 0xFF, tb = tint & 0xFF;
+                uint8_t *d = px->Data;
+                for (unsigned i = 0; i < count; i++) {
+                    unsigned a = d[i * 4 + 3] * ta / 255;       /* premultiplied BGRA */
+                    d[i * 4 + 0] = (uint8_t)(tb * a / 255);
+                    d[i * 4 + 1] = (uint8_t)(tg * a / 255);
+                    d[i * 4 + 2] = (uint8_t)(tr * a / 255);
+                    d[i * 4 + 3] = (uint8_t)a;
                 }
-                if (bmp) bmp->Invalidate();
             }
         } catch (...) {
-            bmp = nullptr;
+            px = nullptr;
         }
-        if (!bmp) {
-            char lb[200];
-            _snprintf(lb, sizeof(lb), "[azimuth] drawable not loaded: %.150s", key.c_str());
-            lb[sizeof(lb) - 1] = 0;
-            host_log(lb);
-        }
-        try { res_loaded(key, bmp); } catch (...) { }
-    }, concurrency::task_continuation_context::use_current());
+        dispatcher->RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,
+            ref new Windows::UI::Core::DispatchedHandler([key, px, w, h]() {
+                Imaging::WriteableBitmap^ bmp = nullptr;
+                try {
+                    if (px) {
+                        bmp = ref new Imaging::WriteableBitmap((int)w, (int)h);
+                        uint8_t *dst = buffer_bytes(bmp->PixelBuffer);
+                        if (dst) { memcpy(dst, px->Data, w * h * 4); bmp->Invalidate(); }
+                        else bmp = nullptr;
+                    }
+                } catch (...) {
+                    bmp = nullptr;
+                }
+                if (!bmp) {
+                    char lb[200];
+                    _snprintf(lb, sizeof(lb), "[azimuth] drawable not loaded: %.150s", key.c_str());
+                    lb[sizeof(lb) - 1] = 0;
+                    host_log(lb);
+                }
+                try { res_loaded(key, bmp); } catch (...) { }
+            }));
+    }));
 }
 
 /* Drawables the store does not hold.  It holds bitmaps only, and some of
@@ -1356,28 +1370,38 @@ static Imaging::BitmapImage^ web_pic(const std::string &url, int dw, int dh)
     if (dw > 0) bmp->DecodePixelWidth = dw;
     else if (dh > 0) bmp->DecodePixelHeight = dh;
     auto uri = ref new Windows::Foundation::Uri(to_pstr(url.c_str()));
-    if (url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0) {
+    if ((url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0) && s_root_panel) {
         static Windows::Web::Http::HttpClient^ s_http;
         if (!s_http) s_http = ref new Windows::Web::Http::HttpClient();
-        concurrency::create_task(s_http->GetBufferAsync(uri))
-            .then([](Windows::Storage::Streams::IBuffer^ buf) {
-                auto ms = ref new Windows::Storage::Streams::InMemoryRandomAccessStream();
-                return concurrency::create_task(ms->WriteAsync(buf)).then([ms](unsigned int) {
-                    ms->Seek(0);
-                    return ms;
-                });
-            })
-            .then([bmp, uri](concurrency::task<Windows::Storage::Streams::InMemoryRandomAccessStream^> t) {
-                try {
-                    auto ms = t.get();
-                    concurrency::create_task(bmp->SetSourceAsync(ms)).then([](concurrency::task<void> d) {
-                        try { d.get(); } catch (...) { }
-                    });
-                } catch (...) {
-                    /* the fetch failed: let XAML try it its own way */
-                    try { bmp->UriSource = uri; } catch (...) { }
-                }
-            });
+        auto http = s_http;
+        auto dispatcher = s_root_panel->Dispatcher;
+        /* the request and the copy into a stream on a worker; the UI
+           thread only hands the stream to the bitmap */
+        Windows::System::Threading::ThreadPool::RunAsync(
+            ref new Windows::System::Threading::WorkItemHandler(
+                [http, uri, bmp, dispatcher](Windows::Foundation::IAsyncAction^) {
+            Windows::Storage::Streams::InMemoryRandomAccessStream^ ms = nullptr;
+            try {
+                auto buf = concurrency::create_task(http->GetBufferAsync(uri)).get();
+                ms = ref new Windows::Storage::Streams::InMemoryRandomAccessStream();
+                concurrency::create_task(ms->WriteAsync(buf)).get();
+                ms->Seek(0);
+            } catch (...) {
+                ms = nullptr;
+            }
+            dispatcher->RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,
+                ref new Windows::UI::Core::DispatchedHandler([bmp, ms, uri]() {
+                    try {
+                        if (ms) {
+                            concurrency::create_task(bmp->SetSourceAsync(ms)).then([](concurrency::task<void> d) {
+                                try { d.get(); } catch (...) { }
+                            });
+                        } else {
+                            bmp->UriSource = uri;       /* the fetch failed: let XAML try it its own way */
+                        }
+                    } catch (...) { }
+                }));
+        }));
     } else {
         bmp->UriSource = uri;       /* the package's or the app's own files: no broker */
     }
