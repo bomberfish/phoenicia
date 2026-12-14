@@ -107,6 +107,10 @@ Frame^ App::EnsureFrame()
     if (rootFrame == nullptr)
     {
         rootFrame = ref new Frame();
+        /* A frame turnstiles each page in by default, and the first page
+           opens on a copy of the system's launch screen: the logo turned
+           away and swung back in.  Pages are simply there. */
+        rootFrame->ContentTransitions = nullptr;
         Window::Current->Content = rootFrame;
     }
     return rootFrame;
@@ -191,7 +195,25 @@ void App::OnLaunched(LaunchActivatedEventArgs^ e)
 
     write_crash_log(ready ? "OnLaunched: navigate done" : "OnLaunched: navigate done (setup)");
 
-    Window::Current->Activate();
+    if (ready) {
+        /* The system's launch screen has no status bar, and goes at the
+           first frame after Activate: MainPage, which opens on a copy of
+           it, activates the window once its logo is decoded, so that
+           frame is the same picture.  Should the image never say, the
+           window is activated anyway shortly. */
+        try { Windows::UI::ViewManagement::StatusBar::GetForCurrentView()->HideAsync(); } catch (...) { }
+        auto fallback = ref new DispatcherTimer();
+        TimeSpan wait;
+        wait.Duration = 6000000;     /* 600 ms */
+        fallback->Interval = wait;
+        fallback->Tick += ref new EventHandler<Object^>([fallback](Object^, Object^) {
+            fallback->Stop();
+            Window::Current->Activate();
+        });
+        fallback->Start();
+    } else {
+        Window::Current->Activate();
+    }
     write_crash_log("OnLaunched: activated");
 
     if (ready) {
