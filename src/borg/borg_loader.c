@@ -1574,6 +1574,329 @@ static int addr_in_guest_image(uint32_t a)
 }
 #endif
 
+/* ========================================================================
+ * Read-ack probes (diagnostic).
+ *
+ * Discord marks a channel read when its chat list rests at the end.  Here
+ * the guest is told so and never sends the ack, and which of its own checks
+ * says no cannot be read off the binary.  A probe is an undefined Thumb
+ * instruction written over the first half of an instruction of libapp.so:
+ * the handler notes the registers, puts the instruction back, and puts an
+ * undefined instruction on the one after, which restores the probe when it
+ * is reached.  The sites are those of build 359201 (see
+ * notes/leyline-read-ack-gate.md); the bytes there are checked first and
+ * nothing is written if one differs.
+ * ======================================================================== */
+#if defined(_M_ARM)
+#define PHOENICIA_READ_PROBES 1
+#endif
+
+#if defined(PHOENICIA_READ_PROBES)
+#define RP_UDF 0xDE5Au          /* not one of the codes Windows gives a meaning */
+
+enum {
+    RP_RANGE, RP_RANGE_RET, RP_CHAT_CB,
+    RP_TRY, RP_BUSY, RP_STATE, RP_GATE, RP_MODE0, RP_ACK, RP_EXIT,
+    RP_CHECK, RP_F_IN, RP_F_ENTRY, RP_F_E796, RP_F_TOUNREAD, RP_F_HASUNREAD,
+    RP_F_VALUE, RP_F_LAST, RP_F_EARLY1, RP_F_RET,
+    RP_ACT_OK, RP_ACT_STATE, RP_ACT_RES,
+    RP_COUNT
+};
+
+typedef struct {
+    uint32_t va, next;          /* the probed instruction and the one after */
+    uint8_t  b0, b1;            /* the first two bytes expected at va */
+    uint16_t orig, next_orig;
+} rp_site_t;
+
+static rp_site_t s_rp[RP_COUNT] = {
+    /* RP_RANGE        */ { 0x00782652, 0x00782656, 0x81, 0xea },
+    /* RP_RANGE_RET    */ { 0x007A11C0, 0x007A11C4, 0x5f, 0xfa },
+    /* RP_CHAT_CB      */ { 0x0246E04A, 0x0246E04C, 0x04, 0x46 },
+    /* RP_TRY          */ { 0x02443FF8, 0x02443FFC, 0x2d, 0xe9 },
+    /* RP_BUSY         */ { 0x02444086, 0x02444088, 0x00, 0x28 },
+    /* RP_STATE        */ { 0x02444090, 0x02444094, 0x80, 0xf0 },
+    /* RP_GATE         */ { 0x0244445A, 0x0244445E, 0x8a, 0xf8 },
+    /* RP_MODE0        */ { 0x0244417E, 0x02444182, 0x94, 0xf8 },
+    /* RP_ACK          */ { 0x02444174, 0x02444178, 0xcd, 0xf8 },
+    /* RP_EXIT         */ { 0x02444192, 0x02444194, 0x20, 0x46 },
+    /* RP_CHECK        */ { 0x017AF5D2, 0x017AF5D4, 0x83, 0xb0 },
+    /* RP_F_IN         */ { 0x0206FE46, 0x0206FE48, 0x04, 0x46 },
+    /* RP_F_ENTRY      */ { 0x0206FE66, 0x0206FE68, 0x00, 0x28 },
+    /* RP_F_E796       */ { 0x0206FF10, 0x0206FF12, 0x00, 0x28 },
+    /* RP_F_TOUNREAD   */ { 0x0206FF4E, 0x0206FF50, 0x20, 0x46 },
+    /* RP_F_HASUNREAD  */ { 0x0206FF5A, 0x0206FF5E, 0x47, 0xf2 },
+    /* RP_F_VALUE      */ { 0x0206FF6A, 0x0206FF6C, 0x07, 0x46 },
+    /* RP_F_LAST       */ { 0x0206FF98, 0x0206FF9C, 0x08, 0xf1 },
+    /* RP_F_EARLY1     */ { 0x0206FFC8, 0x0206FFCA, 0x01, 0x27 },
+    /* RP_F_RET        */ { 0x0206FFC0, 0x0206FFC2, 0x38, 0x46 },
+    /* RP_ACT_OK       */ { 0x019E509C, 0x019E509E, 0x04, 0x98 },
+    /* RP_ACT_STATE    */ { 0x0328B912, 0x0328B916, 0x9d, 0xf8 },
+    /* RP_ACT_RES      */ { 0x019E50BC, 0x019E50BE, 0x04, 0x46 },
+};
+
+static uint32_t s_rp_base;              /* where libapp.so is, once armed */
+static volatile LONG s_rp_lock;
+static char s_rp_trace[1500];           /* one attempt to ack, entry to exit */
+static int  s_rp_open, s_rp_len;
+static unsigned s_rp_seq, s_rp_emitted, s_rp_same, s_rp_force;
+static uint32_t s_rp_seen[6];           /* hashes of the last traces written */
+static char s_rp_last_cb[200], s_rp_last_range[200];
+static unsigned s_rp_cb_lines, s_rp_range_lines, s_rp_drop_lines;
+
+static int rp_rd(uint32_t a, void *out, unsigned n)
+{
+    MEMORY_BASIC_INFORMATION m;
+    if (a < 0x10000 || !VirtualQuery((void*)(uintptr_t)a, &m, sizeof(m))) return 0;
+    if (m.State != MEM_COMMIT || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return 0;
+    if ((uintptr_t)a + n > (uintptr_t)m.BaseAddress + m.RegionSize) return 0;
+    memcpy(out, (void*)(uintptr_t)a, n);
+    return 1;
+}
+static uint32_t rp_u32(uint32_t a) { uint32_t v = 0xBAD0BAD0u; rp_rd(a, &v, 4); return v; }
+static unsigned rp_u16(uint32_t a) { uint16_t v = 0xBAD0; rp_rd(a, &v, 2); return v; }
+static unsigned rp_u8(uint32_t a)  { uint8_t v = 0xEE; rp_rd(a, &v, 1); return v; }
+
+static void rp_poke(uint32_t va, uint16_t v)
+{
+    uint16_t *p = (uint16_t*)(uintptr_t)(s_rp_base + va);
+    *p = v;
+    FlushInstructionCache(GetCurrentProcess(), p, 2);
+}
+
+static void rp_add(const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+    if (!s_rp_open || s_rp_len > (int)sizeof(s_rp_trace) - 200) return;
+    va_start(ap, fmt);
+    n = _vsnprintf(s_rp_trace + s_rp_len, sizeof(s_rp_trace) - 1 - s_rp_len, fmt, ap);
+    va_end(ap);
+    if (n > 0) s_rp_len += n;
+    s_rp_trace[s_rp_len] = 0;
+}
+
+/* Write the attempt, unless one just like it was written a moment ago: the
+   guest tries on every range, and only a change says anything. */
+static void rp_emit(void)
+{
+    char lb[400];
+    uint32_t h = 2166136261u;
+    int i, off;
+    s_rp_open = 0;
+    for (i = 0; i < s_rp_len; i++) h = (h ^ (uint8_t)s_rp_trace[i]) * 16777619u;
+    if (!s_rp_force) {
+        for (i = 0; i < 6; i++)
+            if (s_rp_seen[i] == h) { s_rp_same++; return; }
+    } else {
+        s_rp_force--;
+    }
+    if (s_rp_emitted >= 700) return;
+    s_rp_seen[s_rp_emitted++ % 6] = h;
+    for (off = 0; off < s_rp_len; off += 330) {
+        _snprintf(lb, sizeof(lb), "[rp] try #%u%s (%u like earlier ones not shown)%s %.330s",
+                  s_rp_seq, off ? " cont." : "", s_rp_same, off ? "" : ":", s_rp_trace + off);
+        lb[sizeof(lb) - 1] = 0;
+        host_log(lb);
+    }
+    s_rp_same = 0;
+}
+
+static void rp_note(int id, CONTEXT *c)
+{
+    uint32_t base = s_rp_base;
+    char lb[400];
+
+    switch (id) {
+    case RP_RANGE: {
+        /* on_range, at the epoch compare */
+        unsigned at_end = rp_u8(c->Sp + 0x34);
+        int differs = c->R0 != c->R11 || c->R1 != c->R10;
+        if (c->R8 != 0 && !differs) break;      /* still scrolling: of no interest */
+        _snprintf(lb, sizeof(lb), "[rp] range list=%08x start=%d end=%d scrolling=%u atEnd=%u epoch list=%x:%x event=%x:%x%s",
+                  (unsigned)c->R4 - 0x10, (int)c->R5, (int)c->R6, (unsigned)c->R8, at_end,
+                  (unsigned)c->R1, (unsigned)c->R0, (unsigned)c->R10, (unsigned)c->R11,
+                  differs ? " EPOCH DIFFERS" : "");
+        lb[sizeof(lb) - 1] = 0;
+        if (strcmp(lb, s_rp_last_range) != 0 && s_rp_range_lines < 500) {
+            s_rp_range_lines++;
+            strcpy(s_rp_last_range, lb);
+            host_log(lb);
+            if (at_end == 1) s_rp_force = 3;    /* show what the guest does with it */
+        }
+        break;
+    }
+    case RP_RANGE_RET:
+        if ((c->R0 & 0xFF) == 2 && s_rp_drop_lines < 60) {
+            s_rp_drop_lines++;
+            _snprintf(lb, sizeof(lb), "[rp] range DROPPED by the list %08x", (unsigned)c->R7);
+            host_log(lb);
+        }
+        break;
+    case RP_CHAT_CB: {
+        /* the chat's range callback: R0 the chat, R1 its second argument */
+        uint32_t list = rp_u32(c->R0 + 0x3F14);
+        unsigned pend = rp_u32(list + 0x288), at_end = rp_u8(list + 0x3FA);
+        int calls = rp_u32(list + 8) < 0x7FFFFFFFu &&
+                    (pend != 0xFFFFFFFFu ? c->R1 != 0 : at_end == 1 || (at_end == 2 && c->R1 != 0));
+        _snprintf(lb, sizeof(lb), "[rp] chat range callback: chat=%08x list=%08x arg=%u list+8=%x pending-scroll=%x atEnd=%u -> %s",
+                  (unsigned)c->R0, (unsigned)list, (unsigned)c->R1, (unsigned)rp_u32(list + 8),
+                  pend, at_end, calls ? "tries to ack" : "does not try");
+        lb[sizeof(lb) - 1] = 0;
+        if (strcmp(lb, s_rp_last_cb) != 0 && s_rp_cb_lines < 400) {
+            s_rp_cb_lines++;
+            strcpy(s_rp_last_cb, lb);
+            host_log(lb);
+        }
+        break;
+    }
+    case RP_TRY: {
+        uint32_t self = c->R0, lr = (c->Lr & ~1u) - base;
+        if (s_rp_open) { rp_add(" | NO EXIT SEEN"); rp_emit(); }
+        s_rp_open = 1;
+        s_rp_len = 0;
+        s_rp_seq++;
+        rp_add("chat=%08x from=%s%x mode=%u state=%x:%x load=%u e0=%u last-caught=%u hold602=%u chat-atEnd=%u chan=..%06u",
+               (unsigned)self, lr == 0x246E0A0 ? "range+" : "+", (unsigned)lr, rp_u8(c->Sp + 8),
+               (unsigned)rp_u32(self + 0x1C04), (unsigned)rp_u32(self + 0x1C00),
+               rp_u8(self + 0x401A), rp_u8(self + 0x30E0), rp_u8(self + 0x4014),
+               rp_u8(self + 0x602), rp_u8(self + 0x4013), (unsigned)(rp_u32(self + 0x3630) % 1000000u));
+        break;
+    }
+    case RP_BUSY:
+        rp_add(" | busy=%u", (unsigned)c->R0);
+        break;
+    case RP_STATE:
+        rp_add(" state=%x:%x", (unsigned)c->R1, (unsigned)c->R0);
+        break;
+    case RP_GATE: {
+        uint32_t ret = (rp_u32(c->Sp + 0x7C) & ~1u) - base;
+        uint32_t list = rp_u32(c->R9 + 0xE34);
+        rp_add(" | gate(from +%x%s): caught-up=%u at-bottom=%u loaded=%u; list=%08x pending-scroll=%x atEnd=%u own-at-end=%u f2=%u rows=%u load=%u e0=%u",
+               (unsigned)ret, ret == 0x24440C8 ? ", the ack's" : "",
+               (unsigned)(c->R0 & 0xFF), (unsigned)(c->R1 & 0xFF), (unsigned)(c->R6 & 0xFF),
+               (unsigned)list, (unsigned)rp_u32(list + 0x288), rp_u8(list + 0x3FA),
+               rp_u8(list + 0x3ED), rp_u8(list + 0x3F2), (unsigned)rp_u32(list + 0x3C8),
+               rp_u8(c->R9 + 0x401A - 0x30E0), rp_u8(c->R9));
+        break;
+    }
+    case RP_MODE0:
+        rp_add(" | mode 0: hold602=%u", rp_u8(c->R4 + 0x602));
+        break;
+    case RP_ACK:
+        rp_add(" | ACK CALLED");
+        break;
+    case RP_EXIT:
+        if (s_rp_open) { rp_add(" | exit=%u", (unsigned)c->R6); rp_emit(); }
+        break;
+    case RP_CHECK: {
+        uint32_t a5 = c->R2;
+        rp_add(" | check(from +%x): flags=%u,%u,%u,%u,%u,%u",
+               (unsigned)((c->Lr & ~1u) - base), rp_u8(a5), rp_u8(a5 + 1), rp_u8(a5 + 2),
+               rp_u8(a5 + 3), rp_u8(a5 + 4), rp_u8(a5 + 5));
+        break;
+    }
+    case RP_F_IN:
+        rp_add(" | unread-check: queue=%x:%x table=%u",
+               (unsigned)rp_u32(c->R0 + 0x3B5C), (unsigned)rp_u32(c->R0 + 0x3B58),
+               (unsigned)rp_u32(c->R0 + 0x714C));
+        break;
+    case RP_F_ENTRY:
+        rp_add(" channel-known=%u", c->R0 != 0);
+        break;
+    case RP_F_E796:
+        rp_add(" e796=%u type=%u", (unsigned)c->R0, rp_u16(c->R10 + 0x98));
+        break;
+    case RP_F_TOUNREAD:  rp_add(" asks-has-unread"); break;
+    case RP_F_HASUNREAD: rp_add(" has-unread"); break;
+    case RP_F_VALUE:     rp_add(" value=%u", (unsigned)c->R0); break;
+    case RP_F_LAST:      rp_add(" last-checks"); break;
+    case RP_F_EARLY1:    rp_add(" early-yes"); break;
+    case RP_F_RET:       rp_add(" -> %u", (unsigned)c->R7); break;
+    /* the "is the app active" question the gate asks its services */
+    case RP_ACT_OK:
+        rp_add(" | active?: app-reachable=%u", (unsigned)(rp_u32(c->Sp + 0x10) & 1));
+        break;
+    case RP_ACT_STATE:
+        rp_add(" app-state=%x:%x flag20=%u flag21=%u", (unsigned)rp_u32(c->Sp + 4),
+               (unsigned)rp_u32(c->Sp), rp_u8(c->Sp + 0x20), rp_u8(c->Sp + 0x21));
+        break;
+    case RP_ACT_RES:
+        rp_add(" answer=%u (0 is active)", (unsigned)(c->R0 & 0xFF));
+        break;
+    }
+}
+
+/* An exception at a probe, or at the instruction after one: 1 if it was
+   ours and the thread can go on where it was. */
+static int rp_hit(CONTEXT *c)
+{
+    uint32_t va;
+    int i, ours = 0;
+
+    if (!s_rp_base || !(c->Cpsr & 0x20)) return 0;
+    va = (c->Pc & ~1u) - s_rp_base;
+    if (va < 0x00700000u || va > 0x03300000u) return 0;
+
+    while (InterlockedExchange(&s_rp_lock, 1)) Sleep(0);
+    for (i = 0; i < RP_COUNT; i++) {
+        rp_site_t *s = &s_rp[i];
+        if (va == s->va) {
+            ours = 1;
+            /* another thread may have put the instruction back already */
+            if (*(uint16_t*)(uintptr_t)(s_rp_base + va) == RP_UDF) {
+                rp_note(i, c);
+                rp_poke(s->va, s->orig);
+                rp_poke(s->next, RP_UDF);
+            }
+            break;
+        }
+        if (va == s->next) {
+            ours = 1;
+            if (*(uint16_t*)(uintptr_t)(s_rp_base + va) == RP_UDF) {
+                rp_poke(s->next, s->next_orig);
+                rp_poke(s->va, RP_UDF);
+            }
+            break;
+        }
+    }
+    InterlockedExchange(&s_rp_lock, 0);
+    return ours;
+}
+
+static void rp_arm(elf_soinfo_t *si)
+{
+    uint32_t base = (uint32_t)(uintptr_t)si->base;
+    MEMORY_BASIC_INFORMATION mbi;
+    char lb[200];
+    int i;
+
+    if (si->is_64bit || _stricmp(path_basename(si->path), "libapp.so") != 0) return;
+    if (si->size < 0x03300000u) return;
+    if (!VirtualQuery(si->base, &mbi, sizeof(mbi)) || mbi.Protect != PAGE_EXECUTE_READWRITE) {
+        host_log("[rp] the image is not writable: no read-ack probes");
+        return;
+    }
+    for (i = 0; i < RP_COUNT; i++) {
+        const uint8_t *p = (const uint8_t*)(uintptr_t)(base + s_rp[i].va);
+        if (p[0] != s_rp[i].b0 || p[1] != s_rp[i].b1) {
+            snprintf(lb, sizeof(lb), "[rp] site %d at +%x holds %02x %02x, not %02x %02x: another build, no read-ack probes",
+                     i, (unsigned)s_rp[i].va, p[0], p[1], s_rp[i].b0, s_rp[i].b1);
+            host_log(lb);
+            return;
+        }
+    }
+    s_rp_base = base;
+    for (i = 0; i < RP_COUNT; i++) {
+        s_rp[i].orig = *(const uint16_t*)(uintptr_t)(base + s_rp[i].va);
+        s_rp[i].next_orig = *(const uint16_t*)(uintptr_t)(base + s_rp[i].next);
+        rp_poke(s_rp[i].va, RP_UDF);
+    }
+    snprintf(lb, sizeof(lb), "[rp] %d read-ack probes set in libapp.so at %08x", RP_COUNT, (unsigned)base);
+    host_log(lb);
+}
+#endif /* PHOENICIA_READ_PROBES */
+
 #if defined(_M_ARM)
 static LONG CALLBACK elf_vectored_handler(EXCEPTION_POINTERS *ep)
 {
@@ -1584,6 +1907,11 @@ static LONG CALLBACK elf_vectored_handler(EXCEPTION_POINTERS *ep)
     uint32_t *sp;
     int i, found;
     MEMORY_BASIC_INFORMATION mbi;
+
+#if defined(PHOENICIA_READ_PROBES)
+    if (code == 0xC000001D && rp_hit(c))
+        return EXCEPTION_CONTINUE_EXECUTION;
+#endif
 
     /* An interrupt or page fault taken while guest code was in ARM state:
        continue in a Thumb-2 copy of the interrupted instruction. */
@@ -2216,6 +2544,9 @@ elf_soinfo_t *elf_dlopen(const char *path, int flags)
     /* Call init functions */
     host_log("[elf] calling init functions");
     install_crash_handler();
+#if defined(PHOENICIA_READ_PROBES)
+    rp_arm(si);
+#endif
     if (!si->is_64bit) {
         int mode = exec_probe();
 #ifdef PHOENICIA_ARM_PROBE
