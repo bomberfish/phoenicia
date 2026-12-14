@@ -4077,13 +4077,16 @@ static std::vector<std::pair<int32_t, int32_t> > s_appeared;
 
 /* ---- Slides ----
  * A slide is the engine moving something big -- a panel, a page -- a frame
- * at a time: Discord's panels following the finger, then settling.  The
- * engine writes a translation, the element's RenderTransform takes it, and
- * XAML composes the frame.  What that costs is measured per slide (frames,
- * the worst, where the UI thread was), and every other slide the moved
- * elements are cached as bitmaps for as long as it lasts, to compare: a
- * cached element is one texture to the compositor, moved without its
- * hundreds of children being drawn again. */
+ * at a time: Discord's panels following the finger.  The engine writes a
+ * translation, the element's RenderTransform takes it, and XAML composes
+ * the frame.  What that costs is measured per slide (frames, the worst,
+ * where the UI thread was).
+ *
+ * While it lasts the moved view is cached as a bitmap, and so are the big
+ * views beside it, the ones it slides over: a cached element is one
+ * texture to the compositor.  Measured on the Lumia 1020 with every other
+ * slide cached: 21 to 31 ms a frame and the UI thread a third busy, against
+ * 20 to 108 ms and two thirds to four fifths without. */
 static volatile LONG s_slide_on;
 static int s_slide_n;
 static bool s_slide_cache;
@@ -4093,6 +4096,7 @@ static int s_slide_frames, s_slide_late33, s_slide_late50;
 extern "C" { extern volatile long g_motion_steps; }
 static long s_slide_steps0, s_slide_steps;
 static std::vector<int32_t> s_slide_nodes;
+static std::vector<UIElement^> s_slide_cached;          /* what this slide put a bitmap cache on */
 static std::map<int32_t, char> s_slide_kind;            /* 1 big, 2 not */
 static std::map<unsigned long long, std::pair<int, int32_t> > s_slide_writes;   /* (kind, channels) -> times, a node */
 static DispatcherTimer^ s_slide_timer;
@@ -4100,15 +4104,14 @@ static DispatcherTimer^ s_slide_timer;
 static void slide_end(void)
 {
     char lb[400];
-    for (size_t i = 0; i < s_slide_nodes.size(); i++) {
-        auto it = s_nodes.find(s_slide_nodes[i]);
-        if (it != s_nodes.end() && s_slide_cache) {
-            try { it->second.el->CacheMode = nullptr; } catch (...) { }
-        }
+    for (size_t i = 0; i < s_slide_cached.size(); i++) {
+        try { s_slide_cached[i]->CacheMode = nullptr; } catch (...) { }
     }
+    int ncached = (int)s_slide_cached.size();
+    s_slide_cached.clear();
     double ms = s_slide_wrote - s_slide_began;
-    _snprintf(lb, sizeof(lb), "[slide] #%d %s: %.0f ms, %ld engine steps, %d frames (%.1f ms each), worst %.0f ms, over 33 ms: %d, over 50 ms: %d, ui cpu %.0f ms | writes:",
-              s_slide_n, s_slide_cache ? "CACHED" : "plain", ms, s_slide_steps - s_slide_steps0, s_slide_frames,
+    _snprintf(lb, sizeof(lb), "[slide] #%d (%d cached): %.0f ms, %ld engine steps, %d frames (%.1f ms each), worst %.0f ms, over 33 ms: %d, over 50 ms: %d, ui cpu %.0f ms | writes:",
+              s_slide_n, ncached, ms, s_slide_steps - s_slide_steps0, s_slide_frames,
               s_slide_frames ? ms / s_slide_frames : 0.0, s_slide_worst, s_slide_late33, s_slide_late50,
               s_slide_cpu - s_slide_cpu0);
     lb[sizeof(lb) - 1] = 0;
@@ -4153,7 +4156,7 @@ static void slide_touch(int32_t id, Realized &r, FrameworkElement^ fe, uint32_t 
     if (k != 1) return;
     if (!s_slide_on) {
         s_slide_n++;
-        s_slide_cache = (s_slide_n & 1) == 0;
+        s_slide_cache = true;
         s_slide_began = perf_now_ms();
         s_slide_cpu0 = perf_cpu_ms();
         s_slide_steps0 = g_motion_steps;
@@ -4180,12 +4183,30 @@ static void slide_touch(int32_t id, Realized &r, FrameworkElement^ fe, uint32_t 
     if (std::find(s_slide_nodes.begin(), s_slide_nodes.end(), id) == s_slide_nodes.end()) {
         char lb[200];
         s_slide_nodes.push_back(id);
-        if (s_slide_cache) {
-            try { r.el->CacheMode = ref new BitmapCache(); } catch (...) { }
-        }
-        _snprintf(lb, sizeof(lb), "[slide] #%d %s moves node %d: kind %u, %.0fx%.0f, channels %x, %s",
-                  s_slide_n, s_slide_cache ? "CACHED" : "plain", (int)id, (unsigned)r.vk,
-                  fe->ActualWidth, fe->ActualHeight, (unsigned)has, r.flat ? "a panel alone" : "in a border");
+        int beside = 0;
+        try {
+            if (r.el->CacheMode == nullptr) {
+                r.el->CacheMode = ref new BitmapCache();
+                s_slide_cached.push_back(r.el);
+            }
+            /* the big views beside it: what it slides over, or what slides with it */
+            if (r.parent) {
+                double W = s_root_panel->ActualWidth, H = s_root_panel->ActualHeight;
+                for (unsigned i = 0; i < r.parent->Children->Size; i++) {
+                    auto sib = r.parent->Children->GetAt(i);
+                    auto sf = dynamic_cast<FrameworkElement^>(sib);
+                    if (!sf || sib == r.el || sib->CacheMode != nullptr) continue;
+                    if (sf->Visibility != Windows::UI::Xaml::Visibility::Visible) continue;
+                    if (sf->ActualWidth * sf->ActualHeight < 0.3 * W * H) continue;
+                    sib->CacheMode = ref new BitmapCache();
+                    s_slide_cached.push_back(sib);
+                    beside++;
+                }
+            }
+        } catch (...) { }
+        _snprintf(lb, sizeof(lb), "[slide] #%d moves node %d: kind %u, %.0fx%.0f, channels %x, %s, %d beside it cached",
+                  s_slide_n, (int)id, (unsigned)r.vk,
+                  fe->ActualWidth, fe->ActualHeight, (unsigned)has, r.flat ? "a panel alone" : "in a border", beside);
         lb[sizeof(lb) - 1] = 0;
         host_log(lb);
     }
