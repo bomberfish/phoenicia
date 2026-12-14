@@ -358,6 +358,7 @@ static double perf_now_ms(void);
 #endif
 
 extern "C" void host_log(const char *msg);
+extern "C" void phx_show_window(const char *why);     /* App.xaml.cpp */
 
 static bool is_layer_kind(viewkind_t vk)
 {
@@ -5306,6 +5307,8 @@ static void do_render(void)
                 if (lp) lp->Visibility = Windows::UI::Xaml::Visibility::Collapsed;
                 try { Windows::UI::ViewManagement::StatusBar::GetForCurrentView()->ShowAsync(); } catch (...) { }
                 host_log(lp ? "[azimuth] loading panel hidden" : "[azimuth] loading panel NOT FOUND");
+                /* the system's launch screen gives way straight to this (App.xaml.cpp) */
+                phx_show_window("first screen drawn");
             }
             if (s_renders < 4 && have_tree) {
                 /* once layout has certainly run, report what actually got a size */

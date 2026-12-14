@@ -39,17 +39,6 @@ void MainPage::OnPageLoaded(Object^ sender, RoutedEventArgs^ e)
     m_initialized = true;
 }
 
-/* Our launch screen can be shown: the system's goes (App.xaml.cpp). */
-void MainPage::OnSplashReady(Object^ sender, RoutedEventArgs^ e)
-{
-    Window::Current->Activate();
-}
-
-void MainPage::OnSplashFailed(Object^ sender, ExceptionRoutedEventArgs^ e)
-{
-    Window::Current->Activate();
-}
-
 void MainPage::HideLoadingPanel()
 {
     if (LoadingPanel->Visibility == Windows::UI::Xaml::Visibility::Visible)

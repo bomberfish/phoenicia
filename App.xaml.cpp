@@ -23,6 +23,25 @@ extern "C" void wp_haptics_stop(void);
 extern "C" void wp_voip_probe(void);
 extern "C" void wp_h264_probe(void);
 
+/* The window is shown once, when Discord's first screen is drawn
+   (azimuth.cpp) or, failing that, a few seconds after launch.  Until then
+   the system's own launch screen stays up: the system swings the app's
+   window in over it when the window is activated, so this way it swings
+   straight into Discord rather than into a copy of the launch screen. */
+static ULONGLONG s_launched_at;
+static bool s_window_shown;
+
+extern "C" void phx_show_window(const char *why)
+{
+    if (s_window_shown) return;
+    s_window_shown = true;
+    Window::Current->Activate();
+    char lb[160];
+    _snprintf_s(lb, sizeof(lb), _TRUNCATE, "[app] window shown %u ms after launch (%s)",
+                (unsigned)(GetTickCount64() - s_launched_at), why);
+    host_log(lb);
+}
+
 static void write_crash_log(const char *msg)
 {
     auto folder = Windows::Storage::ApplicationData::Current->LocalFolder;
@@ -196,19 +215,19 @@ void App::OnLaunched(LaunchActivatedEventArgs^ e)
     write_crash_log(ready ? "OnLaunched: navigate done" : "OnLaunched: navigate done (setup)");
 
     if (ready) {
-        /* The system's launch screen has no status bar, and goes at the
-           first frame after Activate: MainPage, which opens on a copy of
-           it, activates the window once its logo is decoded, so that
-           frame is the same picture.  Should the image never say, the
-           window is activated anyway shortly. */
+        /* shown when Discord's first screen is drawn (phx_show_window), or
+           after 5 s at the latest, well inside the time the system gives an
+           app to show its window; MainPage's copy of the launch screen is
+           what shows then */
         try { Windows::UI::ViewManagement::StatusBar::GetForCurrentView()->HideAsync(); } catch (...) { }
+        s_launched_at = GetTickCount64();
         auto fallback = ref new DispatcherTimer();
         TimeSpan wait;
-        wait.Duration = 6000000;     /* 600 ms */
+        wait.Duration = 50000000;    /* 5 s */
         fallback->Interval = wait;
         fallback->Tick += ref new EventHandler<Object^>([fallback](Object^, Object^) {
             fallback->Stop();
-            Window::Current->Activate();
+            phx_show_window("Discord had drawn nothing yet");
         });
         fallback->Start();
     } else {

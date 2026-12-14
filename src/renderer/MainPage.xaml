@@ -22,8 +22,7 @@
              logo simply stays until Discord is there. -->
         <Grid x:Name="LoadingPanel" Background="#FF5865F2">
             <Image Source="ms-appx:///Assets/SplashScreen.png" Stretch="UniformToFill"
-                   HorizontalAlignment="Center" VerticalAlignment="Center"
-                   ImageOpened="OnSplashReady" ImageFailed="OnSplashFailed" />
+                   HorizontalAlignment="Center" VerticalAlignment="Center" />
         </Grid>
     </Grid>
 </Page>
