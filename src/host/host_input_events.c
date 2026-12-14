@@ -559,7 +559,7 @@ static void back_walk(int32_t id, int depth, BackTarget *t)
     int32_t i;
     if (!n || depth > 200)
         return;
-    if (strcmp(n->kind, "sheet") == 0 || strcmp(n->kind, "modal") == 0)
+    if (strcmp(n->kind, "sheet") == 0 || strcmp(n->kind, "modal") == 0 || strcmp(n->kind, "popover") == 0)
         t->overlay = id;
     if (strcmp(n->kind, "navigator") == 0) {
         int32_t idx = node_index(n);

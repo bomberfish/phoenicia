@@ -381,7 +381,8 @@ static bool is_layer_kind(viewkind_t vk)
    rules (az_layout.h): rows and columns, z-stacks, wrapping rows. */
 static bool is_az_kind(viewkind_t vk)
 {
-    return vk == PVK_VIEW || vk == PVK_MODAL || vk == PVK_BANNER || vk == PVK_STACK || vk == PVK_FLOW;
+    return vk == PVK_VIEW || vk == PVK_MODAL || vk == PVK_BANNER || vk == PVK_STACK || vk == PVK_FLOW ||
+           vk == PVK_POPOVER;       /* what is in a popover is stacked in it */
 }
 
 static bool is_scroll_kind(viewkind_t vk)
@@ -4222,7 +4223,7 @@ static void layout_az(const ViewNode *node, Realized &r, const std::vector<Kid> 
     place_children(node->id, r, kids);
 
     Phoenicia::AzPanel^ p = r.az;
-    p->mode = r.vk == PVK_STACK ? 0 : r.vk == PVK_FLOW ? 2 : 1;
+    p->mode = (r.vk == PVK_STACK || r.vk == PVK_POPOVER) ? 0 : r.vk == PVK_FLOW ? 2 : 1;
     p->row = r.vk == PVK_FLOW || flow_is_horizontal(node);
     p->align = prop_is(node, RK_ALIGN, "center") ? 1 : prop_is(node, RK_ALIGN, "end") ? 2 :
                prop_is(node, RK_ALIGN, "stretch") ? 3 : 0;
@@ -4553,6 +4554,10 @@ struct SheetHost {
     uint32_t pass;          /* the pass it was last met in */
     bool     panel;         /* it is a panel (the voice panel) */
     bool     banner;        /* a banner (a toast): over everything at the top, taps go past it */
+    bool     popover;       /* a popover (a menu): beside the view it is a child of */
+    int      pop_place;     /* 0 right, 1 left, 2 bottom, 3 top, 4 auto */
+    int      pop_align;     /* 0 auto, 1 start, 2 end, 3 centre */
+    double   pop_offset, pop_inset, pop_ai[4];
     std::string msg;        /* banner: what it says, so a new message shows again */
     Windows::UI::Xaml::DispatcherTimer^ timer;  /* banner: when it goes */
 };
@@ -4561,6 +4566,144 @@ static Grid^ s_sheet_layer = nullptr;
 static void sheet_snap_request(void);
 
 /* The sheet's element goes into its host rather than into its parent. */
+/* ---- Popovers ----
+ * A popover (a server's long-press menu) is a child of the view it is
+ * about, its anchor, and is shown over everything beside it (Leyline's
+ * overlays/o1): to the right or left of the anchor, or under or over it,
+ * "offset" away; along the other axis its start or its end is the
+ * anchor's ("auto": the start if it fits that way); and it stays
+ * "edgeInset" inside the screen's edges.  anchorInset takes that much off
+ * the anchor's box first.  Its scrim, if it has a colour, dims the rest,
+ * and a tap on it dismisses the popover. */
+#define RK_SCRIM          432
+#define RK_PLACEMENT      357
+#define RK_OFFSET         317
+#define RK_EDGE_INSET     172
+#define RK_ANCHOR_INSET   941
+
+static int32_t s_pop_check;         /* the popover to look at again shortly */
+static Windows::UI::Xaml::DispatcherTimer^ s_pop_timer;
+
+static void popover_position(int32_t id)
+{
+    auto it = s_sheets.find(id);
+    auto n = s_nodes.find(id);
+    if (it == s_sheets.end() || n == s_nodes.end() || !s_root_panel) return;
+    SheetHost &H = it->second;
+    if (!H.popover) return;
+    auto fe = dynamic_cast<FrameworkElement^>(n->second.el);
+    if (!fe) return;
+    double W = s_root_panel->ActualWidth, Hh = s_root_panel->ActualHeight;
+    if (!(W > 0) || !(Hh > 0)) return;
+    double inset = H.pop_inset, off = H.pop_offset;
+    double al = W / 2, at = Hh / 2, ar = W / 2, ab = Hh / 2;       /* the anchor, if it cannot be found */
+    auto an = s_nodes.find(H.parent_id);
+    auto afe = an != s_nodes.end() ? dynamic_cast<FrameworkElement^>(an->second.el) : nullptr;
+    if (afe && afe->ActualWidth > 0 && afe->ActualHeight > 0) {
+        try {
+            auto b = afe->TransformToVisual(s_root_panel)->TransformBounds(
+                Windows::Foundation::Rect(0, 0, (float)afe->ActualWidth, (float)afe->ActualHeight));
+            al = b.X + H.pop_ai[0];
+            at = b.Y + H.pop_ai[1];
+            ar = b.X + b.Width - H.pop_ai[2];
+            ab = b.Y + b.Height - H.pop_ai[3];
+        } catch (...) { }
+    }
+    bool side = H.pop_place == 0 || H.pop_place == 1;
+    double maxw = !side ? W - 2 * inset : H.pop_place == 0 ? W - inset - (ar + off) : (al - off) - inset;
+    if (maxw < 120) maxw = W - 2 * inset;
+    double maxh = Hh - 2 * inset;
+    if (maxw > 0 && fe->MaxWidth != maxw) fe->MaxWidth = maxw;
+    if (maxh > 0 && fe->MaxHeight != maxh) fe->MaxHeight = maxh;
+    double w = fe->ActualWidth, h = fe->ActualHeight;
+    if (!(w > 0) || !(h > 0)) {
+        try {
+            fe->Margin = Thickness(0);
+            fe->Measure(Windows::Foundation::Size((float)maxw, (float)maxh));
+            w = fe->DesiredSize.Width;
+            h = fe->DesiredSize.Height;
+        } catch (...) { }
+    }
+    double x, y;
+    if (side) {
+        x = H.pop_place == 0 ? ar + off : al - off - w;
+        int align = H.pop_align ? H.pop_align : (at + h <= Hh - inset ? 1 : 2);
+        y = align == 1 ? at : align == 2 ? ab - h : at + ((ab - at) - h) / 2;
+    } else {
+        bool below = H.pop_place == 2 ||
+                     (H.pop_place == 4 && (ab + off + h <= Hh - inset || Hh - ab >= at));
+        y = below ? ab + off : at - off - h;
+        int align = H.pop_align ? H.pop_align : (al + w <= W - inset ? 1 : 2);
+        x = align == 1 ? al : align == 2 ? ar - w : al + ((ar - al) - w) / 2;
+    }
+    double xmax = W - inset - w, ymax = Hh - inset - h;
+    if (x > xmax) x = xmax;
+    if (x < inset) x = inset;
+    if (y > ymax) y = ymax;
+    if (y < inset) y = inset;
+    fe->HorizontalAlignment = HorizontalAlignment::Left;
+    fe->VerticalAlignment = VerticalAlignment::Top;
+    Thickness m = fe->Margin;
+    if (fabs(m.Left - x) > 0.5 || fabs(m.Top - y) > 0.5 || m.Right != 0 || m.Bottom != 0)
+        fe->Margin = Thickness(x, y, 0, 0);
+}
+
+static void popover_place(int32_t id, SheetHost &H, const ViewNode *node, Realized &r)
+{
+    H.popover = true;
+    auto scrim = prop_brush(node, RK_SCRIM);
+    H.scrim->Fill = scrim ? scrim : brush_argb(0x00000000);     /* clear, and still takes the tap */
+    const char *pl = view_tree_node_str(node, RK_PLACEMENT);
+    H.pop_place = !pl ? 4 : !strcmp(pl, "right") ? 0 : !strcmp(pl, "left") ? 1 :
+                  !strcmp(pl, "bottom") ? 2 : !strcmp(pl, "top") ? 3 : 4;
+    const char *al = view_tree_node_str(node, RK_ALIGN);
+    H.pop_align = !al ? 0 : !strcmp(al, "start") ? 1 : !strcmp(al, "end") ? 2 : !strcmp(al, "center") ? 3 : 0;
+    double v;
+    H.pop_offset = prop_number(node, RK_OFFSET, &v) ? v : 0;
+    H.pop_inset = prop_number(node, RK_EDGE_INSET, &v) ? v : 8;
+    Thickness ai = get_thickness(node, RK_ANCHOR_INSET);
+    H.pop_ai[0] = ai.Left;
+    H.pop_ai[1] = ai.Top;
+    H.pop_ai[2] = ai.Right;
+    H.pop_ai[3] = ai.Bottom;
+    if (r.parent != H.host) {
+        if (r.parent) remove_from_panel(r.parent, r.el);
+        H.host->Children->Append(r.el);
+        r.parent = H.host;
+        r.parent_id = 0;
+        if (auto fe = dynamic_cast<FrameworkElement^>(r.el))
+            fe->SizeChanged += ref new SizeChangedEventHandler(
+                [id](Object^, SizeChangedEventArgs^) { try { popover_position(id); } catch (...) { } });
+        /* The guest gives it no opacity and has its motion engine bring
+           it in.  Should the engine leave it clear, it is shown anyway. */
+        s_pop_check = id;
+        if (!s_pop_timer) {
+            s_pop_timer = ref new DispatcherTimer();
+            Windows::Foundation::TimeSpan ts;
+            ts.Duration = 4000000;      /* 400 ms */
+            s_pop_timer->Interval = ts;
+            s_pop_timer->Tick += ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
+                s_pop_timer->Stop();
+                auto n = s_nodes.find(s_pop_check);
+                if (n == s_nodes.end() || s_sheets.find(s_pop_check) == s_sheets.end()) return;
+                char lb[120];
+                double o = n->second.el->Opacity;
+                if (o < 0.05) n->second.el->Opacity = 1.0;
+                _snprintf(lb, sizeof(lb), "[azimuth] popover %d: opacity %.2f after 400 ms%s", (int)s_pop_check, o,
+                          o < 0.05 ? ", shown anyway" : "");
+                lb[sizeof(lb) - 1] = 0;
+                host_log(lb);
+            });
+        }
+        s_pop_timer->Stop();
+        s_pop_timer->Start();
+        fprintf(stderr, "[azimuth] popover %d opened: placement %d align %d offset %.0f inset %.0f\n",
+                (int)id, H.pop_place, H.pop_align, H.pop_offset, H.pop_inset);
+    }
+    popover_position(id);
+    H.host->Visibility = Windows::UI::Xaml::Visibility::Visible;
+}
+
 static void sheet_place(int32_t id, int32_t parent_id, const ViewNode *node, Realized &r)
 {
     auto it = s_sheets.find(id);
@@ -4585,7 +4728,10 @@ static void sheet_place(int32_t id, int32_t parent_id, const ViewNode *node, Rea
         H.host->Children->Append(H.scrim);
         H.parent_id = parent_id;
         H.pass = 0;
-        H.panel = H.banner = false;
+        H.panel = H.banner = H.popover = false;
+        H.pop_place = H.pop_align = 0;
+        H.pop_offset = H.pop_inset = 0;
+        H.pop_ai[0] = H.pop_ai[1] = H.pop_ai[2] = H.pop_ai[3] = 0;
         it = s_sheets.insert(std::make_pair(id, H)).first;
         fprintf(stderr, "[azimuth] sheet %d opened under %d: %d children, hidden=%d fullscreen=%d panel=%d\n",
                 (int)id, (int)parent_id, (int)node->nchildren, view_tree_node_bool(node, RK_HIDDEN),
@@ -4596,6 +4742,10 @@ static void sheet_place(int32_t id, int32_t parent_id, const ViewNode *node, Rea
     H.pass = s_pass;
     H.panel = view_tree_node_bool(node, 340) != 0;
     H.banner = r.vk == PVK_BANNER;
+    if (r.vk == PVK_POPOVER) {
+        popover_place(id, H, node, r);
+        return;
+    }
     if (H.banner) {
         /* Leyline's banners are their own window over the app (overlays/d1):
            nothing dims, nothing under them stops taking taps, and a banner
@@ -4956,7 +5106,7 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
             kid.el = cel;
             kid.vk = s_nodes[cid].vk;
             if (!kid.node) continue;
-            if (kid.vk == PVK_SHEET || kid.vk == PVK_BANNER) {      /* shown over everything, not here */
+            if (kid.vk == PVK_SHEET || kid.vk == PVK_BANNER || kid.vk == PVK_POPOVER) {   /* shown over everything, not here */
                 sheet_place(cid, id, kid.node, s_nodes[cid]);
                 continue;
             }
