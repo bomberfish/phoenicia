@@ -44,19 +44,120 @@ static uint32_t  s_rev;            /* source of gen / props_rev / children_rev *
 #ifdef _WIN32
 #include <windows.h>
 static CRITICAL_SECTION s_lock;
+static CRITICAL_SECTION s_pend_lock;    /* the list of what waited (below) */
 static volatile LONG    s_lock_state;   /* 0 none, 1 being made, 2 ready */
 static void lock_ready(void)
 {
     if (s_lock_state == 2) return;
     if (InterlockedCompareExchange(&s_lock_state, 1, 0) == 0) {
         InitializeCriticalSectionEx(&s_lock, 0, 0);
+        InitializeCriticalSectionEx(&s_pend_lock, 0, 0);
         InterlockedExchange(&s_lock_state, 2);
     } else {
         while (s_lock_state != 2) { /* spin: the other thread is a few instructions away */ }
     }
 }
-void view_tree_lock(void)   { lock_ready(); EnterCriticalSection(&s_lock); }
-void view_tree_unlock(void) { LeaveCriticalSection(&s_lock); }
+
+/*
+ * The host thread never waits for the UI thread.  The renderer holds the
+ * lock for a whole render pass, tens of milliseconds of XAML work when a
+ * screen changes, and an ops batch or a frame's motion writes that came
+ * then used to wait it out: the guest's thread, its frame clock and every
+ * animation stood still for as long as the UI was busy.  Now what cannot
+ * have the lock at once is copied, in order, onto a list, and whoever next
+ * holds the lock (the renderer as it starts its pass, or the host at its
+ * next batch) applies the list before anything else.  The renderer is
+ * told of the change as before, so a pass that comes after it shows it.
+ */
+typedef struct Pend {
+    struct Pend *next;
+    int          kind;          /* 1 ops batch, 2 motion writes (triples) */
+    size_t       len;           /* bytes */
+    uint8_t      data[1];
+} Pend;
+static Pend *s_pend_head, *s_pend_tail;
+static int   s_depth;           /* of the tree lock, by its holder */
+static int   s_draining;
+static unsigned long s_deferred, s_deferred_bytes;
+
+static void apply_ops_now(const uint8_t *batch, size_t len);
+static void motion_writes_now(const int32_t *w, int32_t n);
+extern void host_log(const char *msg);
+
+static void pend_drain(void)    /* tree lock held */
+{
+    if (s_draining) return;
+    s_draining = 1;
+    for (;;) {
+        Pend *p;
+        EnterCriticalSection(&s_pend_lock);
+        p = s_pend_head;
+        s_pend_head = s_pend_tail = NULL;
+        LeaveCriticalSection(&s_pend_lock);
+        if (!p) break;
+        while (p) {
+            Pend *next = p->next;
+            if (p->kind == 1) apply_ops_now(p->data, p->len);
+            else motion_writes_now((const int32_t *)p->data, (int32_t)(p->len / 12));
+            free(p);
+            p = next;
+        }
+    }
+    s_draining = 0;
+}
+
+static int pend_add(int kind, const void *data, size_t len)
+{
+    Pend *p = (Pend *)malloc(sizeof(Pend) + len);
+    if (!p) return 0;
+    p->next = NULL;
+    p->kind = kind;
+    p->len = len;
+    memcpy(p->data, data, len);
+    EnterCriticalSection(&s_pend_lock);
+    if (s_pend_tail) s_pend_tail->next = p; else s_pend_head = p;
+    s_pend_tail = p;
+    s_deferred++;
+    s_deferred_bytes += (unsigned long)len;
+    LeaveCriticalSection(&s_pend_lock);
+    if (s_deferred == 1 || s_deferred % 1000 == 0) {
+        char lb[160];
+        snprintf(lb, sizeof(lb), "[view_tree] %lu writes (%lu KB) have not waited for a render pass",
+                 s_deferred, s_deferred_bytes / 1024);
+        host_log(lb);
+    }
+    return 1;
+}
+
+/* The lock if it is free, the list (1) otherwise; or 0 when there is no
+   memory for the list either, and the caller has to wait after all. */
+static int lock_or_defer(int kind, const void *data, size_t len)
+{
+    lock_ready();
+    if (TryEnterCriticalSection(&s_lock)) {
+        s_depth++;
+        pend_drain();
+        return 0;
+    }
+    if (pend_add(kind, data, len)) return 1;
+    view_tree_lock();
+    return 0;
+}
+
+void view_tree_lock(void)
+{
+    lock_ready();
+    EnterCriticalSection(&s_lock);
+    if (++s_depth == 1) pend_drain();
+}
+
+void view_tree_unlock(void)
+{
+    /* what came while it was held is not left until somebody next asks */
+    if (s_depth == 1) pend_drain();
+    s_depth--;
+    LeaveCriticalSection(&s_lock);
+}
 #else
 void view_tree_lock(void)   { }
 void view_tree_unlock(void) { }
@@ -1140,11 +1241,39 @@ void view_tree_destroy(void)
     s_mdirty_n = s_mdirty_cap = 0;
 }
 
-void view_tree_apply_ops(const uint8_t *batch, size_t len)
+static void apply_ops_now(const uint8_t *batch, size_t len)
 {
-    view_tree_lock();
     s_frame_requested = 0;
     wire_walk_ops(batch, len, ops_cb, NULL);
+}
+
+static void motion_writes_now(const int32_t *w, int32_t n)
+{
+    int32_t k;
+    for (k = 0; k < n; k++, w += 3)
+        view_tree_motion_write(w[0], w[1], w[2]);
+}
+
+void view_tree_apply_ops(const uint8_t *batch, size_t len)
+{
+#ifdef _WIN32
+    if (lock_or_defer(1, batch, len)) return;
+#else
+    view_tree_lock();
+#endif
+    apply_ops_now(batch, len);
+    view_tree_unlock();
+}
+
+void view_tree_motion_writes(const int32_t *triples, int32_t n)
+{
+    if (n <= 0) return;
+#ifdef _WIN32
+    if (lock_or_defer(2, triples, (size_t)n * 12)) return;
+#else
+    view_tree_lock();
+#endif
+    motion_writes_now(triples, n);
     view_tree_unlock();
 }
 

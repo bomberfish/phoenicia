@@ -150,7 +150,11 @@ void view_tree_unlock(void);
  * and forgets the request.  0 if there is none pending. */
 int32_t view_tree_take_focus_request(void);
 
-/* Process an ops batch from the guest. */
+/* Process an ops batch from the guest.  Never waits for the lock: if a
+ * reader holds it, the batch is copied and applied, in order, as soon as
+ * the lock is next taken (by that reader before it lets go, or by anyone
+ * after).  A reader that takes the lock therefore sees every batch that
+ * came before. */
 void view_tree_apply_ops(const uint8_t *batch, size_t len);
 
 /* Dump the tree to a FILE (stderr for debug). */
@@ -228,6 +232,10 @@ void view_tree_set_motion_sink(const VtMotionSink *sink);
 /* A write from the engine.  Tree locked by the caller; unknown views are
  * ignored. */
 void view_tree_motion_write(int32_t view, int32_t channel, int32_t bits);
+
+/* n writes as (view, channel, bits) triples, taking the lock itself and,
+ * like view_tree_apply_ops, never waiting for it. */
+void view_tree_motion_writes(const int32_t *triples, int32_t n);
 
 /* The node's channel values, or NULL if the engine never wrote to it. */
 const VtMotion *view_tree_node_motion(const ViewNode *node);

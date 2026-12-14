@@ -393,10 +393,9 @@ static int take_result(const int32_t *r, int32_t n, int32_t *next_ms)
     if (nwrites < 0 || off + 1 + nwrites * 3 > n) return wants;
     i = off + 1;
     if (nwrites > 0) {
-        view_tree_lock();
-        for (k = 0; k < nwrites; k++, i += 3)
-            view_tree_motion_write(r[i], r[i + 1], r[i + 2]);
-        view_tree_unlock();
+        /* in order after any batch still waiting; never waits for a render */
+        view_tree_motion_writes(r + i, nwrites);
+        i += nwrites * 3;
 #ifdef _WIN32
         azimuth_motion_update();
 #endif
