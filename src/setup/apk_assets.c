@@ -8,6 +8,7 @@
 #include "apk_assets.h"
 #include "setup_fs.h"
 #include "setup_install.h"
+#include "inflate.h"
 
 #include <stdio.h>
 #include <stdint.h>
@@ -368,4 +369,190 @@ int apk_assets_resolve_drawable(const char *name, char *out_path, size_t n,
     }
     UNLOCK();
     return found;
+}
+
+/* ---- A drawable's pixels ----
+ * The store's drawables and emoji are small PNG files.  Read through the
+ * system (a StorageFile, a stream, a BitmapDecoder, its pixel data: four
+ * asynchronous calls, each of them handed between pool threads and partly
+ * to another process), an icon cost a few milliseconds of CPU on threads
+ * that compete with the UI thread for the phone's two cores, and a screen
+ * has dozens.  Read here it is a file read, an inflate and a loop.
+ *
+ * Every PNG kind but the interlaced: grey, RGB, palette, grey with alpha
+ * and RGBA, at any depth, with a tRNS chunk.  16-bit samples are cut to 8.
+ */
+static uint32_t be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static int paeth(int a, int b, int c)
+{
+    int p = a + b - c, pa = p > a ? p - a : a - p, pb = p > b ? p - b : b - p, pc = p > c ? p - c : c - p;
+    return (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+}
+
+/* Undo the row filters in place.  raw: h rows of 1 + stride bytes. */
+static int png_unfilter(uint8_t *raw, uint32_t h, size_t stride, size_t bpp)
+{
+    uint32_t y;
+    size_t i;
+    uint8_t *prev = NULL;
+    for (y = 0; y < h; y++) {
+        uint8_t *row = raw + (size_t)y * (stride + 1), f = row[0];
+        uint8_t *cur = row + 1;
+        switch (f) {
+        case 0:
+            break;
+        case 1:
+            for (i = bpp; i < stride; i++) cur[i] = (uint8_t)(cur[i] + cur[i - bpp]);
+            break;
+        case 2:
+            if (prev) for (i = 0; i < stride; i++) cur[i] = (uint8_t)(cur[i] + prev[i]);
+            break;
+        case 3:
+            for (i = 0; i < stride; i++) {
+                int a = i >= bpp ? cur[i - bpp] : 0, b = prev ? prev[i] : 0;
+                cur[i] = (uint8_t)(cur[i] + ((a + b) >> 1));
+            }
+            break;
+        case 4:
+            for (i = 0; i < stride; i++) {
+                int a = i >= bpp ? cur[i - bpp] : 0, b = prev ? prev[i] : 0;
+                int c = (prev && i >= bpp) ? prev[i - bpp] : 0;
+                cur[i] = (uint8_t)(cur[i] + paeth(a, b, c));
+            }
+            break;
+        default:
+            return -1;
+        }
+        prev = cur;
+    }
+    return 0;
+}
+
+int apk_assets_decode_png(const char *path, uint8_t **out_bgra, unsigned *out_w, unsigned *out_h)
+{
+    FILE *f;
+    long size;
+    uint8_t *file = NULL, *idat = NULL, *raw = NULL, *px = NULL;
+    const uint8_t *plte = NULL, *trns = NULL;
+    size_t pos, idat_len = 0, plte_len = 0, trns_len = 0, stride, bpp, raw_len;
+    uint32_t w = 0, h = 0, x, y;
+    int depth = 0, type = 0, channels, have_ihdr = 0, ok = 0;
+
+    *out_bgra = NULL;
+    *out_w = *out_h = 0;
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size < 57 || size > 8 * 1024 * 1024) { fclose(f); return 0; }
+    file = (uint8_t *)malloc((size_t)size);
+    idat = (uint8_t *)malloc((size_t)size);
+    if (!file || !idat || fread(file, 1, (size_t)size, f) != (size_t)size) { fclose(f); goto done; }
+    fclose(f);
+    if (memcmp(file, "\x89PNG\r\n\x1a\n", 8) != 0) goto done;
+
+    for (pos = 8; pos + 12 <= (size_t)size; ) {
+        uint32_t len = be32(file + pos);
+        const uint8_t *tag = file + pos + 4, *body = file + pos + 8;
+        if (len > (size_t)size - pos - 12) goto done;
+        if (!memcmp(tag, "IHDR", 4) && len >= 13) {
+            w = be32(body);
+            h = be32(body + 4);
+            depth = body[8];
+            type = body[9];
+            if (body[10] != 0 || body[11] != 0 || body[12] != 0) goto done;     /* interlaced: not here */
+            have_ihdr = 1;
+        } else if (!memcmp(tag, "PLTE", 4)) {
+            plte = body; plte_len = len;
+        } else if (!memcmp(tag, "tRNS", 4)) {
+            trns = body; trns_len = len;
+        } else if (!memcmp(tag, "IDAT", 4)) {
+            memcpy(idat + idat_len, body, len);
+            idat_len += len;
+        } else if (!memcmp(tag, "IEND", 4)) {
+            break;
+        }
+        pos += (size_t)len + 12;
+    }
+    if (!have_ihdr || w == 0 || h == 0 || w > 2048 || h > 2048 || idat_len < 6) goto done;
+    switch (type) {
+    case 0: channels = 1; if (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16) goto done; break;
+    case 2: channels = 3; if (depth != 8 && depth != 16) goto done; break;
+    case 3: channels = 1; if (depth != 1 && depth != 2 && depth != 4 && depth != 8) goto done;
+            if (!plte || plte_len < 3) goto done; break;
+    case 4: channels = 2; if (depth != 8 && depth != 16) goto done; break;
+    case 6: channels = 4; if (depth != 8 && depth != 16) goto done; break;
+    default: goto done;
+    }
+    stride = ((size_t)w * channels * depth + 7) / 8;
+    bpp = ((size_t)channels * depth + 7) / 8;
+    raw_len = (size_t)h * (stride + 1);
+    raw = (uint8_t *)malloc(raw_len);
+    px = (uint8_t *)malloc((size_t)w * h * 4);
+    if (!raw || !px) goto done;
+    /* a zlib stream: two bytes of header, the deflate data, a checksum */
+    if ((idat[0] & 0x0F) != 8 || (idat[1] & 0x20)) goto done;
+    if (raw_inflate(idat + 2, idat_len - 2, raw, raw_len) != 0) goto done;
+    if (png_unfilter(raw, h, stride, bpp) != 0) goto done;
+
+    for (y = 0; y < h; y++) {
+        const uint8_t *row = raw + (size_t)y * (stride + 1) + 1;
+        uint8_t *d = px + (size_t)y * w * 4;
+        size_t step = depth == 16 ? 2 : 1;          /* the high byte of a 16-bit sample */
+        for (x = 0; x < w; x++, d += 4) {
+            unsigned r, g, b, a = 255;
+            if (type == 6) {
+                r = row[x * 4 * step]; g = row[(x * 4 + 1) * step]; b = row[(x * 4 + 2) * step]; a = row[(x * 4 + 3) * step];
+            } else if (type == 2) {
+                r = row[x * 3 * step]; g = row[(x * 3 + 1) * step]; b = row[(x * 3 + 2) * step];
+                if (trns && trns_len >= 6) {
+                    if (depth == 8 ? (r == trns[1] && g == trns[3] && b == trns[5])
+                                   : (!memcmp(row + x * 6, trns, 6)))
+                        a = 0;
+                }
+            } else if (type == 4) {
+                r = g = b = row[x * 2 * step]; a = row[(x * 2 + 1) * step];
+            } else {
+                /* one sample: a grey level or a palette index, 1 to 16 bits */
+                unsigned v;
+                if (depth == 16) v = row[x * 2];
+                else if (depth == 8) v = row[x];
+                else v = (row[(x * depth) >> 3] >> (8 - depth - ((x * depth) & 7))) & ((1u << depth) - 1);
+                if (type == 3) {
+                    if ((size_t)v * 3 + 2 >= plte_len) { r = g = b = 0; }
+                    else { r = plte[v * 3]; g = plte[v * 3 + 1]; b = plte[v * 3 + 2]; }
+                    if (trns && v < trns_len) a = trns[v];
+                } else {
+                    if (trns && trns_len >= 2) {
+                        unsigned key = depth == 16 ? (unsigned)((trns[0] << 8) | trns[1]) : trns[1];
+                        unsigned full = depth == 16 ? (unsigned)((row[x * 2] << 8) | row[x * 2 + 1]) : v;
+                        if (full == key) a = 0;
+                    }
+                    /* a grey of fewer than 8 bits, spread over the whole range */
+                    r = g = b = depth >= 8 ? v : v * 255u / ((1u << depth) - 1);
+                }
+            }
+            /* premultiplied BGRA, as XAML's bitmaps are */
+            d[0] = (uint8_t)((b * a + 127) / 255);
+            d[1] = (uint8_t)((g * a + 127) / 255);
+            d[2] = (uint8_t)((r * a + 127) / 255);
+            d[3] = (uint8_t)a;
+        }
+    }
+    *out_bgra = px;
+    *out_w = w;
+    *out_h = h;
+    px = NULL;
+    ok = 1;
+done:
+    free(file);
+    free(idat);
+    free(raw);
+    free(px);
+    return ok;
 }

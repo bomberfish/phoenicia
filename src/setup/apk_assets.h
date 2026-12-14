@@ -42,6 +42,15 @@ const char *apk_assets_root(void);
 int apk_assets_resolve_drawable(const char *name, char *out_path, size_t n,
                                 float *w_dp, float *h_dp);
 
+/*
+ * Decode a PNG file of the store (a drawable, an emoji) into premultiplied
+ * BGRA, top row first, 4 bytes a pixel: *out_bgra is malloc'd, the caller
+ * frees it.  Returns 1, or 0 for a file that is not there, not a PNG, larger
+ * than 2048 pixels a side or interlaced (the system's decoder can be tried
+ * then).  Any thread.
+ */
+int apk_assets_decode_png(const char *path, uint8_t **out_bgra, unsigned *out_w, unsigned *out_h);
+
 /* Drop the loaded tables; the next call reloads them (after setup). */
 void apk_assets_reload(void);
 

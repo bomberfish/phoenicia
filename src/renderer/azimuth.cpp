@@ -1134,17 +1134,26 @@ static void res_load(const std::string &key, const std::string &path, bool has_t
         Platform::Array<unsigned char>^ px = nullptr;
         unsigned w = 0, h = 0;
         try {
-            auto f = concurrency::create_task(StorageFile::GetFileFromPathAsync(to_pstr(path.c_str()))).get();
-            auto stream = concurrency::create_task(f->OpenAsync(FileAccessMode::Read)).get();
-            auto dec = concurrency::create_task(gi::BitmapDecoder::CreateAsync(stream)).get();
-            w = dec->PixelWidth;
-            h = dec->PixelHeight;
-            auto data = concurrency::create_task(dec->GetPixelDataAsync(
-                gi::BitmapPixelFormat::Bgra8, gi::BitmapAlphaMode::Premultiplied,
-                ref new gi::BitmapTransform(),
-                gi::ExifOrientationMode::IgnoreExifOrientation,
-                gi::ColorManagementMode::DoNotColorManage)).get();
-            px = data->DetachPixelData();
+            /* the store's files are plain PNGs, decoded here (apk_assets.c);
+               the system's decoder, four calls through other threads and
+               another process, only for what that does not take */
+            uint8_t *own = nullptr;
+            if (apk_assets_decode_png(path.c_str(), &own, &w, &h)) {
+                px = ref new Platform::Array<unsigned char>(own, w * h * 4);
+                free(own);
+            } else {
+                auto f = concurrency::create_task(StorageFile::GetFileFromPathAsync(to_pstr(path.c_str()))).get();
+                auto stream = concurrency::create_task(f->OpenAsync(FileAccessMode::Read)).get();
+                auto dec = concurrency::create_task(gi::BitmapDecoder::CreateAsync(stream)).get();
+                w = dec->PixelWidth;
+                h = dec->PixelHeight;
+                auto data = concurrency::create_task(dec->GetPixelDataAsync(
+                    gi::BitmapPixelFormat::Bgra8, gi::BitmapAlphaMode::Premultiplied,
+                    ref new gi::BitmapTransform(),
+                    gi::ExifOrientationMode::IgnoreExifOrientation,
+                    gi::ColorManagementMode::DoNotColorManage)).get();
+                px = data->DetachPixelData();
+            }
             unsigned count = w * h;
             if (!w || !h || w > 2048 || h > 2048 || !px || px->Length < count * 4) {
                 px = nullptr;
@@ -1184,7 +1193,10 @@ static void res_load(const std::string &key, const std::string &path, bool has_t
                 }
                 try { res_loaded(key, bmp); } catch (...) { }
             }));
-    }));
+    }),
+    /* behind the guest and everything else that is not a picture: an icon
+       may come a moment later, the screen it is on may not */
+    Windows::System::Threading::WorkItemPriority::Low);
 }
 
 /* Drawables the store does not hold.  It holds bitmaps only, and some of
@@ -1533,7 +1545,7 @@ static Imaging::BitmapImage^ web_pic(const std::string &url, int dw, int dh)
                         }
                     } catch (...) { }
                 }));
-        }));
+        }), Windows::System::Threading::WorkItemPriority::Low);
     } else {
         bmp->UriSource = uri;       /* the package's or the app's own files: no broker */
     }
