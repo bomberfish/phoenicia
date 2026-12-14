@@ -4381,7 +4381,7 @@ static void sheets_settle(int32_t root_id)
  * passes that follow, each queued behind whatever else the UI thread has
  * to do.  The rows not made yet are stood in for by the list's spacers,
  * exactly as the rows outside the guest's window are. */
-#define SLICE_MS 14.0
+#define SLICE_MS 7.0     /* of a 16.7 ms frame: XAML lays out and draws what was made in the rest */
 static double s_pass_began;             /* perf_now_ms() when the pass began */
 static double s_row_ms = 8.0;           /* what making one list row has cost lately */
 static int s_rows_made = 0;             /* rows made since the last list finished */
@@ -5082,9 +5082,24 @@ static void memory_watch(void)
 
 /* ---- Public API ---- */
 
+extern "C" void host_display_frame(void);   /* host_main.c */
+
 extern "C" void azimuth_init(void *root_panel)
 {
     s_root_panel = reinterpret_cast<Panel^>(root_panel);
+    /* the engine steps its frames with the screen's (host_main.c) */
+    static bool s_paced = false;
+    if (!s_paced) {
+        s_paced = true;
+        Windows::UI::Xaml::Media::CompositionTarget::Rendering +=
+            ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
+                host_display_frame();
+                if (s_more_queued) {
+                    s_more_queued = false;
+                    do_render();
+                }
+            });
+    }
     keyboard_watch();
     root_listen();
     memory_watch();
@@ -5361,15 +5376,11 @@ static void do_render(void)
             }
         }
         /* rows left to make: after the UI thread has done what else it has */
-        if (!s_more.empty() && !s_more_queued && s_root_panel) {
-            s_more_queued = true;
-            s_root_panel->Dispatcher->RunAsync(
-                Windows::UI::Core::CoreDispatcherPriority::Low,
-                ref new Windows::UI::Core::DispatchedHandler([]() {
-                    s_more_queued = false;
-                    do_render();
-                }));
-        }
+        /* the next slice of rows at the start of the next frame
+           (azimuth_init's Rendering handler): one slice a frame, laid out
+           and drawn in it.  Queued at low priority, slices ran one after
+           another before XAML had composed a frame between them. */
+        if (!s_more.empty() && s_root_panel) s_more_queued = true;
     } while (s_again);
 
     s_in_render = false;

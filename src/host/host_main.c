@@ -66,6 +66,15 @@ static volatile int g_running;
 
 #ifdef _WIN32
 static HANDLE g_shutdown_event;
+static HANDLE g_display_frame;      /* set at each display frame (azimuth.cpp) */
+
+/* UI thread, at the start of each frame XAML composes: the engine's next
+   frame is stepped now, so its animation moves once per screen refresh. */
+void host_display_frame(void)
+{
+    HANDLE e = g_display_frame;
+    if (e) SetEvent(e);
+}
 #endif
 
 void phoenix_host_request_shutdown(void)
@@ -285,6 +294,7 @@ static void run_tick_loop(GuestRuntime *rt)
 {
     g_tick_runtime = rt;
     g_shutdown_event = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
+    g_display_frame = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
 
     if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
                         &g_host_thread_dup, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
@@ -296,7 +306,18 @@ static void run_tick_loop(GuestRuntime *rt)
        nativeStart and nativeDispatch come from the same thread, and this
        one has the committed 8 MB stack that unprobed guest frames need
        (see phoenix_host_start); a default-stack tick thread does not. */
-    while (WaitForSingleObjectEx(g_shutdown_event, 16, FALSE) == WAIT_TIMEOUT) {
+    /* One engine frame per display frame.  A 16 ms sleep after each frame
+       gave 56-57 frames a second, beating against the 60 Hz screen: every
+       animation the engine drives skipped a frame every few dozen.  When
+       the UI thread is too busy to compose a frame, the engine still steps
+       every 20 ms. */
+    for (;;) {
+        HANDLE waits[2];
+        DWORD w;
+        waits[0] = g_shutdown_event;
+        waits[1] = g_display_frame;
+        w = WaitForMultipleObjectsEx(g_display_frame ? 2 : 1, waits, FALSE, 20, FALSE);
+        if (w == WAIT_OBJECT_0) break;          /* shutdown */
         if (g_running && g_tick_runtime) {
             static unsigned s_tick = 0;
             host_events_drain();
@@ -315,6 +336,11 @@ static void run_tick_loop(GuestRuntime *rt)
 
     CloseHandle(g_shutdown_event);
     g_shutdown_event = NULL;
+    if (g_display_frame) {
+        HANDLE e = g_display_frame;
+        g_display_frame = NULL;
+        CloseHandle(e);
+    }
     g_tick_runtime = NULL;
 }
 
