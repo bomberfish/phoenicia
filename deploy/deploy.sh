@@ -53,10 +53,16 @@ if [ "$SKIP_SYNC" -eq 0 ] && [ "$SKIP_BUILD" -eq 0 ]; then
         fi
     done
 
+    # The app's own files at the top of the tree are built too, and are not
+    # under src: they were never synced, so changes to them never shipped.
+    for f in App.xaml App.xaml.cpp App.xaml.h pch.h pch.cpp; do
+        [ -f "$f" ] && scp -q "$f" "$VM_HOST:C:/phoenicia/$f"
+    done
+
     # Copy each file over the same-named one under C:\phoenicia\src. This
     # must stay on one line: cmd.exe (the VM's ssh shell) ends the command
     # at the first newline, which silently skipped the whole copy.
-    ssh "$VM_HOST" "powershell -Command \"Get-ChildItem C:\\tmp\\phoenicia_sync -File | Where-Object { @('.c','.cpp','.h','.inc') -contains \$_.Extension } | ForEach-Object { \$s=\$_; Get-ChildItem C:\\phoenicia\\src -Recurse -Filter \$s.Name -File | ForEach-Object { if ((Get-FileHash \$s.FullName).Hash -ne (Get-FileHash \$_.FullName).Hash) { Copy-Item \$s.FullName \$_.FullName -Force; Write-Host ('  synced: ' + \$_.FullName) } } }; echo 'Sync complete.'\"" | tr -d '\r'
+    ssh "$VM_HOST" "powershell -Command \"Get-ChildItem C:\\tmp\\phoenicia_sync -File | Where-Object { @('.c','.cpp','.h','.inc','.xaml') -contains \$_.Extension } | ForEach-Object { \$s=\$_; Get-ChildItem C:\\phoenicia\\src -Recurse -Filter \$s.Name -File | ForEach-Object { if ((Get-FileHash \$s.FullName).Hash -ne (Get-FileHash \$_.FullName).Hash) { Copy-Item \$s.FullName \$_.FullName -Force; Write-Host ('  synced: ' + \$_.FullName) } } }; echo 'Sync complete.'\"" | tr -d '\r'
 fi
 
 # Step 2: Build
