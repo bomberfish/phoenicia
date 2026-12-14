@@ -327,6 +327,14 @@ static void run_tick_loop(GuestRuntime *rt)
             if (a != s_animating) { s_animating = a; azimuth_engine_animating(a); }
             w = WaitForMultipleObjectsEx(g_display_frame ? 2 : 1, waits, FALSE, a ? 20 : 16, FALSE);
         }
+        {
+            extern volatile unsigned long long g_tree_dump_at;
+            if (g_tree_dump_at && GetTickCount64() >= g_tree_dump_at) {
+                g_tree_dump_at = 0;
+                fprintf(stderr, "[tree] dump after a long press\n");
+                view_tree_dump(stderr);
+            }
+        }
         if (w == WAIT_OBJECT_0) break;          /* shutdown */
         if (g_running && g_tick_runtime) {
             static unsigned s_tick = 0;

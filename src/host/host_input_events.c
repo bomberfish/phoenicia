@@ -347,8 +347,16 @@ void host_row_press(int32_t list_id, int32_t index)
     fprintf(stderr, "[input] rowPress list=%d index=%d\n", (int)list_id, (int)index);
 }
 
+/* host_main.c dumps the view tree when this time (GetTickCount64) comes */
+volatile unsigned long long g_tree_dump_at;
+
 void host_row_long_press(int32_t list_id, int32_t index)
 {
+    static int s_dumps;
+    if (s_dumps < 2) {          /* what the guest makes of a long press, to see */
+        s_dumps++;
+        g_tree_dump_at = GetTickCount64() + 600;
+    }
     send_row_event(list_id, 672, index);            /* rowLongPress */
     fprintf(stderr, "[input] rowLongPress list=%d index=%d\n", (int)list_id, (int)index);
 }
