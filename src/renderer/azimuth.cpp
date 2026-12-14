@@ -346,7 +346,7 @@ static int s_stat_created, s_stat_updated, s_stat_relaid, s_stat_removed;
 static double s_t_lock, s_t_create, s_t_props, s_t_layout, s_t_begin, s_t_sync, s_t_gone;
 static int s_stat_visited, s_stat_touched, s_stat_steps;
 static double perf_now_ms(void);
-#define AZIMUTH_PERF 1        /* time the parts of each pass, and log them */
+/* #define AZIMUTH_PERF 1 */        /* time the parts of each pass, and log them */
 #ifdef AZIMUTH_PERF
 #define PERF_T0()        double perf_t0 = perf_now_ms()
 #define PERF_AGAIN()     (perf_t0 = perf_now_ms())
@@ -5084,22 +5084,49 @@ static void memory_watch(void)
 
 extern "C" void host_display_frame(void);   /* host_main.c */
 
-extern "C" void azimuth_init(void *root_panel)
+/* ---- Frames from the screen, while they are wanted ----
+ * While the engine animates, it steps once per frame XAML composes
+ * (host_main.c), and rows still to be made are made a slice per frame.
+ * Listening for every frame keeps XAML composing 60 a second even when
+ * nothing on the screen moves, so the handler is there only while one of
+ * the two needs it. */
+static volatile LONG s_engine_animating;
+static bool s_pace_on;
+static Windows::Foundation::EventRegistrationToken s_pace_token;
+
+static void pace_update(void)
 {
-    s_root_panel = reinterpret_cast<Panel^>(root_panel);
-    /* the engine steps its frames with the screen's (host_main.c) */
-    static bool s_paced = false;
-    if (!s_paced) {
-        s_paced = true;
-        Windows::UI::Xaml::Media::CompositionTarget::Rendering +=
+    bool want = s_engine_animating != 0 || s_more_queued;
+    if (want == s_pace_on) return;
+    s_pace_on = want;
+    if (want) {
+        s_pace_token = Windows::UI::Xaml::Media::CompositionTarget::Rendering +=
             ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
                 host_display_frame();
                 if (s_more_queued) {
                     s_more_queued = false;
                     do_render();
                 }
+                pace_update();
             });
+    } else {
+        Windows::UI::Xaml::Media::CompositionTarget::Rendering -= s_pace_token;
     }
+}
+
+/* Host thread: the engine started or stopped animating. */
+extern "C" void azimuth_engine_animating(int on)
+{
+    if (InterlockedExchange(&s_engine_animating, on ? 1 : 0) == (on ? 1 : 0)) return;
+    if (!s_root_panel) return;
+    s_root_panel->Dispatcher->RunAsync(Windows::UI::Core::CoreDispatcherPriority::High,
+        ref new Windows::UI::Core::DispatchedHandler([]() { pace_update(); }));
+}
+
+extern "C" void azimuth_init(void *root_panel)
+{
+    s_root_panel = reinterpret_cast<Panel^>(root_panel);
+    pace_update();
     keyboard_watch();
     root_listen();
     memory_watch();
@@ -5381,6 +5408,7 @@ static void do_render(void)
            and drawn in it.  Queued at low priority, slices ran one after
            another before XAML had composed a frame between them. */
         if (!s_more.empty() && s_root_panel) s_more_queued = true;
+        pace_update();
     } while (s_again);
 
     s_in_render = false;
@@ -5503,6 +5531,7 @@ extern "C" void azimuth_shutdown(void)
 
 void azimuth_init(void *root_panel)   { (void)root_panel; }
 void azimuth_update(void)             { }
+void azimuth_engine_animating(int on) { (void)on; }
 void azimuth_motion_update(void)      { }
 void azimuth_portal_placements(const int32_t *words, int32_t n) { (void)words; (void)n; }
 void azimuth_restyle(void)            { }

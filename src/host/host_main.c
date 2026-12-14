@@ -316,7 +316,17 @@ static void run_tick_loop(GuestRuntime *rt)
         DWORD w;
         waits[0] = g_shutdown_event;
         waits[1] = g_display_frame;
-        w = WaitForMultipleObjectsEx(g_display_frame ? 2 : 1, waits, FALSE, 20, FALSE);
+        /* paced by the screen only while the engine animates: listening
+           for every frame keeps XAML composing 60 a second even when
+           nothing moves, which costs battery; otherwise the old timer */
+        {
+            extern int host_motion_animating(void);
+            extern void azimuth_engine_animating(int on);
+            static int s_animating = -1;
+            int a = host_motion_animating();
+            if (a != s_animating) { s_animating = a; azimuth_engine_animating(a); }
+            w = WaitForMultipleObjectsEx(g_display_frame ? 2 : 1, waits, FALSE, a ? 20 : 16, FALSE);
+        }
         if (w == WAIT_OBJECT_0) break;          /* shutdown */
         if (g_running && g_tick_runtime) {
             static unsigned s_tick = 0;

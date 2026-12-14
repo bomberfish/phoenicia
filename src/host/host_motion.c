@@ -512,6 +512,12 @@ void host_motion_frame(void)
     }
 }
 
+/* The engine has frames to step (an animation is running). */
+int host_motion_animating(void)
+{
+    return s_m.handle && s_m.scheduled;
+}
+
 /* ---- Start / stop ---- */
 
 int host_motion_start(void *host_lib)
