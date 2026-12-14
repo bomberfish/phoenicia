@@ -20,10 +20,6 @@ void MainPage::OnPageLoaded(Object^ sender, RoutedEventArgs^ e)
 {
     if (m_initialized) return;
 
-    /* the launch screen stays, without a status bar, until the first tree
-       is drawn (azimuth.cpp brings the bar back) */
-    try { Windows::UI::ViewManagement::StatusBar::GetForCurrentView()->HideAsync(); } catch (...) { }
-
     phx_settings_attach(reinterpret_cast<void *>(this), reinterpret_cast<void *>(OverlayPanel));
     azimuth_init(reinterpret_cast<void *>(RootPanel));
 
@@ -36,6 +32,17 @@ void MainPage::OnPageLoaded(Object^ sender, RoutedEventArgs^ e)
                     args->Handled = true;
             });
     m_initialized = true;
+}
+
+/* Our launch screen can be shown: the system's goes (App.xaml.cpp). */
+void MainPage::OnSplashReady(Object^ sender, RoutedEventArgs^ e)
+{
+    Window::Current->Activate();
+}
+
+void MainPage::OnSplashFailed(Object^ sender, ExceptionRoutedEventArgs^ e)
+{
+    Window::Current->Activate();
 }
 
 void MainPage::HideLoadingPanel()
