@@ -3564,6 +3564,8 @@ static void apply_clip(const ViewNode *node, Realized &r)
         });
 }
 
+static void events_seen(const ViewNode *node);
+
 static void apply_props(const ViewNode *node, Realized &r, bool fresh)
 {
     viewkind_t vk = r.vk;
@@ -3627,8 +3629,128 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
     apply_transform(node, r, fresh);
     if (r.is_box) apply_clip(node, r);
     if (vk != PVK_INPUT) pan_update(node, r);
+    events_seen(node);
     if (!fresh) s_stat_updated++;
 }
+
+/* ---- What the guest listens for ----
+ * Each event name is logged the first time a view asks for it, to see
+ * what the host is expected to send.  And "visibility" is kept: a view
+ * that listens for it is told when it comes on the screen and when it
+ * goes (Leyline's wc.java): it is on while it is in the page, shown, has
+ * a size and overlaps the window; with visibleFraction, while that much
+ * of it is inside the window and the scrollers around it (and 0.05 more
+ * to come on than to stay on).  Leyline looks again once a second, four
+ * times with a fraction; here, after every render pass and twice a
+ * second while any view listens. */
+#define RK_VISIBLE_FRACTION 818
+
+struct VisWatch { int told; double frac; };     /* told: -1 nothing yet */
+static std::map<int32_t, VisWatch> s_vis;
+static Windows::UI::Xaml::DispatcherTimer^ s_vis_timer;
+
+static void events_seen(const ViewNode *node)
+{
+    static std::set<std::string> s_names;
+    const VtProp *on = find_prop(node, PROP_ON);
+    bool vis = false;
+    if (on && on->tag == WV_ARR && on->v.arr.strings) {
+        for (int32_t j = 0; j < on->v.arr.count; j++) {
+            const char *name = on->v.arr.strings[j];
+            if (!name) continue;
+            if (strcmp(name, "visibility") == 0) vis = true;
+            if (s_names.size() < 200 && s_names.insert(name).second) {
+                char lb[160];
+                _snprintf(lb, sizeof(lb), "[events] a %.24s (node %d) listens for \"%.40s\"", node->kind, (int)node->id, name);
+                lb[sizeof(lb) - 1] = 0;
+                host_log(lb);
+            }
+        }
+    }
+    if (!vis) { s_vis.erase(node->id); return; }
+    double v;
+    VisWatch w;
+    w.told = -1;
+    auto it = s_vis.find(node->id);
+    if (it != s_vis.end()) w.told = it->second.told;
+    w.frac = prop_number(node, RK_VISIBLE_FRACTION, &v) && v > 0 ? v : -1;
+    s_vis[node->id] = w;
+}
+
+static bool vis_now(UIElement^ el, const VisWatch &w)
+{
+    auto fe = dynamic_cast<FrameworkElement^>(el);
+    if (!fe) return false;
+    double ew = fe->ActualWidth, eh = fe->ActualHeight;
+    if (!(ew > 0) || !(eh > 0)) return false;
+    auto win = Window::Current->Bounds;
+    double x0 = 0, y0 = 0, x1 = win.Width, y1 = win.Height;
+    Windows::Foundation::Rect box;
+    try {
+        box = fe->TransformToVisual(nullptr)->TransformBounds(Windows::Foundation::Rect(0, 0, (float)ew, (float)eh));
+    } catch (...) { return false; }             /* not in the page */
+    DependencyObject^ at = fe;
+    DependencyObject^ content = Window::Current->Content;
+    bool rooted = false;        /* the phone has elements of its own above the app's */
+    for (int guard = 0; at != nullptr && guard < 300; guard++) {
+        auto ue = dynamic_cast<UIElement^>(at);
+        if (ue && ue->Visibility != Windows::UI::Xaml::Visibility::Visible) return false;
+        if (at == content) rooted = true;
+        if (w.frac >= 0 && guard > 0) {
+            if (auto sv = dynamic_cast<ScrollViewer^>(at)) {
+                try {
+                    auto b = sv->TransformToVisual(nullptr)->TransformBounds(
+                        Windows::Foundation::Rect(0, 0, (float)sv->ActualWidth, (float)sv->ActualHeight));
+                    if (b.X > x0) x0 = b.X;
+                    if (b.Y > y0) y0 = b.Y;
+                    if (b.X + b.Width < x1) x1 = b.X + b.Width;
+                    if (b.Y + b.Height < y1) y1 = b.Y + b.Height;
+                } catch (...) { }
+            }
+        }
+        at = VisualTreeHelper::GetParent(at);
+    }
+    if (!rooted) return false;
+    double ix = (box.X + box.Width < x1 ? box.X + box.Width : x1) - (box.X > x0 ? box.X : x0);
+    double iy = (box.Y + box.Height < y1 ? box.Y + box.Height : y1) - (box.Y > y0 ? box.Y : y0);
+    if (!(ix > 0) || !(iy > 0)) return false;
+    if (w.frac < 0) return true;
+    double part = (ix * iy) / ((double)box.Width * box.Height);
+    return w.told == 1 ? part >= w.frac - 1e-4 : part >= w.frac + 0.05 - 1e-4;
+}
+
+static void vis_check(void)
+{
+    if (s_vis.empty()) {
+        if (s_vis_timer) s_vis_timer->Stop();
+        return;
+    }
+    std::vector<std::pair<int32_t, int> > tell;
+    for (auto it = s_vis.begin(); it != s_vis.end(); ++it) {
+        auto r = s_nodes.find(it->first);
+        bool now = false;
+        try { now = r != s_nodes.end() && vis_now(r->second.el, it->second); } catch (...) { }
+        if ((now ? 1 : 0) == it->second.told) continue;
+        it->second.told = now ? 1 : 0;
+        tell.push_back(std::make_pair(it->first, now ? 1 : 0));
+    }
+    for (size_t i = 0; i < tell.size(); i++) host_view_visibility(tell[i].first, tell[i].second);
+    if (!s_vis_timer) {
+        s_vis_timer = ref new DispatcherTimer();
+        Windows::Foundation::TimeSpan ts;
+        ts.Duration = 5000000;      /* 500 ms */
+        s_vis_timer->Interval = ts;
+        s_vis_timer->Tick += ref new Windows::Foundation::EventHandler<Object^>(
+            [](Object^, Object^) { UiPhase ph("visibility"); try { vis_check(); } catch (...) { } });
+    }
+    if (!s_vis_timer->IsEnabled) s_vis_timer->Start();
+}
+
+/* A navigator's page that came into view: told to the guest when the pass
+   is over (appeared {index}; Leyline's f8.settle).  A "layers" navigator
+   shows all its pages and tells nothing. */
+static std::map<int32_t, long long> s_nav_shown;            /* navigator -> the page shown and its index */
+static std::vector<std::pair<int32_t, int32_t> > s_appeared;
 
 /* ---- Motion ----
  * What the guest's motion engine last wrote to a view (view_tree.h, Motion)
@@ -4158,6 +4280,16 @@ static void layout_children(const ViewNode *node, Realized &r, const std::vector
             w.hidden = !show;
             slot_apply(kids[i].id, kids[i].el, w);
         }
+        if (!layers && node->nchildren > 0 && view_tree_node_has_event(node, "appeared")) {
+            int32_t shown = idx >= 0 ? idx : node->nchildren - 1;
+            if (shown > node->nchildren - 1) shown = node->nchildren - 1;
+            long long key = ((long long)node->children[shown] << 32) | (unsigned int)shown;
+            auto was = s_nav_shown.find(node->id);
+            if (was == s_nav_shown.end() || was->second != key) {
+                s_nav_shown[node->id] = key;
+                s_appeared.push_back(std::make_pair(node->id, shown));
+            }
+        }
     } else {
         for (size_t i = 0; i < kids.size(); i++)
             base_slot(kids[i].id, kids[i].el, kids[i].node, kids[i].vk, Thickness(0));
@@ -4183,7 +4315,12 @@ static void discard_node(int32_t id, bool with_parent = false)
     s_known_text.erase(id);
     s_forced_serial.erase(id);
     s_lists.erase(id);
-    s_pans.erase(id);
+    {
+        auto pan = s_pans.find(id);
+        if (pan != s_pans.end()) { pan_unlock(pan->second); s_pans.erase(pan); }
+    }
+    s_vis.erase(id);
+    s_nav_shown.erase(id);
     s_stat_removed++;
 }
 
@@ -4845,7 +4982,11 @@ static void reset_all(void)
     s_by_element.clear();
     s_more.clear();
     s_lists.clear();
+    for (auto it = s_pans.begin(); it != s_pans.end(); ++it) pan_unlock(it->second);
     s_pans.clear();
+    s_vis.clear();
+    s_nav_shown.clear();
+    s_appeared.clear();
     s_known_text.clear();
     s_forced_serial.clear();
     s_root_id = 0;
@@ -5899,6 +6040,13 @@ static void do_render(void)
             host_log("[azimuth] post-render step failed");
         }
         if (!s_nodes.empty()) s_renders++;
+        /* pages that came into view, and views that came on or went off the screen */
+        if (!s_appeared.empty()) {
+            std::vector<std::pair<int32_t, int32_t> > told;
+            told.swap(s_appeared);
+            for (size_t i = 0; i < told.size(); i++) host_nav_appeared(told[i].first, told[i].second);
+        }
+        try { vis_check(); } catch (...) { }
         /* the lists the guest wants scrolled somewhere */
         if (!s_goto.empty()) {
             std::vector<int32_t> ids;

@@ -77,6 +77,8 @@ void host_long_press(int32_t node_id);
 void host_row_long_press(int32_t list_id, int32_t index);
 void host_row_press_down(int32_t list_id, int32_t index);
 void host_row_press_release(int32_t list_id, const char *why);
+void host_nav_appeared(int32_t nav_id, int32_t index);
+void host_view_visibility(int32_t node_id, int visible);
 
 /* The rows of a list now on screen: Leyline's range {start, end, epoch,
  * scrolling, atEnd, screenStart, screenEnd}; end is one past the last. */

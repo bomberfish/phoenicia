@@ -386,6 +386,47 @@ void host_row_press_release(int32_t list_id, const char *why)
     fprintf(stderr, "[input] rowPressRelease list=%d (%s)\n", (int)list_id, why);
 }
 
+/* A navigator's page came to rest in view (Leyline's f8.settle: appeared
+   {index}), and a view that listens for "visibility" came on or went off
+   the screen (leyline/wc: visibility {visible}). */
+void host_nav_appeared(int32_t nav_id, int32_t index)
+{
+    WireWriter payload;
+    uint8_t *pbuf;
+    size_t plen;
+    ww_init(&payload);
+    ww_object(&payload, 1);
+    ww_u16(&payload, 252);              /* index */
+    ww_integer(&payload, index);
+    pbuf = ww_take(&payload, &plen);
+    if (pbuf) {
+        send_view_event(nav_id, 570, pbuf, plen);   /* appeared */
+        free(pbuf);
+    }
+    fprintf(stderr, "[input] appeared navigator=%d index=%d\n", (int)nav_id, (int)index);
+}
+
+void host_view_visibility(int32_t node_id, int visible)
+{
+    WireWriter payload;
+    uint8_t *pbuf;
+    size_t plen;
+    static int s_logged;
+    ww_init(&payload);
+    ww_object(&payload, 1);
+    ww_u16(&payload, 550);              /* visible */
+    ww_bool(&payload, visible);
+    pbuf = ww_take(&payload, &plen);
+    if (pbuf) {
+        send_view_event(node_id, 678, pbuf, plen);  /* visibility */
+        free(pbuf);
+    }
+    if (s_logged < 200) {
+        s_logged++;
+        fprintf(stderr, "[input] visibility node=%d visible=%d\n", (int)node_id, visible);
+    }
+}
+
 void host_long_press(int32_t node_id)
 {
     WireWriter payload;

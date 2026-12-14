@@ -1447,7 +1447,7 @@ static void dump_node(FILE *out, int32_t id, int depth, int max_depth)
             else if (p->tag == WV_ARR) {
                 int32_t si;
                 fprintf(out, " %u:a[%d", p->key, (int)p->v.arr.count);
-                for (si = 0; si < p->v.arr.count && si < 4; si++)
+                for (si = 0; si < p->v.arr.count && (si < 4 || p->key == PROP_ON); si++)
                     if (p->v.arr.strings && p->v.arr.strings[si]) fprintf(out, ",%.24s", p->v.arr.strings[si]);
                 if (p->v.arr.nwords > 0 && p->v.arr.words) {
                     fprintf(out, "|%d:", (int)p->v.arr.nwords);
