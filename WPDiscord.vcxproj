@@ -62,6 +62,9 @@
       <PreprocessorDefinitions>NDEBUG;_WIN32;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ForcedIncludeFiles>$(ProjectDir)src\host\host_stderr.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
       <Optimization>MaxSpeed</Optimization>
+      <!-- Every phone this is for has a Krait core (Snapdragon S4 Plus, S4 Pro, 600, 800):
+           hardware integer divide and VFPv4.  Not for a Cortex-A5 (Snapdragon S4 Play, 200). -->
+      <AdditionalOptions>/arch:ARMv7VE %(AdditionalOptions)</AdditionalOptions>
       <CompileAsWinRT>true</CompileAsWinRT>
     </ClCompile>
     <Link>
