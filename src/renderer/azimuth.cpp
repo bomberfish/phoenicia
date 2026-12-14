@@ -2590,6 +2590,27 @@ static void list_changed(const ViewNode *node, Realized &r, bool fresh)
        list, one at its top or kept to its end, a view that was jumped */
     if (fresh || L.at_top || (L.stick_end && L.pinned) || !L.has_anchor) L.lead_abs = true;
     list_spacers(node, r, L, L.lead_abs);
+    if (!L.lead_abs && L.has_anchor) {
+        /* Now, before the layout: the spacer above is made what keeps the
+           held row where it was, by the heights of the rows above it as
+           they are (the average for rows not laid out yet).  Left to after
+           the layout, rows taken away above shortened the list first, and
+           the view, clamped to its new end, jumped there. */
+        auto row = L.anchor.Resolve<FrameworkElement>();
+        unsigned int n = r.container->Children->Size;
+        double above = 0;
+        bool found = false;
+        for (unsigned int i = 0; row && i < n; i++) {
+            auto fe = dynamic_cast<FrameworkElement^>(r.container->Children->GetAt(i));
+            if (!fe) continue;
+            if (fe == row) { found = true; break; }
+            above += fe->ActualHeight > 0 ? fe_outer_height(fe) : L.est;
+        }
+        if (found) {
+            double lead = L.anchor_top - L.outer->Margin.Top + L.sv->VerticalOffset - above;
+            if (lead >= 0 && fabs(lead - L.lead->Height) >= 0.5) L.lead->Height = lead;
+        }
+    }
     L.settle = true;
 }
 
