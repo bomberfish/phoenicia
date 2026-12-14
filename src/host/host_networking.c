@@ -794,6 +794,19 @@ static void wp_http_response_handler(int32_t id, int status,
                  error ? ", error: " : "", error ? error : "");
         host_log(lb);
     }
+    /* A refusal (4xx) with a JSON body: Discord's reason, {"message", "code",
+       "errors"}, which names fields and says what is wrong with them.  It
+       carries no credentials; a success's body (the user's data) is never
+       logged. */
+    if (status >= 400 && status < 500 && body && body_len > 1 && body[0] == '{') {
+        char lb[420];
+        size_t i, n = body_len < 360 ? body_len : 360;
+        int at = snprintf(lb, sizeof(lb), "[net] #%d refused: ", (int)id);
+        for (i = 0; i < n && at < (int)sizeof(lb) - 1; i++)
+            lb[at++] = (body[i] >= 32 && body[i] < 127) ? (char)body[i] : '.';
+        lb[at] = 0;
+        host_log(lb);
+    }
     fire_response(id, status, hdr_names, hdr_vals, nhdr, body, body_len, error);
 }
 #endif
