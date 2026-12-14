@@ -4090,6 +4090,8 @@ static bool s_slide_cache;
 static ULONGLONG s_slide_last;          /* the last write that moved something big */
 static double s_slide_began, s_slide_wrote, s_slide_frame_at, s_slide_worst, s_slide_cpu0, s_slide_cpu;
 static int s_slide_frames, s_slide_late33, s_slide_late50;
+extern "C" { extern volatile long g_motion_steps; }
+static long s_slide_steps0, s_slide_steps;
 static std::vector<int32_t> s_slide_nodes;
 static std::map<int32_t, char> s_slide_kind;            /* 1 big, 2 not */
 static std::map<unsigned long long, std::pair<int, int32_t> > s_slide_writes;   /* (kind, channels) -> times, a node */
@@ -4105,8 +4107,8 @@ static void slide_end(void)
         }
     }
     double ms = s_slide_wrote - s_slide_began;
-    _snprintf(lb, sizeof(lb), "[slide] #%d %s: %.0f ms, %d frames (%.1f ms each), worst %.0f ms, over 33 ms: %d, over 50 ms: %d, ui cpu %.0f ms | writes:",
-              s_slide_n, s_slide_cache ? "CACHED" : "plain", ms, s_slide_frames,
+    _snprintf(lb, sizeof(lb), "[slide] #%d %s: %.0f ms, %ld engine steps, %d frames (%.1f ms each), worst %.0f ms, over 33 ms: %d, over 50 ms: %d, ui cpu %.0f ms | writes:",
+              s_slide_n, s_slide_cache ? "CACHED" : "plain", ms, s_slide_steps - s_slide_steps0, s_slide_frames,
               s_slide_frames ? ms / s_slide_frames : 0.0, s_slide_worst, s_slide_late33, s_slide_late50,
               s_slide_cpu - s_slide_cpu0);
     lb[sizeof(lb) - 1] = 0;
@@ -4154,6 +4156,7 @@ static void slide_touch(int32_t id, Realized &r, FrameworkElement^ fe, uint32_t 
         s_slide_cache = (s_slide_n & 1) == 0;
         s_slide_began = perf_now_ms();
         s_slide_cpu0 = perf_cpu_ms();
+        s_slide_steps0 = g_motion_steps;
         s_slide_frames = s_slide_late33 = s_slide_late50 = 0;
         s_slide_worst = 0;
         s_slide_frame_at = 0;
@@ -4173,6 +4176,7 @@ static void slide_touch(int32_t id, Realized &r, FrameworkElement^ fe, uint32_t 
     s_slide_last = GetTickCount64();
     s_slide_wrote = perf_now_ms();
     s_slide_cpu = perf_cpu_ms();
+    s_slide_steps = g_motion_steps;
     if (std::find(s_slide_nodes.begin(), s_slide_nodes.end(), id) == s_slide_nodes.end()) {
         char lb[200];
         s_slide_nodes.push_back(id);
