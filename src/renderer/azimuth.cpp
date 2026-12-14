@@ -2357,6 +2357,13 @@ struct PanState {
     int      decide;                /* 0 none, 1 along x, 2 along y */
     double   decide_distance;
     bool     count_moves;
+    /* a hold-then-drag: the timer for the hold, the finger, what it went
+       down on, and the scrollers kept still while the drag has the touch */
+    Windows::UI::Xaml::DispatcherTimer^ hold_timer;
+    Windows::UI::Xaml::Input::Pointer^ held;
+    Platform::WeakReference src;
+    std::vector<ScrollViewer^> locked;
+    std::vector<ScrollMode> locked_v, locked_h;
     /* the touch */
     bool     tracking, active, failed, hold_pending;
     unsigned pointer;
@@ -2569,6 +2576,72 @@ static bool pan_travel(int32_t id, PanState &P, double ms)
     return true;
 }
 
+/* The touch a hold-then-drag had is over (or never became one): its
+   scrollers scroll again. */
+static void pan_unlock(PanState &P)
+{
+    for (size_t i = 0; i < P.locked.size(); i++) {
+        try {
+            P.locked[i]->VerticalScrollMode = P.locked_v[i];
+            P.locked[i]->HorizontalScrollMode = P.locked_h[i];
+        } catch (...) { }
+    }
+    P.locked.clear();
+    P.locked_v.clear();
+    P.locked_h.clear();
+    if (P.hold_timer) P.hold_timer->Stop();
+    P.held = nullptr;
+}
+
+/* The hold time of a hold-then-drag is up and the finger has stayed put.
+   As Leyline's recogniser does at its timeout (oh/y1 case 0, z1.a,
+   p3.takeTouch): the pan takes the touch from the scrollers under it, and
+   with no ranges for the travel to leave it begins at once, at no travel.
+   No move comes while a finger rests, so this cannot wait for one; and by
+   the first move the phone's scroller would have the finger for good.
+   (The server bar: hold a server, and the drag that follows moves it.) */
+static void pan_hold_due(int32_t id)
+{
+    auto it = s_pans.find(id);
+    auto rit = s_nodes.find(id);
+    if (it == s_pans.end() || rit == s_nodes.end()) return;
+    PanState &P = it->second;
+    if (!P.tracking || !P.hold_pending || P.failed || P.active) return;
+    P.hold_pending = false;
+    UIElement^ el = rit->second.el;
+    UIElement^ first = nullptr;
+    bool cancelled = false, captured = false;
+    DependencyObject^ at = P.src.Resolve<DependencyObject>();
+    for (int guard = 0; at != nullptr && guard < 200; guard++) {
+        if (at == static_cast<DependencyObject^>(el)) break;
+        if (!first) first = dynamic_cast<UIElement^>(at);
+        if (auto sv = dynamic_cast<ScrollViewer^>(at)) {
+            P.locked.push_back(sv);
+            P.locked_v.push_back(sv->VerticalScrollMode);
+            P.locked_h.push_back(sv->HorizontalScrollMode);
+            sv->VerticalScrollMode = ScrollMode::Disabled;
+            sv->HorizontalScrollMode = ScrollMode::Disabled;
+        }
+        at = VisualTreeHelper::GetParent(at);
+    }
+    try { if (first) cancelled = first->CancelDirectManipulations(); } catch (...) { }
+    try { if (P.held) captured = el->CapturePointer(P.held); } catch (...) { }
+    bool ranged = P.active_x.present || P.active_y.present || P.fail_x.present || P.fail_y.present;
+    if (!ranged) {
+        P.active = true;
+        P.begin_moves = P.moves;
+        P.off_x = P.off_y = 0;
+        press_hide();
+        pan_send(id, P, 1);
+    }
+    char lb[200];
+    _snprintf(lb, sizeof(lb), "[pan] node %d: held %.0f ms; %s; %u scrollers stilled, manipulation %s, pointer %s",
+              (int)id, P.hold_ms, ranged ? "waits for the travel to leave its ranges" : "begins",
+              (unsigned)P.locked.size(), cancelled ? "cancelled" : "not cancelled", captured ? "captured" : "not captured");
+    lb[sizeof(lb) - 1] = 0;
+    host_log(lb);
+}
+
 static void pan_pressed(int32_t id, UIElement^ el, PointerRoutedEventArgs^ e)
 {
     auto it = s_pans.find(id);
@@ -2604,6 +2677,24 @@ static void pan_pressed(int32_t id, UIElement^ el, PointerRoutedEventArgs^ e)
     P.hold_pending = !P.failed && P.hold_ms > 0;
     P.vn = 0;
     pan_sample(P, P.down_ms);
+    pan_unlock(P);
+    if (P.hold_pending) {
+        P.held = e->Pointer;
+        P.src = Platform::WeakReference(e->OriginalSource);
+        if (!P.hold_timer) {
+            P.hold_timer = ref new DispatcherTimer();
+            P.hold_timer->Tick += ref new Windows::Foundation::EventHandler<Object^>(
+                [id](Object^, Object^) {
+                    auto p = s_pans.find(id);
+                    if (p != s_pans.end() && p->second.hold_timer) p->second.hold_timer->Stop();
+                    try { pan_hold_due(id); } catch (...) { host_log("[pan] the hold threw"); }
+                });
+        }
+        Windows::Foundation::TimeSpan ts;
+        ts.Duration = (long long)(P.hold_ms * 10000.0);
+        P.hold_timer->Interval = ts;
+        P.hold_timer->Start();
+    }
 }
 
 static void pan_moved(int32_t id, UIElement^ el, PointerRoutedEventArgs^ e)
@@ -2672,11 +2763,19 @@ static void pan_released(int32_t id, UIElement^ el, PointerRoutedEventArgs^ e, b
         }
         pan_send(id, P, up ? 3 : 4);
         e->Handled = true;
+        if (P.hold_ms > 0) {
+            char lb[120];
+            _snprintf(lb, sizeof(lb), "[pan] node %d: the held drag %s at %.0f,%.0f", (int)id,
+                      up ? "ended" : "was cancelled", P.tr_x - P.off_x, P.tr_y - P.off_y);
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+        }
     }
     bool was_active = P.active;
     P.active = false;
     P.tracking = false;
     P.vn = 0;
+    pan_unlock(P);
     if (was_active) {
         try { el->ReleasePointerCapture(e->Pointer); } catch (...) { }
     }
@@ -2691,6 +2790,7 @@ static void pan_update(const ViewNode *node, Realized &r)
     if (!wants) {
         if (it != s_pans.end()) {
             if (it->second.active) pan_send(node->id, it->second, 4);
+            pan_unlock(it->second);
             it->second.tracking = it->second.active = false;
             it->second.failed = true;       /* the hooks stay on the element, with nothing to do */
         }
@@ -2703,6 +2803,17 @@ static void pan_update(const ViewNode *node, Realized &r)
     }
     PanState &P = it->second;
     pan_configure(P, node);
+    if (P.hold_ms > 0) {
+        static std::set<int32_t> s_said;
+        if (s_said.size() < 20 && s_said.insert(node->id).second) {
+            char lb[200];
+            _snprintf(lb, sizeof(lb), "[pan] node %d is a hold-then-drag: %.0f ms, axis %d, ranges x%d y%d fail x%d y%d, %u hit rects",
+                      (int)node->id, P.hold_ms, P.axis, (int)P.active_x.present, (int)P.active_y.present,
+                      (int)P.fail_x.present, (int)P.fail_y.present, (unsigned)P.hit.size());
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+        }
+    }
     bool sideways = pan_sideways(P);
     if (sideways != P.by_manip || !P.hooked) {
         if (!P.tracking) P.by_manip = sideways;
