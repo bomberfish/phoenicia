@@ -600,6 +600,18 @@ static void start_request(const FrameHdr *hdr, const uint8_t *body, size_t body_
                      req.hdr_count, (unsigned)req.body_len);
             host_log(lb);
         }
+        /* A message search's body (its filters and tabs, no credentials):
+           the tabs request is refused for a value in it, and the log has to
+           show what the guest put there. */
+        if (req.body && req.body_len > 1 && strstr(req.url, "/messages/search")) {
+            char lb[1100];
+            size_t i, n = req.body_len < 1000 ? req.body_len : 1000;
+            int at = snprintf(lb, sizeof(lb), "[net] #%d search body: ", (int)id);
+            for (i = 0; i < n && at < (int)sizeof(lb) - 1; i++)
+                lb[at++] = (req.body[i] >= 32 && req.body[i] < 127) ? (char)req.body[i] : '.';
+            lb[at] = 0;
+            host_log(lb);
+        }
         wp_http_send(&req);
         /* wp_http_send takes a shallow copy — its async callback
            owns the malloc'd data and calls free_request(). Do NOT
