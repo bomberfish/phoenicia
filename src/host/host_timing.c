@@ -3,217 +3,212 @@
  * Host module: Timing (57) — Binary wire protocol
  *
  * Methods:
- *   234 = clearTimer (Id)
- *   235 = setTimer   (Id, Delay)
+ *   234 = clearTimer {id}
+ *   235 = setTimer   {id, delay ms, wake}
  *
- * Timer expiry fires host event 321 (same as Networking) with timer ID.
- * On dev (non-WP8.1), uses pthreads + usleep. On WP8.1, uses CreateTimerQueueTimer.
+ * When a timer runs out the guest gets the timer event, 368 {id} (Leyline
+ * mh/oh.java "TimerEvent"; modules/jm.java posts it from the runnable it
+ * delays).  Setting a timer that is already set replaces it.
  *
- * Wire keys: Id=417, Delay=438
+ * Until this was sent nothing the guest timed ever happened: the ack that
+ * marks a channel read, for one, is queued three seconds ahead and sent by
+ * a timer (libdiscord read_ack, start_ack_timer).
+ *
+ * One thread keeps all the timers: it sleeps until the nearest is due.
+ *
+ * Wire keys: id=417, delay=438
  */
 #include "bridge.h"
 #include "bridge_modules.h"
+#include "host_events.h"
 #include "wire.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define MAX_TIMERS 256
+#define EV_TIMER   368
 
 typedef struct {
-    int32_t id;
-    int64_t delay_ms;
-    int active;
-#ifdef _WIN32
-    HANDLE cancel_event;    /* owned by the timer thread; valid while set here */
-#else
-    int cancelled;
-#endif
+    int32_t  id;
+    int      active;
+    uint64_t due;       /* on the clock of now_ms() */
 } TimerSlot;
 
 static TimerSlot g_timers[MAX_TIMERS];
+static unsigned g_sets, g_fires;
 
 #ifdef _WIN32
 #include <windows.h>
 static CRITICAL_SECTION g_timing_lock;
-static int g_lock_init = 0;
-#define TIMING_LOCK()   do { if (!g_lock_init) { InitializeCriticalSectionEx(&g_timing_lock, 0, 0); g_lock_init = 1; } EnterCriticalSection(&g_timing_lock); } while(0)
+static volatile LONG g_lock_state;      /* 0 not made, 1 being made, 2 there */
+static HANDLE g_wake;                   /* the table changed */
+static int g_thread_up;
+
+static void timing_lock(void)
+{
+    while (g_lock_state != 2) {
+        if (InterlockedCompareExchange(&g_lock_state, 1, 0) == 0) {
+            InitializeCriticalSectionEx(&g_timing_lock, 0, 0);
+            g_wake = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
+            InterlockedExchange(&g_lock_state, 2);
+        } else {
+            Sleep(0);
+        }
+    }
+    EnterCriticalSection(&g_timing_lock);
+}
+#define TIMING_LOCK()   timing_lock()
 #define TIMING_UNLOCK() LeaveCriticalSection(&g_timing_lock)
+static uint64_t now_ms(void) { return GetTickCount64(); }
 #else
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 static pthread_mutex_t g_timing_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_thread_up;
 #define TIMING_LOCK()   pthread_mutex_lock(&g_timing_lock)
 #define TIMING_UNLOCK() pthread_mutex_unlock(&g_timing_lock)
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+}
 #endif
 
-/* Callback context for host event delivery */
-static void (*g_timer_fire_fn)(int32_t id, void *ctx) = NULL;
-static void *g_timer_fire_ctx = NULL;
-
-void host_timing_set_callback(void (*fn)(int32_t id, void *ctx), void *ctx)
+/* The guest is told: timer event {id}. */
+static void fire(int32_t id)
 {
-    g_timer_fire_fn = fn;
-    g_timer_fire_ctx = ctx;
+    WireWriter w;
+    uint8_t *args;
+    size_t args_len;
+    ww_init(&w);
+    ww_object(&w, 1);
+    ww_u16(&w, 417);
+    ww_long_integer(&w, id);
+    args = ww_take(&w, &args_len);
+    if (args) {
+        host_send_event(EV_TIMER, args, args_len, NULL, 0);
+        free(args);
+    }
+    if (++g_fires <= 60 || g_fires % 1000 == 0)
+        fprintf(stderr, "[timing] timer %d ran out (%u so far)\n", (int)id, g_fires);
 }
 
-static TimerSlot *find_timer(int32_t id)
+/* Take the timers that are due out of the table, earliest first; how long
+   until the next one after them (-1: none is set). */
+static int take_due(int32_t *ids, int max, int64_t *wait_ms)
 {
-    int i;
+    uint64_t now = now_ms(), next = 0;
+    int n = 0, i, any = 0;
+
+    TIMING_LOCK();
+    for (;;) {
+        TimerSlot *first = NULL;
+        for (i = 0; i < MAX_TIMERS; i++) {
+            TimerSlot *t = &g_timers[i];
+            if (!t->active || t->due > now) continue;
+            if (!first || t->due < first->due || (t->due == first->due && t->id < first->id)) first = t;
+        }
+        if (!first || n >= max) break;
+        first->active = 0;
+        ids[n++] = first->id;
+    }
     for (i = 0; i < MAX_TIMERS; i++) {
-        if (g_timers[i].active && g_timers[i].id == id)
-            return &g_timers[i];
+        TimerSlot *t = &g_timers[i];
+        if (!t->active) continue;
+        if (!any || t->due < next) next = t->due;
+        any = 1;
+    }
+    TIMING_UNLOCK();
+    *wait_ms = !any ? -1 : next > now ? (int64_t)(next - now) : 0;
+    return n;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI timing_thread(LPVOID param)
+{
+    (void)param;
+    for (;;) {
+        int32_t ids[32];
+        int64_t wait;
+        int n = take_due(ids, 32, &wait), i;
+        for (i = 0; i < n; i++) fire(ids[i]);
+        if (n == 32) continue;                      /* there may be more */
+        WaitForSingleObjectEx(g_wake, wait < 0 ? INFINITE : wait > 0x7FFFFFF ? 0x7FFFFFF : (DWORD)wait, FALSE);
+    }
+    return 0;
+}
+
+static void timing_changed(void)        /* with the lock held */
+{
+    if (!g_thread_up) {
+        HANDLE th = CreateThread(NULL, 64 * 1024, timing_thread, NULL, 0, NULL);
+        if (th) { CloseHandle(th); g_thread_up = 1; }
+    }
+    SetEvent(g_wake);
+}
+#else
+static void *timing_thread(void *param)
+{
+    (void)param;
+    for (;;) {
+        int32_t ids[32];
+        int64_t wait;
+        int n = take_due(ids, 32, &wait), i;
+        for (i = 0; i < n; i++) fire(ids[i]);
+        if (n == 32) continue;
+        usleep(wait < 0 || wait > 5 ? 5000 : (useconds_t)(wait * 1000));    /* the table is looked at again */
     }
     return NULL;
 }
+
+static void timing_changed(void)
+{
+    if (!g_thread_up) {
+        pthread_t th;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&th, &attr, timing_thread, NULL) == 0) g_thread_up = 1;
+        pthread_attr_destroy(&attr);
+    }
+}
+#endif
 
 static void clear_timer(int32_t id)
 {
-    TimerSlot *t;
-    TIMING_LOCK();
-    t = find_timer(id);
-    if (t) {
-#ifdef _WIN32
-        /* Wake the timer thread and forget the slot.  Never wait for the
-           thread here: it needs this lock to finish, so joining it while
-           holding the lock deadlocks the guest's main thread (seen on
-           device as a frozen tick loop inside Timing.clearTimer). */
-        if (t->cancel_event)
-            SetEvent(t->cancel_event);
-        t->cancel_event = NULL;
-#else
-        t->cancelled = 1;
-#endif
-        t->active = 0;
-    }
-    TIMING_UNLOCK();
-}
-
-#ifdef _WIN32
-typedef struct {
-    int32_t id;
-    int64_t delay_ms;
-    HANDLE  evt;
-} TimerArgs;
-
-static DWORD WINAPI timer_thread_proc(LPVOID param)
-{
-    TimerArgs *a = (TimerArgs *)param;
-    TimerSlot *t;
-    int fire = 0;
     int i;
-
-    if (a->delay_ms > 0)
-        WaitForSingleObjectEx(a->evt, a->delay_ms > 0x7FFFFFFF ? 0x7FFFFFFF : (DWORD)a->delay_ms, FALSE);
-
-    /* Still our slot (same event handle)?  Then the timer was not cleared
-       or replaced, and it fires. */
     TIMING_LOCK();
-    t = NULL;
-    for (i = 0; i < MAX_TIMERS; i++) {
-        if (g_timers[i].active && g_timers[i].cancel_event == a->evt) {
-            t = &g_timers[i];
-            break;
-        }
-    }
-    if (t) {
-        t->active = 0;
-        t->cancel_event = NULL;
-        fire = 1;
-    }
+    for (i = 0; i < MAX_TIMERS; i++)
+        if (g_timers[i].active && g_timers[i].id == id) g_timers[i].active = 0;
     TIMING_UNLOCK();
-
-    if (fire && g_timer_fire_fn)
-        g_timer_fire_fn(a->id, g_timer_fire_ctx);
-    CloseHandle(a->evt);
-    free(a);
-    return 0;
 }
-#else
-static void *timer_thread(void *param)
-{
-    int32_t id = (int32_t)(intptr_t)param;
-    int64_t delay_ms;
-    TimerSlot *t;
-
-    TIMING_LOCK();
-    t = find_timer(id);
-    delay_ms = t ? t->delay_ms : 0;
-    TIMING_UNLOCK();
-
-    if (delay_ms > 0)
-        usleep((useconds_t)(delay_ms * 1000));
-
-    TIMING_LOCK();
-    t = find_timer(id);
-    if (t && !t->cancelled) {
-        t->active = 0;
-        TIMING_UNLOCK();
-        if (g_timer_fire_fn)
-            g_timer_fire_fn(id, g_timer_fire_ctx);
-    } else {
-        TIMING_UNLOCK();
-    }
-
-    return NULL;
-}
-#endif
 
 static void set_timer(int32_t id, int64_t delay_ms)
 {
     TimerSlot *slot = NULL;
     int i;
 
-    clear_timer(id);
-
+    if (delay_ms < 0) delay_ms = 0;
     TIMING_LOCK();
     for (i = 0; i < MAX_TIMERS; i++) {
-        if (!g_timers[i].active) {
-            slot = &g_timers[i];
-            break;
-        }
+        if (g_timers[i].active && g_timers[i].id == id) { slot = &g_timers[i]; break; }
+        if (!g_timers[i].active && !slot) slot = &g_timers[i];
     }
-    if (!slot) {
-        TIMING_UNLOCK();
-        return;
-    }
-
-    slot->id = id;
-    slot->delay_ms = delay_ms;
-    slot->active = 1;
-
-#ifdef _WIN32
-    {
-        TimerArgs *ta = (TimerArgs *)malloc(sizeof(*ta));
-        HANDLE th = NULL;
-        if (ta) {
-            ta->id = id;
-            ta->delay_ms = delay_ms;
-            ta->evt = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
-            slot->cancel_event = ta->evt;
-            th = CreateThread(NULL, 0, timer_thread_proc, ta, 0, NULL);
-        }
-        if (th) {
-            CloseHandle(th);
-        } else {
-            slot->active = 0;
-            slot->cancel_event = NULL;
-            if (ta) { if (ta->evt) CloseHandle(ta->evt); free(ta); }
-        }
+    if (slot) {
+        slot->id = id;
+        slot->due = now_ms() + (uint64_t)delay_ms;
+        slot->active = 1;
+        timing_changed();
     }
     TIMING_UNLOCK();
-#else
-    slot->cancelled = 0;
-    TIMING_UNLOCK();
-    {
-        pthread_t th;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        pthread_create(&th, &attr, timer_thread, (void *)(intptr_t)id);
-        pthread_attr_destroy(&attr);
-    }
-#endif
+    if (!slot)
+        fprintf(stderr, "[timing] no room for timer %d\n", (int)id);
+    else if (++g_sets <= 60 || g_sets % 1000 == 0)
+        fprintf(stderr, "[timing] timer %d set for %lld ms (%u so far)\n", (int)id, (long long)delay_ms, g_sets);
 }
 
 static jobject timing_handler(JNIEnv *env, const FrameHdr *hdr, void *ctx)
