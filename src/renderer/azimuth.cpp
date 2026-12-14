@@ -1935,7 +1935,7 @@ static void list_report(int32_t id, bool scrolling, bool force)
     double rows_top = list_rows_top(L);
     double est = L.est > 1 ? L.est : 1;
     int32_t start = -1, end = -1;
-    double top = rows_top;
+    double top = rows_top, last_top = 0, last_h = 0;
     unsigned int n = r.container->Children->Size;
     for (unsigned int i = 0; i < n; i++) {
         auto fe = dynamic_cast<FrameworkElement^>(r.container->Children->GetAt(i));
@@ -1944,6 +1944,8 @@ static void list_report(int32_t id, bool scrolling, bool force)
             if (start < 0) start = L.first + (int32_t)i;
             end = L.first + (int32_t)i + 1;
         }
+        last_top = top;
+        last_h = h;
         top += h;
     }
     double rows_bottom = top;
@@ -1970,7 +1972,16 @@ static void list_report(int32_t id, bool scrolling, bool force)
     if (start >= L.count) start = L.count - 1;
     if (end > L.count) end = L.count;
 
-    bool at_end = end >= L.count && L.sv->VerticalOffset >= L.sv->ScrollableHeight - 1.5;
+    /* As Leyline has it (e0.x): the last row laid out is a tenth or more
+       on screen.  Requiring the very end of the scroll range as well
+       (within 1.5 px) left the chat, whose bottom padding keeps it short
+       of that, never at its end: the guest then never marked a channel
+       read by its having been scrolled to the bottom. */
+    bool at_end = false;
+    if (n > 0 && last_h > 0 && end >= L.count && L.first + (int32_t)n >= L.count) {
+        double seen = (last_top + last_h < vh ? last_top + last_h : vh) - (last_top > 0 ? last_top : 0);
+        at_end = seen > 0 && seen * 10 >= last_h;
+    }
     if (wants_range && (force || !L.sent || L.sent_start != start || L.sent_end != end ||
                         L.sent_at_end != at_end)) {
         L.sent = true;
