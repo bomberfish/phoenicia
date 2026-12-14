@@ -33,6 +33,7 @@
 #include <limits>
 #include <memory>
 #include <vector>
+#include <algorithm>
 #include <math.h>
 #include <stddef.h>
 #include <ppltasks.h>
@@ -1318,6 +1319,76 @@ static void thumb_pump(void)
     }
 }
 
+/* ---- Pictures from the web ----
+ * Given a UriSource, XAML sets each download up on the UI thread through
+ * the system's network broker (urlmon, RPC), and the stall watch found the
+ * UI thread waiting there for much of a slow frame.  So a picture from the
+ * web is fetched by HttpClient, whose work is off the UI thread, and
+ * decoded with SetSourceAsync; and there is one BitmapImage per address
+ * and decode size, shared by every brush that shows it (an avatar or an
+ * emoji is on the screen many times over). */
+struct WebPic { Imaging::BitmapImage^ bmp; ULONGLONG used; };
+static std::map<std::string, WebPic> s_web_pics;
+
+static void web_pics_trim(void)
+{
+    if (s_web_pics.size() <= 400) return;
+    /* the least lately asked for go; a brush that shows one keeps it */
+    std::vector<std::pair<ULONGLONG, std::string> > by_age;
+    for (auto it = s_web_pics.begin(); it != s_web_pics.end(); ++it)
+        by_age.push_back(std::make_pair(it->second.used, it->first));
+    std::sort(by_age.begin(), by_age.end());
+    for (size_t i = 0; i < 100 && i < by_age.size(); i++) s_web_pics.erase(by_age[i].second);
+}
+
+static Imaging::BitmapImage^ web_pic(const std::string &url, int dw, int dh)
+{
+    char sz[32];
+    _snprintf(sz, sizeof(sz), "|%dx%d", dw, dh);
+    sz[sizeof(sz) - 1] = 0;
+    std::string key = url + sz;
+    auto hit = s_web_pics.find(key);
+    if (hit != s_web_pics.end()) {
+        hit->second.used = GetTickCount64();
+        return hit->second.bmp;
+    }
+    auto bmp = ref new Imaging::BitmapImage();
+    if (dw > 0) bmp->DecodePixelWidth = dw;
+    else if (dh > 0) bmp->DecodePixelHeight = dh;
+    auto uri = ref new Windows::Foundation::Uri(to_pstr(url.c_str()));
+    if (url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0) {
+        static Windows::Web::Http::HttpClient^ s_http;
+        if (!s_http) s_http = ref new Windows::Web::Http::HttpClient();
+        concurrency::create_task(s_http->GetBufferAsync(uri))
+            .then([](Windows::Storage::Streams::IBuffer^ buf) {
+                auto ms = ref new Windows::Storage::Streams::InMemoryRandomAccessStream();
+                return concurrency::create_task(ms->WriteAsync(buf)).then([ms](unsigned int) {
+                    ms->Seek(0);
+                    return ms;
+                });
+            })
+            .then([bmp, uri](concurrency::task<Windows::Storage::Streams::InMemoryRandomAccessStream^> t) {
+                try {
+                    auto ms = t.get();
+                    concurrency::create_task(bmp->SetSourceAsync(ms)).then([](concurrency::task<void> d) {
+                        try { d.get(); } catch (...) { }
+                    });
+                } catch (...) {
+                    /* the fetch failed: let XAML try it its own way */
+                    try { bmp->UriSource = uri; } catch (...) { }
+                }
+            });
+    } else {
+        bmp->UriSource = uri;       /* the package's or the app's own files: no broker */
+    }
+    WebPic p;
+    p.bmp = bmp;
+    p.used = GetTickCount64();
+    web_pics_trim();
+    s_web_pics[key] = p;
+    return bmp;
+}
+
 /* An image is a Border painted with an ImageBrush: the brush gives the
    fit modes, and the border's corner radius rounds it (avatars are
    radius 9999), which a bare Image cannot do on 8.1.
@@ -1504,13 +1575,14 @@ static void apply_image(Border^ box, const ViewNode *node, bool fresh)
         return;     /* data: and the like: not loadable yet */
 
     try {
-        auto bmp = ref new Imaging::BitmapImage();
         /* decode no larger than shown: the 1020 has little memory to spare */
         double scale = view_scale();
+        int dw = 0, dh = 0;
         if (has_w && has_h && w > 0 && h > 0 && !fill_w && !fill_h) {
-            if (w >= h) bmp->DecodePixelWidth = (int)(w * scale + 0.5);
-            else bmp->DecodePixelHeight = (int)(h * scale + 0.5);
+            if (w >= h) dw = (int)(w * scale + 0.5);
+            else dh = (int)(h * scale + 0.5);
         }
+        auto bmp = web_pic(decodable_url(src), dw, dh);
         if (!has_w || !has_h) {
             /* natural size, in dp, once the bitmap is known */
             bool nat_w = !has_w && !fill_w, nat_h = !has_h && !fill_h;
@@ -1522,10 +1594,9 @@ static void apply_image(Border^ box, const ViewNode *node, bool fresh)
                     if (nat_w) b->Width = bmp->PixelWidth / scale;
                     if (nat_h) b->Height = bmp->PixelHeight / scale;
                 });
-            if (nat_w) box->Width = 0;
-            if (nat_h) box->Height = 0;
+            if (nat_w) box->Width = bmp->PixelWidth > 0 ? bmp->PixelWidth / scale : 0;   /* shared: it may be in */
+            if (nat_h) box->Height = bmp->PixelHeight > 0 ? bmp->PixelHeight / scale : 0;
         }
-        bmp->UriSource = ref new Windows::Foundation::Uri(to_pstr(decodable_url(src).c_str()));
         brush->ImageSource = bmp;
     } catch (...) {
     }
@@ -5340,6 +5411,15 @@ WINBASEAPI BOOL WINAPI GetProcessTimes(HANDLE, LPFILETIME, LPFILETIME, LPFILETIM
 }
 static volatile double s_ui_beat;
 static HANDLE s_ui_thread;
+static uintptr_t s_app_lo, s_app_hi, s_xaml_lo, s_xaml_hi;     /* known once seen */
+
+static uintptr_t image_size(uintptr_t base)
+{
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    const IMAGE_NT_HEADERS32 *nt = (const IMAGE_NT_HEADERS32 *)(base + dos->e_lfanew);
+    return nt->Signature == IMAGE_NT_SIGNATURE ? nt->OptionalHeader.SizeOfImage : 0;
+}
 
 static void module_of(uintptr_t pc, char *out, size_t n, uintptr_t *base_out)
 {
@@ -5358,6 +5438,7 @@ static void module_of(uintptr_t pc, char *out, size_t n, uintptr_t *base_out)
     {
         MEMORY_BASIC_INFORMATION self;
         if (VirtualQuery((void *)&module_of, &self, sizeof(self)) && (uintptr_t)self.AllocationBase == base) {
+            if (!s_app_lo) { s_app_lo = base; s_app_hi = base + image_size(base); }
             _snprintf(out, n, "app");
             return;
         }
@@ -5372,6 +5453,7 @@ static void module_of(uintptr_t pc, char *out, size_t n, uintptr_t *base_out)
     const IMAGE_EXPORT_DIRECTORY *ex = (const IMAGE_EXPORT_DIRECTORY *)(base + ed.VirtualAddress);
     _snprintf(out, n, "%s", (const char *)(base + ex->Name));
     out[n - 1] = 0;
+    if (!s_xaml_lo && !_stricmp(out, "windows.ui.xaml.dll")) { s_xaml_lo = base; s_xaml_hi = base + image_size(base); }
 }
 
 static double ft_ms(const FILETIME &f) { return (double)(((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime) / 10000.0; }
@@ -5421,7 +5503,8 @@ static DWORD WINAPI ui_watch_proc(LPVOID)
     bool stalled = false;
     double began = 0, beat0 = 0, cpu0 = 0, app0 = 0;
     int samples = 0, logs = 0, nphase = 0, nmod = 0, npc = 0;
-    Tally phase[12], mod[16], pcs[48];
+    Tally phase[12], mod[16], pcs[48], waits[32];
+    int nwait = 0;
     for (;;) {
         Sleep(4);
         double beat = s_ui_beat, now = perf_now_ms();
@@ -5433,7 +5516,7 @@ static DWORD WINAPI ui_watch_proc(LPVOID)
             beat0 = beat;
             cpu0 = ui_cpu_ms();
             app0 = app_cpu_ms();
-            samples = nphase = nmod = npc = 0;
+            samples = nphase = nmod = npc = nwait = 0;
         }
         if (beat != beat0) {
             double ms = beat - began;
@@ -5449,6 +5532,10 @@ static DWORD WINAPI ui_watch_proc(LPVOID)
             tally_text(lb, sizeof(lb), mod, nmod, 6);
             strncat_s(lb, sizeof(lb), " | at:", _TRUNCATE);
             tally_text(lb, sizeof(lb), pcs, npc, 8);
+            if (nwait) {
+                strncat_s(lb, sizeof(lb), " | waits from:", _TRUNCATE);
+                tally_text(lb, sizeof(lb), waits, nwait, 6);
+            }
             host_log(lb);
             continue;
         }
@@ -5457,8 +5544,19 @@ static DWORD WINAPI ui_watch_proc(LPVOID)
         memset(&c, 0, sizeof(c));
         c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
         const char *ph = g_ui_phase;
+        uint32_t stack[256];
+        int nstack = 0;
         if (SuspendThread(s_ui_thread) == (DWORD)-1) continue;
         BOOL got = GetThreadContext(s_ui_thread, &c);
+        if (got) {
+            /* copied while it is frozen; the scan for callers comes after */
+            MEMORY_BASIC_INFORMATION smb;
+            const uint32_t *sp = (const uint32_t *)(uintptr_t)(c.Sp & ~3u);
+            if (VirtualQuery(sp, &smb, sizeof(smb)) && smb.State == MEM_COMMIT) {
+                const uint32_t *end = (const uint32_t *)((const uint8_t *)smb.BaseAddress + smb.RegionSize);
+                while (nstack < 256 && sp + nstack < end) { stack[nstack] = sp[nstack]; nstack++; }
+            }
+        }
         ResumeThread(s_ui_thread);
         if (!got) continue;
         samples++;
@@ -5474,6 +5572,22 @@ static DWORD WINAPI ui_watch_proc(LPVOID)
                   ml, (unsigned)(((uintptr_t)c.Lr - lbase) & ~0xFFu));
         at[sizeof(at) - 1] = 0;
         tally(pcs, 48, &npc, at);
+        /* outside the app and XAML (a wait, a call to another process):
+           the nearest return into the app, and into XAML, on its stack */
+        if (strcmp(m, "app") && _stricmp(m, "windows.ui.xaml.dll")) {
+            uint32_t in_app = 0, in_xaml = 0;
+            for (int k = 0; k < nstack && (!in_app || !in_xaml); k++) {
+                uint32_t v = stack[k];
+                if (!in_app && s_app_lo && v > s_app_lo && v < s_app_hi && (v & 1)) in_app = v;
+                if (!in_xaml && s_xaml_lo && v > s_xaml_lo && v < s_xaml_hi && (v & 1)) in_xaml = v;
+            }
+            char wk[48];
+            if (in_app) _snprintf(wk, sizeof(wk), "app+%x", (unsigned)((in_app - s_app_lo) & ~0xFu));
+            else if (in_xaml) _snprintf(wk, sizeof(wk), "xaml+%x", (unsigned)((in_xaml - s_xaml_lo) & ~0xFu));
+            else _snprintf(wk, sizeof(wk), "neither");
+            wk[sizeof(wk) - 1] = 0;
+            tally(waits, 32, &nwait, wk);
+        }
     }
     return 0;
 }
@@ -5484,6 +5598,11 @@ static void perf_start(void)
     if (started) return;
     started = true;
     g_ui_tid = GetCurrentThreadId();
+    {
+        char m[48];
+        uintptr_t base;
+        module_of((uintptr_t)&perf_start, m, sizeof(m), &base);     /* notes the app's range */
+    }
     if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &s_ui_thread,
                         0, FALSE, DUPLICATE_SAME_ACCESS)) {
         HANDLE w = CreateThread(NULL, 64 * 1024, ui_watch_proc, NULL, 0, NULL);
