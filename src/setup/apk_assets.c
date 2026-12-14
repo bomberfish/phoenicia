@@ -342,6 +342,22 @@ int apk_assets_resolve_drawable(const char *name, char *out_path, size_t n,
     akey.name = name;
     a = s_alias ? (const Alias *)bsearch(&akey, s_alias, s_nalias, sizeof(Alias), cmp_alias) : NULL;
     if (a) res = a->res;
+    else if (!strncmp(name, "ic_mana_", 8) && strlen(name) < 120) {
+        /* Not every ic_mana_ icon is in the alias table (the microphone of
+           the voice message button is not), but 385 of the 417 that are
+           follow one rule: ic_mana_x_y is the redesign's "xyicon", and
+           ic_mana_x__secondary its "xiconsecondary". */
+        static char made[200];
+        const char *p = name + 8, *sec = strstr(p, "__secondary");
+        size_t k = 0, end = sec ? (size_t)(sec - p) : strlen(p);
+        int n = snprintf(made, sizeof(made), "design_components_icon_native_redesign_generated_images_");
+        k = (size_t)(n > 0 ? n : 0);
+        for (size_t i = 0; i < end && k + 16 < sizeof(made); i++)
+            if (p[i] != '_') made[k++] = p[i];
+        made[k] = 0;
+        strncat(made, sec ? "iconsecondary" : "icon", sizeof(made) - strlen(made) - 1);
+        res = made;
+    }
 
     /* smallest bucket at or above the device's density */
     {
