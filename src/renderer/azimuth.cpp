@@ -2154,7 +2154,12 @@ static void press_layer_attach(void)
  * Here the rows sit in a StackPanel between two spacers that stand in for
  * the rows before and after the window, each as tall as the average row
  * that is present, so the scroll extent is that of the whole list.  When
- * the window moves, one row that was on screen is held where it was. */
+ * the window moves, one row that was on screen is held where it was: by
+ * making the spacer above as much taller or shorter as the rows above it
+ * came to, not by moving the view.  The view is the finger's while it
+ * drags, and moving it then (ChangeView) is what made the list jump about
+ * as it was scrolled; the spacer above is a guess anyway, and is put right
+ * (with the view moved to match) only at the top, when the finger is off. */
 
 struct ListState {
     ScrollViewer^ sv;
@@ -2181,6 +2186,9 @@ struct ListState {
     int32_t       sent_start, sent_end;
     bool          sent_at_end;
     bool          near_start;
+    bool          lead_abs;     /* the spacer above is set from the guess (not held to the rows) */
+    bool          manip;        /* a finger (or what it set going) moves the view */
+    bool          fix_due;      /* the spacer above is to be put right when it stops */
 };
 static std::map<int32_t, ListState> s_lists;
 
@@ -2216,8 +2224,10 @@ static bool list_row_top(ListState &L, Panel^ rows, FrameworkElement^ row, doubl
     return false;
 }
 
-/* Sizes the two spacers from the node's first/count.  True if one changed. */
-static bool list_spacers(const ViewNode *node, Realized &r, ListState &L)
+/* Sizes the two spacers from the node's first/count: the one below always,
+   the one above only with lead (else it is held to the rows, list_settle).
+   True if one changed. */
+static bool list_spacers(const ViewNode *node, Realized &r, ListState &L, bool lead_too)
 {
     double v = 0;
     L.first = (prop_number(node, PROP_FIRST, &v) && v > 0 ? (int32_t)v : 0) + L.skip;
@@ -2239,7 +2249,7 @@ static bool list_spacers(const ViewNode *node, Realized &r, ListState &L)
     double lead = L.first * L.est;
     double trail = (L.count - L.first - L.nrows) * L.est;
     bool changed = false;
-    if (fabs(L.lead->Height - lead) >= 0.5 || L.lead->Height != L.lead->Height) {
+    if (lead_too && (fabs(L.lead->Height - lead) >= 0.5 || L.lead->Height != L.lead->Height)) {
         L.lead->Height = lead;
         changed = true;
     }
@@ -2449,7 +2459,9 @@ static void list_goto(int32_t id, Realized &r, ListState &L)
     double est = L.est > 1 ? L.est : 48, top, height = est;
     bool laid = false;                      /* the row is here, with a size */
     if (index < L.first) {
-        top = L.outer->Margin.Top + index * est;
+        /* the spacer above stands for rows first-1 back to 0, from its bottom */
+        top = L.outer->Margin.Top + L.lead->ActualHeight - (L.first - index) * est;
+        if (top < L.outer->Margin.Top) top = L.outer->Margin.Top;
     } else {
         /* past the rows before the window, and the rows here up to it */
         top = L.outer->Margin.Top + L.lead->ActualHeight;
@@ -2501,10 +2513,9 @@ static void list_settle(int32_t id)
     bool changed = false;
     view_tree_lock();
     const ViewNode *node = view_tree_get(id);
-    if (node) changed = list_spacers(node, r, L);
+    if (node) changed = list_spacers(node, r, L, L.lead_abs);
     view_tree_unlock();
     if (!node || changed) return;           /* laid out again shortly */
-    L.settle = false;
 
     if (L.stick_end && L.pinned) {
         if (L.sv->VerticalOffset < L.sv->ScrollableHeight - 0.5)
@@ -2515,10 +2526,46 @@ static void list_settle(int32_t id)
     } else if (L.has_anchor) {
         auto row = L.anchor.Resolve<FrameworkElement>();
         double top = 0;
-        if (row && list_row_top(L, r.container, row, &top) && fabs(top - L.anchor_top) >= 1.0)
-            L.sv->ChangeView(nullptr, L.sv->VerticalOffset + (top - L.anchor_top), nullptr, true);
+        if (row && list_row_top(L, r.container, row, &top) && fabs(top - L.anchor_top) >= 0.5) {
+            /* the rows above it came to more or less than before: the
+               spacer above gives or takes the difference, and the row is
+               where it was with the view unmoved */
+            double lead = L.lead->Height, want = lead - (top - L.anchor_top);
+            if (want >= 0) {
+                L.lead->Height = want;
+                return;                     /* laid out again shortly, then the rest */
+            }
+            /* not room enough above: the spacer goes, and the view moves
+               by the rest */
+            L.lead->Height = 0;
+            L.sv->ChangeView(nullptr, L.sv->VerticalOffset - want, nullptr, true);
+        } else if (!row || !list_row_top(L, r.container, row, &top)) {
+            /* the row held is gone (the window jumped far): the spacer
+               above is the guess again */
+            L.has_anchor = false;
+            L.lead_abs = true;
+            double lead = L.first * L.est;
+            if (fabs(L.lead->Height - lead) >= 0.5) {
+                L.lead->Height = lead;
+                return;                     /* laid out again shortly */
+            }
+        }
     }
+    L.settle = false;
     L.has_anchor = false;
+    L.lead_abs = false;
+    /* every row from the first is here, and the spacer above still holds
+       room for rows that are not: it goes, the view moving up as much
+       (when the finger is off: the view is its while it drags) */
+    if (L.first == 0 && L.lead->Height > 0.5) {
+        if (L.manip) L.fix_due = true;
+        else {
+            double lead = L.lead->Height, off = L.sv->VerticalOffset - lead;
+            L.lead->Height = 0;
+            if (off < 0) off = 0;
+            L.sv->ChangeView(nullptr, off, nullptr, true);
+        }
+    }
     list_goto(id, r, L);
     list_tell_offset(id, L);
     list_report(id, false, false);
@@ -2539,7 +2586,10 @@ static void list_changed(const ViewNode *node, Realized &r, bool fresh)
             hide_bar = !node->props[i].v.boolean;
     L.sv->VerticalScrollBarVisibility = hide_bar ? ScrollBarVisibility::Hidden : ScrollBarVisibility::Auto;
     L.tracked = find_prop(node, RK_VIEW_MOTION) != NULL;
-    list_spacers(node, r, L);
+    /* the spacer above is set from the guess when no row is held: a new
+       list, one at its top or kept to its end, a view that was jumped */
+    if (fresh || L.at_top || (L.stick_end && L.pinned) || !L.has_anchor) L.lead_abs = true;
+    list_spacers(node, r, L, L.lead_abs);
     L.settle = true;
 }
 
@@ -2550,6 +2600,14 @@ static void list_view_changed(int32_t id, bool intermediate)
     ListState &L = it->second;
     if (!L.settle)
         L.pinned = L.sv->VerticalOffset >= L.sv->ScrollableHeight - 2;
+    /* (8.1 on the phone has no DirectManipulationStarted: a view that
+       tells of in-between places is moving, a finger's or its fling's) */
+    L.manip = intermediate;
+    if (!intermediate && L.fix_due) {
+        L.fix_due = false;
+        L.settle = true;                /* list_settle puts the spacer above right */
+        L.outer->InvalidateMeasure();
+    }
     list_tell_offset(id, L);
     list_report(id, intermediate, !intermediate);
     if (!intermediate)
@@ -2594,6 +2652,9 @@ static void list_create(int32_t id, Realized &r)
     L.sent_start = L.sent_end = 0;
     L.sent_at_end = false;
     L.near_start = false;
+    L.lead_abs = true;
+    L.manip = false;
+    L.fix_due = false;
 
     L.sv->ViewChanged += ref new Windows::Foundation::EventHandler<ScrollViewerViewChangedEventArgs^>(
         [id](Object^, ScrollViewerViewChangedEventArgs^ e) {
