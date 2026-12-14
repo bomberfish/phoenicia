@@ -22,6 +22,9 @@ using namespace Phoenicia;
 using namespace Windows::Foundation;
 using namespace Windows::UI::Xaml;
 
+/* how much measuring a layout pass does (azimuth.cpp's timing reads them) */
+extern "C" { volatile long g_az_overrides, g_az_measures, g_az_arranges; }
+
 static const float AZ_INF = std::numeric_limits<float>::infinity();
 
 static inline bool fin(float v) { return v == v && v < 1e30f && v > -1e30f; }
@@ -61,6 +64,7 @@ void AzPanel::Measure1(size_t i, float w, float h)
     AzChild &c = kids[i];
     if (!(w > 0)) w = 0;
     if (!(h > 0)) h = 0;
+    g_az_measures++;
     els[i]->Measure(Size(w, h));
     Size d = els[i]->DesiredSize;
     c.mw = d.Width;
@@ -524,6 +528,7 @@ bool AzPanel::InStep()
 Size AzPanel::MeasureOverride(Size avail)
 {
     if (!InStep()) return Size(0, 0);
+    g_az_overrides++;
     float aw = avail.Width, ah = avail.Height;
     Size want = mode == 1 ? MeasureView(aw, ah) : mode == 2 ? MeasureFlow(aw, ah) : MeasureStack(aw, ah);
     /* the overlaid children, in the box as far as it is known by now */
@@ -542,6 +547,7 @@ Size AzPanel::MeasureOverride(Size avail)
 Size AzPanel::ArrangeOverride(Size size)
 {
     if (!InStep()) return size;
+    g_az_arranges++;
     float w = size.Width, h = size.Height;
     if (mode == 1) ArrangeView(w, h);
     else if (mode == 2) ArrangeFlow(w, h);

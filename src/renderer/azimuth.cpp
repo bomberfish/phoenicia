@@ -346,7 +346,7 @@ static int s_stat_created, s_stat_updated, s_stat_relaid, s_stat_removed;
 static double s_t_lock, s_t_create, s_t_props, s_t_layout, s_t_begin, s_t_sync, s_t_gone;
 static int s_stat_visited, s_stat_touched, s_stat_steps;
 static double perf_now_ms(void);
-/* #define AZIMUTH_PERF 1 */        /* time the parts of each pass, and log them */
+#define AZIMUTH_PERF 1        /* time the parts of each pass, and log them */
 #ifdef AZIMUTH_PERF
 #define PERF_T0()        double perf_t0 = perf_now_ms()
 #define PERF_AGAIN()     (perf_t0 = perf_now_ms())
@@ -5220,17 +5220,23 @@ static double perf_now_ms(void)
     return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
 }
 
+extern "C" { extern volatile long g_az_overrides, g_az_measures, g_az_arranges; }
+
 struct Perf {
+    int layouts, layout_overrides, layout_measures;
+    double layout_ms, layout_max;
     int renders, motions, frames, late50, late100, late250;
     double render_ms, render_max, motion_ms, motion_max, frame_max, last_frame;
     int created, updated, relaid;
 };
 static Perf s_perf;
+static double s_render_acc;     /* render time, for the layout timing to leave out */
 
 static void perf_render(double ms)
 {
     s_perf.renders++;
     s_perf.render_ms += ms;
+    s_render_acc += ms;
     if (ms > s_perf.render_max) s_perf.render_max = ms;
     s_perf.created += s_stat_created;
     s_perf.updated += s_stat_updated;
@@ -5250,9 +5256,36 @@ static void perf_start(void)
     static bool started = false;
     if (started) return;
     started = true;
+    /* XAML's own layout: from the frame's start (Rendering comes first)
+       to the end of its layout pass, with how much AzPanel measured */
+    static double s_frame_t0, s_render0;
+    static long s_ov0, s_me0, s_ar0;
+    s_root_panel->LayoutUpdated += ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
+        if (!(s_frame_t0 > 0)) return;
+        double ms = perf_now_ms() - s_frame_t0 - (s_render_acc - s_render0);
+        long ov = g_az_overrides - s_ov0, me = g_az_measures - s_me0, ar = g_az_arranges - s_ar0;
+        s_frame_t0 = 0;
+        s_perf.layouts++;
+        s_perf.layout_ms += ms;
+        if (ms > s_perf.layout_max) s_perf.layout_max = ms;
+        s_perf.layout_overrides += ov;
+        s_perf.layout_measures += me;
+        if (ms > 40) {
+            char lb[200];
+            _snprintf(lb, sizeof(lb), "[perf] xaml layout %.0f ms: %ld panel measures, %ld child measures, %ld arranges, %u elements",
+                      ms, ov, me, ar, (unsigned)s_nodes.size());
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+        }
+    });
     Windows::UI::Xaml::Media::CompositionTarget::Rendering +=
         ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
             double now = perf_now_ms();
+            s_frame_t0 = now;
+            s_render0 = s_render_acc;
+            s_ov0 = g_az_overrides;
+            s_me0 = g_az_measures;
+            s_ar0 = g_az_arranges;
             if (s_perf.last_frame > 0) {
                 double gap = now - s_perf.last_frame;
                 s_perf.frames++;
@@ -5268,15 +5301,18 @@ static void perf_start(void)
     ts.Duration = 50000000;     /* 5 s */
     timer->Interval = ts;
     timer->Tick += ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
-        char lb[320];
+        char lb[440];
         _snprintf(lb, sizeof(lb),
                   "[perf] t=%.0f frames=%d late>50ms=%d >100ms=%d >250ms=%d worst=%.0fms | "
                   "renders=%d %.0fms worst=%.0fms created=%d updated=%d relaid=%d | "
-                  "motion=%d %.0fms worst=%.1fms | elements=%u",
+                  "motion=%d %.0fms worst=%.1fms | elements=%u | "
+                  "layout=%d %.0fms worst=%.0fms panel-measures=%d child-measures=%d",
                   perf_now_ms(), s_perf.frames, s_perf.late50, s_perf.late100, s_perf.late250,
                   s_perf.frame_max, s_perf.renders, s_perf.render_ms, s_perf.render_max,
                   s_perf.created, s_perf.updated, s_perf.relaid,
-                  s_perf.motions, s_perf.motion_ms, s_perf.motion_max, (unsigned)s_nodes.size());
+                  s_perf.motions, s_perf.motion_ms, s_perf.motion_max, (unsigned)s_nodes.size(),
+                  s_perf.layouts, s_perf.layout_ms, s_perf.layout_max,
+                  s_perf.layout_overrides, s_perf.layout_measures);
         lb[sizeof(lb) - 1] = 0;
         host_log(lb);
         double last = s_perf.last_frame;
