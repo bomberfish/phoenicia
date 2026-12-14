@@ -33,6 +33,10 @@ int phx_setting_system_emoji(void);
  * where that makes the pictures less than round. */
 int phx_setting_avatars_follow(void);
 
+/* 1: the gift button of the message box (the view with the test id
+ * "composer.gift") is not shown.  Off by default. */
+int phx_setting_no_gift(void);
+
 /* 1: the guest's voice engine is started with the app (host_voice.c); 0:
  * it is left alone and the Voice module answers nothing (the default).
  * Read at launch; a change is for the next one. */

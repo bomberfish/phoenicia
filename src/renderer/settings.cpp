@@ -34,6 +34,7 @@ static volatile LONG s_haptics = 0;
 static volatile LONG s_voice = -1;      /* not read yet */
 static volatile LONG s_egl = -1;        /* not read yet */
 static volatile LONG s_links_browser = 0;
+static volatile LONG s_no_gift = 0;
 static uint32_t      s_accent_argb = 0xFF5865F2;
 
 /* Where the choices are kept.  (Earlier builds used "discordFont" and
@@ -49,6 +50,7 @@ static uint32_t      s_accent_argb = 0xFF5865F2;
 #define KEY_VOICE "voice.engine"
 #define KEY_EGL "video.egl"
 #define KEY_LINKS_BROWSER "links.browser"
+#define KEY_NO_GIFT "composer.nogift"
 
 static Panel^     s_overlay;
 static UIElement^ s_view;       /* the settings page while it is open */
@@ -58,6 +60,7 @@ extern "C" int phx_setting_phone_accent(void) { return s_phone_accent != 0; }
 extern "C" int phx_setting_rounding(void)     { return (int)s_rounding; }
 extern "C" int phx_setting_system_emoji(void) { return s_system_emoji != 0; }
 extern "C" int phx_setting_avatars_follow(void) { return s_avatars_follow != 0; }
+extern "C" int phx_setting_no_gift(void) { return s_no_gift != 0; }
 extern "C" uint32_t phx_accent_argb(void)     { return s_accent_argb; }
 
 static bool read_flag(String^ key, bool fallback)
@@ -336,6 +339,13 @@ static void set_avatars_follow(bool on)
     azimuth_restyle();
 }
 
+static void set_no_gift(bool on)
+{
+    InterlockedExchange(&s_no_gift, on ? 1 : 0);
+    write_flag(KEY_NO_GIFT, on);
+    azimuth_restyle();
+}
+
 static void set_system_emoji(bool on)
 {
     InterlockedExchange(&s_system_emoji, on ? 1 : 0);
@@ -416,6 +426,9 @@ static void open_view(void)
     add_toggle(list, "Open links in the browser",
                "Off, tapping a web link copies it, to be pasted into a browser of your choosing: the phone's own, Internet Explorer, no longer opens much of the web. On, links go to the phone's browser.",
                s_links_browser != 0, set_links_browser);
+    add_toggle(list, "Hide the gift button",
+               "On, the gift button in the message box is not shown. Off, it is there as in Discord's own apps.",
+               s_no_gift != 0, set_no_gift);
     add_toggle(list, "Voice",
                "On, Discord's own voice engine is started with the app, for voice channels and calls: the microphone, the speaker, video, and end-to-end encryption. Calls last while the app is on screen. Off, voice channels cannot be joined and the app starts a little lighter. Takes effect the next time the app is opened.",
                phx_setting_voice() != 0, set_voice);
@@ -482,6 +495,7 @@ extern "C" void phx_settings_attach(void *page, void *overlay)
     InterlockedExchange(&s_avatars_follow, read_flag(KEY_AVATARS_FOLLOW, false) ? 1 : 0);
     InterlockedExchange(&s_haptics, read_flag(KEY_HAPTICS, false) ? 1 : 0);
     InterlockedExchange(&s_links_browser, read_flag(KEY_LINKS_BROWSER, false) ? 1 : 0);
+    InterlockedExchange(&s_no_gift, read_flag(KEY_NO_GIFT, false) ? 1 : 0);
     wp_haptics_enable(s_haptics != 0);
     {
         int mode = read_int(KEY_ROUNDING, 3);

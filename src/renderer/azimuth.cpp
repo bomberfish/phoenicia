@@ -4908,6 +4908,8 @@ static SlotWant slot_want(const ViewNode *c, viewkind_t vk, Thickness extra)
     w.va = va;
     w.m = m;
     w.hidden = view_tree_node_bool(c, RK_HIDDEN) != 0;
+    /* Phoenicia's own setting: no gift button in the message box (9 is the test id) */
+    if (!w.hidden && phx_setting_no_gift() && prop_is(c, 9, "composer.gift")) w.hidden = true;
     /* paint/hit order among overlapping siblings, and click-through layers */
     w.z = prop_number(c, RK_ZINDEX, &z) ? (int)z : 0;
     w.hit = !prop_is(c, RK_POINTER_EVENTS, "none");
