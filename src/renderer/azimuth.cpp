@@ -1081,6 +1081,33 @@ static std::string decodable_url(const char *src)
  * recoloured once per (file, tint) and the bitmap is shared by every
  * image that shows it. */
 
+/* ---- How much to keep ----
+ * A phone with 512 MB lets an app have 185 MB, one with 2 GB 825 MB, and
+ * the guest alone is 150 MB.  The picture caches are sized by that limit,
+ * and let go altogether when the app comes near it (memory_watch). */
+static unsigned mem_limit_mb(void)
+{
+    static unsigned mb;
+    static bool asked;
+    if (!asked) {
+        asked = true;
+        try { mb = (unsigned)(Windows::System::MemoryManager::AppMemoryUsageLimit >> 20); } catch (...) { }
+    }
+    return mb;
+}
+
+static size_t kept(unsigned per_mb_x100, size_t least, size_t most)
+{
+    unsigned mb = mem_limit_mb();
+    if (!mb) return most;
+    size_t n = (size_t)mb * per_mb_x100 / 100;
+    return n < least ? least : n > most ? most : n;
+}
+
+static size_t pics_kept(void)   { return kept(50, 80, 400); }      /* pictures from the web: 92 of 185 MB */
+static size_t res_kept(void)    { return kept(200, 300, 1500); }    /* drawables and emoji, some 20 KB each */
+static size_t thumbs_kept(void) { return kept(20, 32, 160); }       /* the phone's own pictures */
+
 struct ResWaiter {
     Platform::WeakReference box;
     bool nat_w, nat_h;          /* take the width / height from the bitmap */
@@ -1108,7 +1135,9 @@ static void res_show(Border^ box, Imaging::WriteableBitmap^ bmp, bool nat_w, boo
 
 static void res_loaded(const std::string &key, Imaging::WriteableBitmap^ bmp)
 {
+    if (s_res_cache.size() >= res_kept()) s_res_cache.clear();     /* what is shown stays with its brush */
     s_res_cache[key] = bmp;
+    ui_busy();
     auto it = s_res_waiting.find(key);
     if (it == s_res_waiting.end()) return;
     String^ tag = to_pstr(key.c_str());
@@ -1347,7 +1376,7 @@ static int s_thumb_busy;
 static int s_thumb_made[3];
 static ULONGLONG s_thumb_ms[3], s_thumb_since;
 #define THUMBS_AT_ONCE 3
-#define THUMBS_KEPT    160      /* about 100 KB a quick one, 250 KB a sharp one */
+/* (how many are kept: thumbs_kept(); about 100 KB a quick one, 250 KB a sharp one) */
 #define THUMB_QUICK_PX 190      /* what the phone keeps for its own grids */
 
 static std::string thumb_key(const std::string &handle, unsigned px)
@@ -1370,7 +1399,7 @@ static void thumb_keep(const std::string &key, Imaging::BitmapImage^ bmp)
 {
     if (s_thumbs.find(key) == s_thumbs.end()) s_thumb_keys.push_back(key);
     s_thumbs[key] = bmp;
-    while (s_thumb_keys.size() > THUMBS_KEPT) {
+    while (s_thumb_keys.size() > thumbs_kept()) {
         s_thumbs.erase(s_thumb_keys.front());
         s_thumb_keys.pop_front();
     }
@@ -1495,13 +1524,26 @@ static std::map<std::string, WebPic> s_web_pics;
 
 static void web_pics_trim(void)
 {
-    if (s_web_pics.size() <= 400) return;
-    /* the least lately asked for go; a brush that shows one keeps it */
+    size_t most = pics_kept();
+    if (s_web_pics.size() <= most) return;
+    /* the least lately asked for go, a quarter of them; a brush that shows
+       one keeps it */
     std::vector<std::pair<ULONGLONG, std::string> > by_age;
     for (auto it = s_web_pics.begin(); it != s_web_pics.end(); ++it)
         by_age.push_back(std::make_pair(it->second.used, it->first));
     std::sort(by_age.begin(), by_age.end());
-    for (size_t i = 0; i < 100 && i < by_age.size(); i++) s_web_pics.erase(by_age[i].second);
+    for (size_t i = 0; i < most / 4 + 1 && i < by_age.size(); i++) s_web_pics.erase(by_age[i].second);
+}
+
+/* The app is near what the phone allows it: everything kept only to be
+   quick the next time goes.  What is on the screen stays, held by its
+   brush. */
+static void caches_let_go(void)
+{
+    s_web_pics.clear();
+    s_res_cache.clear();
+    s_thumbs.clear();
+    s_thumb_keys.clear();
 }
 
 static Imaging::BitmapImage^ web_pic(const std::string &url, int dw, int dh)
@@ -5992,6 +6034,21 @@ static void memory_watch(void)
             unsigned long long used = Windows::System::MemoryManager::AppMemoryUsage;
             unsigned long long limit = Windows::System::MemoryManager::AppMemoryUsageLimit;
             bool near_limit = limit > 0 && used > limit - limit / 10;
+            /* past four fifths: the caches go (and again each time it is
+               still there half a minute later) */
+            static int let_go_at = -100;
+            bool tight = limit > 0 && used > limit - limit / 5;
+            if (tight && ticks - let_go_at >= 6) {
+                let_go_at = ticks;
+                char lb[160];
+                _snprintf(lb, sizeof(lb), "[mem] app %u MB of %u MB allowed: %u pictures, %u drawables and %u thumbnails let go",
+                          (unsigned)(used >> 20), (unsigned)(limit >> 20), (unsigned)s_web_pics.size(),
+                          (unsigned)s_res_cache.size(), (unsigned)s_thumbs.size());
+                lb[sizeof(lb) - 1] = 0;
+                host_log(lb);
+                caches_let_go();
+                s_grave.clear();
+            }
             if (ticks++ % 6 != 0 && !near_limit) return;
             char lb[160];
             _snprintf(lb, sizeof(lb), "[mem] app %u MB of %u MB allowed, %u elements%s",
