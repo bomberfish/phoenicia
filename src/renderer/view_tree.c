@@ -220,6 +220,15 @@ static void arr_free(VtProp *p)
     free(p->v.arr.spans);
 }
 
+static void obj_free(VtProp *p)
+{
+    free(p->v.obj.keys);
+    free(p->v.obj.nums);
+    p->v.obj.keys = NULL;
+    p->v.obj.nums = NULL;
+    p->v.obj.n = 0;
+}
+
 static void node_free_props(ViewNode *n)
 {
     int32_t i;
@@ -228,6 +237,8 @@ static void node_free_props(ViewNode *n)
             free(n->props[i].v.str.data);
         } else if (n->props[i].tag == WV_ARR) {
             arr_free(&n->props[i]);
+        } else if (n->props[i].tag == WV_OBJ) {
+            obj_free(&n->props[i]);
         }
     }
     free(n->props);
@@ -597,6 +608,34 @@ static VtProp prop_from_wv(uint16_t key, const Wv *wv)
         p.v.rect[2] = wv->v.rect[2];
         p.v.rect[3] = wv->v.rect[3];
         break;
+    case WV_OBJ: {
+        int32_t oi, n = wv->v.obj.n, k = 0;
+        if (n > 0) {
+            p.v.obj.keys = (uint16_t *)malloc((size_t)n * sizeof(uint16_t));
+            p.v.obj.nums = (double *)malloc((size_t)n * sizeof(double));
+            if (!p.v.obj.keys || !p.v.obj.nums) {
+                free(p.v.obj.keys);
+                free(p.v.obj.nums);
+                p.v.obj.keys = NULL;
+                p.v.obj.nums = NULL;
+                break;
+            }
+            for (oi = 0; oi < n; oi++) {
+                const Wv *f = &wv->v.obj.vals[oi];
+                double d;
+                if (f->tag == WV_BOOL) d = f->v.boolean ? 1 : 0;
+                else if (f->tag == WV_I32) d = f->v.i32;
+                else if (f->tag == WV_I64) d = (double)f->v.i64;
+                else if (f->tag == WV_F64) d = f->v.f64;
+                else continue;
+                p.v.obj.keys[k] = wv->v.obj.keys[oi];
+                p.v.obj.nums[k] = d;
+                k++;
+            }
+        }
+        p.v.obj.n = k;
+        break;
+    }
     default:
         break;
     }
@@ -634,6 +673,8 @@ static void node_merge_props(ViewNode *n, const Wv *props)
                     free(n->props[j].v.str.data);
                 } else if (n->props[j].tag == WV_ARR) {
                     arr_free(&n->props[j]);
+                } else if (n->props[j].tag == WV_OBJ) {
+                    obj_free(&n->props[j]);
                 }
                 n->props[j] = prop_from_wv(key, &props->v.obj.vals[i]);
                 found = 1;
@@ -1310,6 +1351,22 @@ const char *view_tree_node_str(const ViewNode *node, uint16_t key)
     return NULL;
 }
 
+int view_tree_node_obj_num(const ViewNode *node, uint16_t key, uint16_t field, double *out)
+{
+    int32_t i, k;
+    if (!node)
+        return 0;
+    for (i = 0; i < node->prop_count; i++) {
+        const VtProp *p = &node->props[i];
+        if (p->key != key) continue;
+        if (p->tag != WV_OBJ) return 0;
+        for (k = 0; k < p->v.obj.n; k++)
+            if (p->v.obj.keys[k] == field) { *out = p->v.obj.nums[k]; return 1; }
+        return 0;
+    }
+    return 0;
+}
+
 int view_tree_node_bool(const ViewNode *node, uint16_t key)
 {
     int32_t i;
@@ -1454,6 +1511,13 @@ static void dump_node(FILE *out, int32_t id, int depth, int max_depth)
                     for (si = 0; si < p->v.arr.nwords && si < 6; si++) fprintf(out, "%s%x", si ? "," : "", (unsigned)p->v.arr.words[si]);
                 }
                 fprintf(out, "]");
+            }
+            else if (p->tag == WV_OBJ) {
+                int32_t oi;
+                fprintf(out, " %u:o{", p->key);
+                for (oi = 0; oi < p->v.obj.n; oi++)
+                    fprintf(out, "%s%u=%g", oi ? "," : "", p->v.obj.keys[oi], p->v.obj.nums[oi]);
+                fprintf(out, "}");
             }
             else                  fprintf(out, " %u:t%u", p->key, p->tag);
         }

@@ -97,6 +97,10 @@ typedef struct {
         struct { char **strings; int32_t count; int32_t *words; int32_t nwords;
                  VtSpan *spans; int32_t nspans; } arr;   /* spans: the object elements */
         float rect[4];
+        /* an object keeps its fields that are numbers or booleans (as 0/1):
+           enough for the requests the guest makes with one ({seq, index,
+           animated} and the like) */
+        struct { uint16_t *keys; double *nums; int32_t n; } obj;
     } v;
 } VtProp;
 
@@ -171,6 +175,10 @@ const char *view_tree_node_str(const ViewNode *node, uint16_t key);
 
 /* Get a boolean property value from a node. Returns 0 if not found or false. */
 int view_tree_node_bool(const ViewNode *node, uint16_t key);
+
+/* A number in an object prop: field of the object at key.  Returns 1 and
+ * sets *out if the node has the object and the object has the field. */
+int view_tree_node_obj_num(const ViewNode *node, uint16_t key, uint16_t field, double *out);
 
 /* Check if a node's "on" prop (PROP_ON) contains a given event name.
  * Returns 1 if found, 0 otherwise. */
