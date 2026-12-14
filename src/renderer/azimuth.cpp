@@ -4310,6 +4310,244 @@ static void apply_motion(const ViewNode *node, Realized &r)
     }
 }
 
+/* ---- Tracks: animations the engine hands to the platform ----
+ * With offload on (host_motion.c) the engine does not write an animation
+ * whose course it knows a frame at a time: it gives the whole of it, the
+ * values 8.33 ms apart, and sleeps until it is over.  Leyline plays such a
+ * track with an Android animator on a hardware layer (oh/h0.java); here it
+ * is a Storyboard on the element's transform or opacity, which XAML runs
+ * on its compositor: sixty frames a second whatever the UI thread and the
+ * guest are doing, as the phone's own animations are.
+ *
+ * A write to the same view and channel ends a track where it is, a new
+ * track replaces it, and when one runs out the view keeps its last value.
+ * The engine is told nothing when a track ends: it keeps its own time. */
+struct Track {
+    Windows::UI::Xaml::Media::Animation::Storyboard^ sb;
+    float last;
+    int flags;
+    bool layer;         /* this track put the bitmap cache on the element */
+    double dur_ms;
+};
+static std::map<long long, Track> s_tracks;         /* view << 8 | channel */
+static unsigned s_track_logs;
+
+static long long track_key(int32_t view, int prop) { return ((long long)view << 8) | (prop & 0xFF); }
+
+static CompositeTransform^ track_transform(UIElement^ el, bool make)
+{
+    auto ct = dynamic_cast<CompositeTransform^>(el->RenderTransform);
+    if (!ct && make) {
+        ct = ref new CompositeTransform();
+        el->RenderTransform = ct;
+        el->RenderTransformOrigin = Windows::Foundation::Point(0.5f, 0.5f);
+    }
+    return ct;
+}
+
+static double track_get(UIElement^ el, int prop)
+{
+    if (prop == 7) return el->Opacity;
+    auto ct = track_transform(el, false);
+    if (!ct) return prop >= 3 && prop <= 5 ? 1 : 0;
+    switch (prop) {
+    case 1: return ct->TranslateX;
+    case 2: return ct->TranslateY;
+    case 3: case 4: return ct->ScaleX;
+    case 5: return ct->ScaleY;
+    default: return ct->Rotation;
+    }
+}
+
+static void track_set(UIElement^ el, int prop, double v)
+{
+    if (!(v == v)) return;
+    if (prop == 7) { el->Opacity = v < 0 ? 0 : v > 1 ? 1 : v; return; }
+    auto ct = track_transform(el, true);
+    switch (prop) {
+    case 1: ct->TranslateX = v; break;
+    case 2: ct->TranslateY = v; break;
+    case 3: ct->ScaleX = v; ct->ScaleY = v; break;
+    case 4: ct->ScaleX = v; break;
+    case 5: ct->ScaleY = v; break;
+    case 6: ct->Rotation = v; break;
+    }
+}
+
+/* The tree's own record of the channel: what later passes give the element. */
+static void track_keep(int32_t view, int prop, float v)
+{
+    int32_t t[3];
+    t[0] = view;
+    t[1] = prop;
+    memcpy(&t[2], &v, 4);
+    view_tree_motion_writes(t, 1);
+}
+
+/* End a track.  where: 0 leave the element where the animation has it (a
+   write follows), 1 at the track's last value. */
+static void track_end(long long key, int where)
+{
+    auto it = s_tracks.find(key);
+    if (it == s_tracks.end()) return;
+    Track t = it->second;
+    s_tracks.erase(it);
+    int32_t view = (int32_t)(key >> 8);
+    int prop = (int)(key & 0xFF);
+    auto n = s_nodes.find(view);
+    try {
+        if (n != s_nodes.end()) {
+            double v = where == 1 ? t.last : track_get(n->second.el, prop);
+            t.sb->Stop();
+            track_set(n->second.el, prop, v);
+            if (t.layer) n->second.el->CacheMode = nullptr;
+        } else {
+            t.sb->Stop();
+        }
+    } catch (...) { }
+}
+
+static void track_forget(int32_t view)
+{
+    for (int prop = 1; prop <= 7; prop++) {
+        auto it = s_tracks.find(track_key(view, prop));
+        if (it == s_tracks.end()) continue;
+        try { it->second.sb->Stop(); } catch (...) { }
+        s_tracks.erase(it);
+    }
+}
+
+static void track_begin(int32_t view, int prop, int flags, const std::vector<float> &s, double emit_ms)
+{
+    using namespace Windows::UI::Xaml::Media::Animation;
+    int n = (int)s.size();
+    float last = s[n - 1];
+    long long key = track_key(view, prop);
+    track_end(key, 0);
+    auto it = s_nodes.find(view);
+    /* no element (its view is under a hidden one, or gone), or a channel
+       no storyboard can run: the view simply has the last value */
+    if (it == s_nodes.end() || prop < 1 || prop > 7 || n < 2) {
+        track_keep(view, prop, last);
+        azimuth_motion_update();
+        return;
+    }
+    Realized &r = it->second;
+    const double step = 8.333333;
+    double dur = (n - 1) * step;
+    auto sb = ref new Storyboard();
+    DependencyObject^ target = r.el;
+    Platform::String^ paths[2] = { nullptr, nullptr };
+    if (prop == 7) {
+        paths[0] = L"Opacity";
+    } else {
+        target = track_transform(r.el, true);
+        paths[0] = prop == 1 ? L"TranslateX" : prop == 2 ? L"TranslateY" : prop == 5 ? L"ScaleY" :
+                   prop == 6 ? L"Rotation" : L"ScaleX";
+        if (prop == 3) paths[1] = L"ScaleY";
+    }
+    for (int p = 0; p < 2 && paths[p]; p++) {
+        auto an = ref new DoubleAnimationUsingKeyFrames();
+        /* every other value (a frame apart), and the last */
+        for (int k = 0; k < n; k = (k + 2 < n ? k + 2 : (k == n - 1 ? n : n - 1))) {
+            auto kf = ref new LinearDoubleKeyFrame();
+            KeyTime kt;
+            Windows::Foundation::TimeSpan ts;
+            ts.Duration = (long long)(k * step * 10000.0);
+            kt.TimeSpan = ts;
+            kf->KeyTime = kt;
+            double v = s[k];
+            if (prop == 7) v = v < 0 ? 0 : v > 1 ? 1 : v;
+            kf->Value = v == v ? v : 0;
+            an->KeyFrames->Append(kf);
+        }
+        Storyboard::SetTarget(an, target);
+        Storyboard::SetTargetProperty(an, paths[p]);
+        sb->Children->Append(an);
+    }
+    sb->Completed += ref new Windows::Foundation::EventHandler<Object^>([key, sb](Object^, Object^) {
+        auto t = s_tracks.find(key);
+        if (t == s_tracks.end() || t->second.sb != sb) return;      /* replaced meanwhile */
+        float last = t->second.last;
+        track_end(key, 1);
+        track_keep((int32_t)(key >> 8), (int)(key & 0xFF), last);
+    });
+    Track t;
+    t.sb = sb;
+    t.last = last;
+    t.flags = flags;
+    t.dur_ms = dur;
+    t.layer = false;
+    /* Leyline's hardware layer: a view with children that is being moved
+       (no bigger than the screen) or faded becomes one texture meanwhile */
+    auto fe = dynamic_cast<FrameworkElement^>(r.el);
+    double w = fe ? fe->ActualWidth : 0, h = fe ? fe->ActualHeight : 0;
+    if (r.container && r.container->Children->Size > 0 && r.el->CacheMode == nullptr) {
+        bool fits = w >= 1 && h >= 1 && s_root_panel && w <= s_root_panel->ActualWidth + 1 &&
+                    h <= s_root_panel->ActualHeight + 1;
+        if (prop == 7 || ((prop == 1 || prop == 2) && fits)) {
+            r.el->CacheMode = ref new BitmapCache();
+            t.layer = true;
+        }
+    }
+    s_tracks[key] = t;
+    sb->Begin();
+    /* the engine's clock has been running since it gave the track */
+    double late = perf_now_ms() - emit_ms;
+    if (late > 2) {
+        Windows::Foundation::TimeSpan ts;
+        ts.Duration = (long long)((late < dur ? late : dur) * 10000.0);
+        sb->Seek(ts);
+    }
+    if (s_track_logs++ < 120) {
+        char lb[220];
+        _snprintf(lb, sizeof(lb), "[track] view %d channel %d: %d values, %.0f ms, %.1f -> %.1f, flags %x, %.0fx%.0f%s, begun %.0f ms late",
+                  (int)view, prop, n, dur, s[0], last, (unsigned)flags, w, h, t.layer ? ", cached" : "", late);
+        lb[sizeof(lb) - 1] = 0;
+        host_log(lb);
+    }
+}
+
+/* Any thread: the engine gave a track for this view and channel. */
+extern "C" void azimuth_motion_track(int32_t view, int prop, int flags, const float *samples, int count, double emit_ms)
+{
+    if (!s_root_panel || count < 1) return;
+    std::vector<float> s(samples, samples + count);
+    s_root_panel->Dispatcher->RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,
+        ref new Windows::UI::Core::DispatchedHandler([view, prop, flags, s, emit_ms]() {
+            try { track_begin(view, prop, flags, s, emit_ms); }
+            catch (...) { host_log("[track] starting a track threw"); }
+        }));
+}
+
+/* Any thread: the engine wrote to a channel a track is running on. */
+extern "C" void azimuth_motion_track_cancel(int32_t view, int prop)
+{
+    if (!s_root_panel) return;
+    long long key = track_key(view, prop);
+    s_root_panel->Dispatcher->RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,
+        ref new Windows::UI::Core::DispatchedHandler([key]() { track_end(key, 0); }));
+}
+
+/* Any thread: the engine's clock fell behind by this much: the tracks that
+   keep its time (flag 2 and not flag 1) go back as far. */
+extern "C" void azimuth_motion_tracks_rewind(float ms)
+{
+    if (!s_root_panel || !(ms > 0)) return;
+    s_root_panel->Dispatcher->RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,
+        ref new Windows::UI::Core::DispatchedHandler([ms]() {
+            for (auto it = s_tracks.begin(); it != s_tracks.end(); ++it) {
+                if (!(it->second.flags & 2) || (it->second.flags & 1)) continue;
+                try {
+                    auto at = it->second.sb->GetCurrentTime();
+                    at.Duration -= (long long)(ms * 10000.0);
+                    if (at.Duration < 0) at.Duration = 0;
+                    it->second.sb->Seek(at);
+                } catch (...) { }
+            }
+        }));
+}
+
 /* ---- Animations nobody can see ----
  * Discord keeps "skeleton" rows, each pulsing by a worklet, under a view it
  * has hidden, for as long as the screen above them is up: the engine then
@@ -4882,6 +5120,7 @@ static void discard_node(int32_t id, bool with_parent = false)
     element_forget(it->second.el);
     if (it->second.vk == PVK_VIDEO) video_discard(id, it->second.el);
     portal_forget(id);
+    track_forget(id);
     {
         PERF_T0();
         /* Its element is not let go here: the last hold on an element is

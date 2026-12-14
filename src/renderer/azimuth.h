@@ -44,6 +44,15 @@ void azimuth_motion_update(void);
  */
 int azimuth_motion_unseen(void);
 
+/* A track from the motion engine (an animation it hands to the platform):
+   count values 8.33 ms apart for one channel of a view, given at emit_ms on
+   the clock of QueryPerformanceCounter.  It runs as a storyboard; a write
+   to the same channel cancels it, and tracks that keep the engine's time
+   are put back when its clock falls behind.  Any thread. */
+void azimuth_motion_track(int32_t view, int prop, int flags, const float *samples, int count, double emit_ms);
+void azimuth_motion_track_cancel(int32_t view, int prop);
+void azimuth_motion_tracks_rewind(float ms);
+
 /* The motion engine's portal placements (key, x, y, w, h, radius, visible;
    n of them).  Any thread. */
 void azimuth_portal_placements(const int32_t *words, int32_t n);

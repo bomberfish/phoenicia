@@ -136,7 +136,40 @@ static struct {
     double        busy_ms;      /* the guest sent a command: every frame until then */
     double        slow_next;    /* slowed (nothing it moves can be seen): the next step */
     int           slow;
+    int           asleep;       /* stopped until next_ms: tracks it gave are playing */
+    int           long_dt;      /* the next step is told all the time that has passed */
 } s_m;
+
+/* ---- Tracks the platform is playing (azimuth.cpp) ----
+ * Kept here only to know which writes land on one: such a write ends it. */
+#define TRACKS_MAX 48
+static struct { int32_t view, prop; double end_ms; } s_tracks[TRACKS_MAX];
+static unsigned s_track_logs;
+
+static void track_note(int32_t view, int32_t prop, double end_ms)
+{
+    int i, free_i = -1;
+    for (i = 0; i < TRACKS_MAX; i++) {
+        if (s_tracks[i].end_ms != 0 && s_tracks[i].view == view && s_tracks[i].prop == prop) { free_i = i; break; }
+        if (free_i < 0 && s_tracks[i].end_ms == 0) free_i = i;
+    }
+    if (free_i < 0) free_i = 0;
+    s_tracks[free_i].view = view;
+    s_tracks[free_i].prop = prop;
+    s_tracks[free_i].end_ms = end_ms;
+}
+
+/* A write to (view, prop): 1 if a track was playing there (it is forgotten). */
+static int track_written(int32_t view, int32_t prop, double now)
+{
+    int i, hit = 0;
+    for (i = 0; i < TRACKS_MAX; i++) {
+        if (s_tracks[i].end_ms == 0) continue;
+        if (s_tracks[i].end_ms + 100.0 < now) { s_tracks[i].end_ms = 0; continue; }     /* over */
+        if (s_tracks[i].view == view && s_tracks[i].prop == prop) { s_tracks[i].end_ms = 0; hit = 1; }
+    }
+    return hit;
+}
 
 /* While nothing the engine moves can be seen (azimuth.cpp), it is stepped
    this often and not every frame.  Its clock still gets the real time. */
@@ -144,6 +177,15 @@ static struct {
 #define BUSY_MS      1000.0
 
 #define MOTION_NS "Java_com_discord_nativeapp_leyline_motion_"
+
+/* 0: the engine writes every animation a frame at a time, as before. */
+#ifndef MOTION_OFFLOAD
+#ifdef _WIN32
+#define MOTION_OFFLOAD 1
+#else
+#define MOTION_OFFLOAD 0
+#endif
+#endif
 
 static void *sym(void *lib, const char *cls, const char *name)
 {
@@ -309,6 +351,13 @@ static int q_flush(void)
     s_q = NULL; s_q_len = s_q_cap = 0;
     q_unlock();
 
+    /* Something for the engine while it sleeps on its tracks: it is told
+       first how long it has slept (kind 65536; Leyline b0.c()). */
+    if (len >= 5 && s_m.asleep && s_m.last_ms != 0) {
+        float slept = (float)(now_ms() - s_m.last_ms);
+        s_m.asleep = 0;
+        s_m.system(env, cls, s_m.handle, 65536, 0, f_bits(slept), f_bits(slept));
+    }
     for (i = 0; i + 5 <= len; ) {
         const int32_t *r = q + i;
         int32_t n = r[4];
@@ -421,6 +470,15 @@ static int take_result(const int32_t *r, int32_t n, int32_t *next_ms)
     if (nwrites < 0 || off + 1 + nwrites * 3 > n) return wants;
     i = off + 1;
     if (nwrites > 0) {
+#ifdef _WIN32
+        /* a write to a channel a track is playing on ends the track (h0.a) */
+        {
+            double t = now_ms();
+            for (k = 0; k < nwrites; k++)
+                if (track_written(r[i + k * 3], r[i + k * 3 + 1], t))
+                    azimuth_motion_track_cancel(r[i + k * 3], r[i + k * 3 + 1]);
+        }
+#endif
         /* in order after any batch still waiting; never waits for a render */
         view_tree_motion_writes(r + i, nwrites);
         g_motion_steps++;
@@ -469,9 +527,59 @@ static int take_result(const int32_t *r, int32_t n, int32_t *next_ms)
     /* r[i]: repeated writes the engine skipped */
     ntracks = AT(i + 1);                /* keyframe tracks for the platform (offload) */
     i += 2;
-    for (k = 0; k < ntracks && i < n; k++)
-        i += AT(i + 2) + 3;
-    *next_ms = AT(i);
+    {
+        /* Each track is view, channel, count and count values 8.33 ms
+           apart; after the last comes next_ms, then (if there were tracks)
+           a token for the batch and a word of flags per track, then how far
+           the engine's clock has fallen behind (Leyline b0.p(); see
+           notes/leyline-motion-offload.md). */
+        int32_t t0 = i, e, token, x;
+        float rewind = 0;
+        double now = now_ms();
+        if (ntracks < 0) ntracks = 0;
+        for (k = 0; k < ntracks && i < n; k++)
+            i += AT(i + 2) + 3;
+        e = i;
+        *next_ms = AT(e);
+        token = ntracks > 0 ? AT(e + 1) : 0;
+        x = ntracks > 0 ? e + 2 + ntracks : e + 1;
+        if (x >= 0 && x < n) memcpy(&rewind, &r[x], 4);
+#ifdef _WIN32
+        if (rewind > 0) {
+            azimuth_motion_tracks_rewind(rewind);
+            if (s_track_logs < 200) {
+                char lb[120];
+                s_track_logs++;
+                snprintf(lb, sizeof(lb), "[motion] tracks go back %.1f ms", rewind);
+                host_log(lb);
+            }
+        }
+        for (k = 0, i = t0; k < ntracks && i + 2 < n; k++) {
+            int32_t view = r[i], prop = r[i + 1], count = r[i + 2];
+            int32_t flags = AT(e + 2 + k);
+            if (count > 0 && i + 3 + count <= n) {
+                track_note(view, prop, now + (count - 1) * 8.333333);
+                azimuth_motion_track(view, prop, flags, (const float *)(r + i + 3), count, now);
+            }
+            i += 3 + (count > 0 ? count : 0);
+        }
+        if (ntracks > 0) {
+            if (s_track_logs < 200) {
+                char lb[160];
+                s_track_logs++;
+                snprintf(lb, sizeof(lb), "[motion] frame %u: %d tracks, token %d, next in %d ms, active=%d wants=%d",
+                         s_m.frames, (int)ntracks, (int)token, (int)*next_ms, (int)active, (int)wants);
+                host_log(lb);
+            }
+            /* the batch has begun: the engine is told, as Leyline tells it
+               when the result did not come from a frame of the screen
+               (kind 18: token, how late in engine time, how late in real) */
+            if (token != 0)
+                s_m.system(host_env(), host_runtime_class(), s_m.handle, 18, token, f_bits(0), f_bits(0));
+        }
+#endif
+        i = e;
+    }
 
     if (logit || nexits || nrows || nplace || ntracks) {
         char lb[240];
@@ -526,8 +634,13 @@ static void motion_frame(void)
        engine was idle; what a long stall adds goes in as clock time only */
     real = s_m.last_ms != 0 ? now - s_m.last_ms : 0;
     dt = s_m.last_ms != 0 ? (float)real : 16.666666f;
-    if (dt > 64.0f) dt = 64.0f;
+    /* waking from a sleep on its tracks, the step is all the time that has
+       passed: the engine's clock must come out where the tracks ended
+       (Leyline keeps its last frame time across that sleep) */
+    if (dt > 64.0f && !s_m.long_dt) dt = 64.0f;
     if (dt < 1.0f) dt = 1.0f;
+    s_m.long_dt = 0;
+    s_m.asleep = 0;
     if (real > dt)
         s_m.system(env, cls, s_m.handle, 15, 0, f_bits((float)real), f_bits(0));
     s_m.last_ms = now;
@@ -559,7 +672,13 @@ static void motion_frame(void)
             host_log(lb);
         }
         s_m.scheduled = 0;
-        s_m.last_ms = 0;
+        if (next_ms > 0) {
+            /* asleep until its tracks are over: the clock is kept */
+            s_m.asleep = 1;
+            s_m.long_dt = 1;
+        } else {
+            s_m.last_ms = 0;
+        }
         s_m.wake_ms = next_ms > 0 ? now + next_ms : 0;
     }
 }
@@ -625,7 +744,9 @@ static int motion_start(void *host_lib)
     set_reduced(env, cls, h, 0);
     s_m.system(env, cls, h, 9, 0, f_bits(2.0f), f_bits(0));     /* density */
     s_m.system(env, cls, h, 22, 0, f_bits(1.0f), f_bits(0));
-    s_m.system(env, cls, h, 10, 0, f_bits(0), f_bits(0));       /* no platform offload */
+    /* platform offload: animations the engine knows the whole course of
+       come as tracks, which run as storyboards on XAML's compositor */
+    s_m.system(env, cls, h, 10, 0, f_bits(MOTION_OFFLOAD ? 1.0f : 0.0f), f_bits(0));
     /* the keyboard: height 0, closed, at rest, target 0 */
     s_m.system(env, cls, h, 1, 0, f_bits(0), f_bits(0));
     s_m.system(env, cls, h, 6, 0, f_bits(0), f_bits(0));
