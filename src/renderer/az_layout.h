@@ -53,8 +53,10 @@ internal:
     int   justify;          /* main axis: 0 start, 1 centre, 2 end, 3 between */
     int   align;            /* cross axis: 0 start, 1 centre, 2 end, 3 stretch */
     float gap_x, gap_y;
-    float pad[4];           /* the padding around the panel (its Border has it):
-                               overlaid children are placed in the box outside it */
+    float pad[4];           /* the padding around the children: overlaid children
+                               are placed in the box outside it */
+    bool  own_pad;          /* the panel keeps that padding itself (it is the
+                               view's whole element); else a Border around it does */
     std::vector<AzChild> kids;
     std::vector<Windows::UI::Xaml::UIElement^> els;
 
@@ -74,6 +76,7 @@ protected:
     virtual Windows::Foundation::Size ArrangeOverride(Windows::Foundation::Size size) override;
 
 private:
+    float ox, oy;           /* where the children's box begins in the panel (an arrange) */
     bool InStep();
     void Measure1(size_t i, float w, float h);
     Windows::Foundation::Size MeasureStack(float aw, float ah);

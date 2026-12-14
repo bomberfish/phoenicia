@@ -310,6 +310,8 @@ struct Realized {
     int        at_z;
     float      at_m[4];             /* margin: left, top, right, bottom */
     bool       is_box;              /* a kind that has children */
+    bool       flat;                /* el is the panel itself: there is no Border around it */
+    bool       remake;              /* flat, and it has come to need a Border: made again */
     Windows::Foundation::EventRegistrationToken clip_token;   /* SizeChanged, while clipped */
     std::vector<int32_t> placed;   /* ids of the children in container, in order */
 };
@@ -325,6 +327,7 @@ static void realized_defaults(Realized &r)
     r.at_m[0] = r.at_m[1] = r.at_m[2] = r.at_m[3] = 0;
     r.is_box = false;
     r.az = nullptr;
+    r.flat = r.remake = false;
 }
 
 struct Kid {
@@ -850,6 +853,91 @@ static void apply_view(Border^ border, const ViewNode *node, bool fresh)
     else if (!fresh) border->ClearValue(FrameworkElement::HeightProperty);
     double opacity = prop_number(node, PROP_OPACITY, &v) ? v : 1.0;
     if (!fresh || opacity != 1.0) border->Opacity = opacity;
+}
+
+/* ---- A view that is its panel ----
+ * A view, a stack or a flow was a Border (corners, border, background,
+ * padding) holding the panel that lays its children out: two elements a
+ * node, each made, entered into the page, measured, arranged and at last
+ * freed by XAML.  Four in five of the containers of a Discord screen have
+ * neither round corners nor a border, and a panel can paint a background
+ * and keep a padding itself: such a node is the panel alone (flat).  A node
+ * that comes to need the Border (its props change, or the motion engine
+ * writes a radius or a border colour to it) is made again with one; its
+ * children are moved over, not remade. */
+static bool wants_border(const ViewNode *node)
+{
+    double v;
+    for (int32_t i = 0; i < node->prop_count; i++) {
+        uint16_t k = node->props[i].key;
+        if (k >= RK_RADIUS && k <= RK_RADIUS_TR) return true;      /* 388..392 */
+    }
+    if (prop_number(node, PROP_BORDER_WIDTH, &v) && v > 0) return true;
+    const VtMotion *m = view_tree_node_motion(node);
+    if (m && (m->has & ((1u << 9) | (1u << 10)))) return true;       /* radius, border colour */
+    return false;
+}
+
+static bool az_flat(const ViewNode *node, viewkind_t vk)
+{
+    if (vk != PVK_VIEW && vk != PVK_STACK && vk != PVK_FLOW) return false;
+    /* a childless view stays a bare Border, which is cheaper still; one
+       that pans keeps the element its touch handling was proved on */
+    if (node->nchildren <= 0) return false;
+    for (int32_t i = 0; i < node->prop_count; i++)
+        if (node->props[i].key == 734 || node->props[i].key == 738) return false;   /* panWorklet, pinchWorklet */
+    return !wants_border(node);
+}
+
+/* The padding of a flat view: its prop, with what the motion engine drives. */
+static void flat_padding(const ViewNode *node, float pad[4])
+{
+    Thickness t = get_thickness(node, PROP_PADDING);
+    const VtMotion *m = view_tree_node_motion(node);
+    if (m) {
+        float f;
+        if ((m->has >> 27) & 1) { memcpy(&f, &m->bits[27], 4); if (f == f) t.Top = f > 0 ? f : 0; }
+        if ((m->has >> 17) & 1) { memcpy(&f, &m->bits[17], 4); if (f == f) t.Bottom = f > 0 ? f : 0; }
+    }
+    pad[0] = (float)t.Left; pad[1] = (float)t.Top; pad[2] = (float)t.Right; pad[3] = (float)t.Bottom;
+}
+
+static void flat_set_padding(Phoenicia::AzPanel^ p, const ViewNode *node)
+{
+    float pad[4];
+    flat_padding(node, pad);
+    if (pad[0] == p->pad[0] && pad[1] == p->pad[1] && pad[2] == p->pad[2] && pad[3] == p->pad[3]) return;
+    p->pad[0] = pad[0]; p->pad[1] = pad[1]; p->pad[2] = pad[2]; p->pad[3] = pad[3];
+    p->Changed();
+}
+
+/* apply_view for a flat view.  fresh: the panel is new, and what XAML
+   already has is not set. */
+static void apply_view_flat(Phoenicia::AzPanel^ p, const ViewNode *node, bool fresh)
+{
+    double v;
+    double least = (prop_number(node, RK_MIN_HEIGHT, &v) && v > 0) ? v : 0;
+    if (!fresh || least > 0) p->MinHeight = least;
+    least = (prop_number(node, RK_MIN_WIDTH, &v) && v > 0) ? v : 0;
+    if (!fresh || least > 0) p->MinWidth = least;
+    if (prop_number(node, RK_MAX_WIDTH, &v) && v > 0) p->MaxWidth = v;
+    else if (!fresh) p->ClearValue(FrameworkElement::MaxWidthProperty);
+    if (prop_number(node, RK_MAX_HEIGHT, &v) && v > 0) p->MaxHeight = v;
+    else if (!fresh) p->ClearValue(FrameworkElement::MaxHeightProperty);
+
+    /* a pressable panel needs a brush to be hit-testable */
+    SolidColorBrush^ bg = prop_brush(node, PROP_BACKGROUND);
+    if (!bg && node_pressable(node))
+        bg = plain_brush(0);
+    if (!fresh || bg) p->Background = bg;
+    flat_set_padding(p, node);
+
+    if (prop_number(node, PROP_WIDTH, &v) && v >= 0) p->Width = v;
+    else if (!fresh) p->ClearValue(FrameworkElement::WidthProperty);
+    if (prop_number(node, PROP_HEIGHT, &v) && v >= 0) p->Height = v;
+    else if (!fresh) p->ClearValue(FrameworkElement::HeightProperty);
+    double opacity = prop_number(node, PROP_OPACITY, &v) ? v : 1.0;
+    if (!fresh || opacity != 1.0) p->Opacity = opacity;
 }
 
 static void apply_panel_bg(Panel^ panel, const ViewNode *node)
@@ -3521,7 +3609,16 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
             r.el = tb;
         }
     } else if (is_az_kind(vk)) {
-        r.el = ref new Border();        /* its panel comes with its first children */
+        if (az_flat(node, vk)) {
+            auto p = ref new Phoenicia::AzPanel();
+            p->own_pad = true;
+            r.el = p;
+            r.az = p;
+            r.container = p;
+            r.flat = true;
+        } else {
+            r.el = ref new Border();    /* its panel comes with its first children */
+        }
     } else if (is_layer_kind(vk)) {
         /* a sheet: a Grid for what is in it, in a Border for what a Grid
            cannot have (padding, rounded corners, a border) */
@@ -3638,7 +3735,9 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
 {
     viewkind_t vk = r.vk;
     double opacity;
-    if (is_az_kind(vk) || is_layer_kind(vk)) {
+    if (r.flat) {
+        apply_view_flat(r.az, node, fresh);
+    } else if (is_az_kind(vk) || is_layer_kind(vk)) {
         apply_view(safe_cast<Border^>(r.el), node, fresh);
     } else if (is_text_kind(vk)) {
         if (r.label) {
@@ -3826,6 +3925,8 @@ static std::vector<std::pair<int32_t, int32_t> > s_appeared;
 
 static bool m_has(const VtMotion *m, int ch) { return ((m->has >> ch) & 1) != 0; }
 
+static std::vector<int32_t> s_remake;       /* flat views to be made again with a Border */
+
 static double m_val(const VtMotion *m, int ch)
 {
     float f;
@@ -3870,6 +3971,15 @@ static void apply_motion(const ViewNode *node, Realized &r)
     }
     if (m_has(m, 10) && border && box)
         border->BorderBrush = brush_argb((uint32_t)m->bits[10]);
+    if (r.flat) {
+        if (m_has(m, 17) || m_has(m, 27)) flat_set_padding(r.az, node);
+        /* corners or a border colour: it is made again with a Border, by
+           the next pass (which the caller asks for) */
+        if ((m_has(m, 9) || m_has(m, 10)) && !r.remake) {
+            r.remake = true;
+            s_remake.push_back(node->id);
+        }
+    }
     if ((m_has(m, 17) || m_has(m, 27)) && border && box) {
         Thickness pad = get_thickness(node, PROP_PADDING);
         double v;
@@ -4019,6 +4129,7 @@ static void do_motion(void)
         host_log("[azimuth] motion update threw");
     }
     view_tree_unlock();
+    if (!s_remake.empty()) azimuth_update();    /* this thread: a pass, now */
 #ifdef AZIMUTH_PERF
     perf_motion(perf_now_ms() - began);
 #endif
@@ -4332,6 +4443,7 @@ static void layout_az(const ViewNode *node, Realized &r, const std::vector<Kid> 
     place_children(node->id, r, kids);
 
     Phoenicia::AzPanel^ p = r.az;
+    float pad_was[4] = { p->pad[0], p->pad[1], p->pad[2], p->pad[3] };
     p->mode = (r.vk == PVK_STACK || r.vk == PVK_POPOVER) ? 0 : r.vk == PVK_FLOW ? 2 : 1;
     p->row = r.vk == PVK_FLOW || flow_is_horizontal(node);
     p->align = prop_is(node, RK_ALIGN, "center") ? 1 : prop_is(node, RK_ALIGN, "end") ? 2 :
@@ -4351,6 +4463,8 @@ static void layout_az(const ViewNode *node, Realized &r, const std::vector<Kid> 
     p->pad[1] = (float)(pad.Top > bw ? pad.Top - bw : 0);
     p->pad[2] = (float)(pad.Right > bw ? pad.Right - bw : 0);
     p->pad[3] = (float)(pad.Bottom > bw ? pad.Bottom - bw : 0);
+    /* a flat view's padding is the panel's own, and may be the engine's */
+    if (r.flat) { p->pad[0] = pad_was[0]; p->pad[1] = pad_was[1]; p->pad[2] = pad_was[2]; p->pad[3] = pad_was[3]; }
 
     p->kids.resize(kids.size());
     p->els.resize(kids.size());
@@ -5134,6 +5248,9 @@ static UIElement^ sync_node(int32_t id, bool *changed, int depth)
         if (!stale && vk == PVK_INPUT && old.props_rev != node->props_rev &&
             old.secure != (view_tree_node_bool(node, PROP_SECURE) != 0))
             stale = true;
+        /* a flat view that needs a Border by now */
+        if (!stale && old.flat && (old.remake || (old.props_rev != node->props_rev && wants_border(node))))
+            stale = true;
         /* nor a TextBlock into a text in a box */
         if (!stale && is_text_kind(vk) && old.props_rev != node->props_rev &&
             (old.label != nullptr) != text_boxed(node))
@@ -5353,6 +5470,13 @@ static void pass_begin(int32_t root_id)
         for (int32_t i = 0; i < n && !s_walk_all; i++)
             pass_mark(ids[i], root_id);
     } while (n == 512);
+    /* flat views the motion engine wants corners or a border colour on */
+    if (!s_remake.empty()) {
+        std::vector<int32_t> ids;
+        ids.swap(s_remake);
+        for (size_t i = 0; i < ids.size() && !s_walk_all; i++)
+            if (view_tree_get(ids[i])) pass_mark(ids[i], root_id);
+    }
     /* the lists that still have rows to make; one that left the tree has not */
     for (auto it = s_more.begin(); it != s_more.end(); ) {
         if (!view_tree_get(*it) || s_nodes.find(*it) == s_nodes.end() || !node_reachable(*it, root_id)) {
@@ -6583,6 +6707,7 @@ static void do_render(void)
            another before XAML had composed a frame between them. */
         if (!s_more.empty() && s_root_panel) s_more_queued = true;
         pace_update();
+        if (!s_remake.empty()) s_again = true;      /* a flat view to be made again with a Border */
     } while (s_again);
 
     s_in_render = false;

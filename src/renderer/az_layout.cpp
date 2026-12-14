@@ -57,6 +57,8 @@ AzPanel::AzPanel()
     align = 0;
     gap_x = gap_y = 0;
     pad[0] = pad[1] = pad[2] = pad[3] = 0;
+    own_pad = false;
+    ox = oy = 0;
 }
 
 /* Measures child i in a room of w by h (either may be unbounded) and
@@ -145,7 +147,7 @@ void AzPanel::ArrangeStack(float w, float h)
         float ch = c.fill_h ? pos(filled(sh, c.max_h, c.min_h)) : c.mh;
         float x = c.m[0] + along(c.gh) * (sw - cw);
         float y = c.m[1] + along(c.gv) * (sh - ch);
-        els[i]->Arrange(Rect(x, y, pos(cw), pos(ch)));
+        els[i]->Arrange(Rect(x + ox, y + oy, pos(cw), pos(ch)));
     }
 }
 
@@ -377,8 +379,8 @@ void AzPanel::ArrangeView(float w, float h)
         else if (a1) off = 0;
         else off = along(G_CROSS(c) ? G_CROSS(c) : (align == 1 ? 2 : align == 2 ? 3 : 0)) * free;
         float m = mains[i], x = X_BEFORE(c) + off;
-        if (row) els[i]->Arrange(Rect(at, x, pos(m), pos(xs)));
-        else     els[i]->Arrange(Rect(x, at, pos(xs), pos(m)));
+        if (row) els[i]->Arrange(Rect(at + ox, x + oy, pos(m), pos(xs)));
+        else     els[i]->Arrange(Rect(x + ox, at + oy, pos(xs), pos(m)));
         at += m + M_AFTER(c) + (c.auto_m[row ? 2 : 3] ? each_auto : 0) + gap + between;
     }
 }
@@ -465,7 +467,7 @@ void AzPanel::ArrangeFlow(float w, float h)
         }
         float oh = c.mh + c.m[1] + c.m[3];
         float off = align == 1 ? (lh[line] - oh) / 2 : align == 2 ? lh[line] - oh : 0;
-        els[i]->Arrange(Rect(x + c.m[0], top[line] + off + c.m[1], pos(c.mw), pos(c.mh)));
+        els[i]->Arrange(Rect(x + c.m[0] + ox, top[line] + off + c.m[1] + oy, pos(c.mw), pos(c.mh)));
         x += c.mw + c.m[0] + c.m[2];
     }
 }
@@ -496,7 +498,7 @@ void AzPanel::ArrangeOverlaid(float w, float h)
         float ch = size_for(c.mh, c.fill_h, c.pct_h, bh, sh, c.max_h, c.min_h);
         float x = m0 + along(c.gh ? c.gh : ph) * (sw - cw) - pad[0];
         float y = m1 + along(c.gv ? c.gv : pv) * (sh - ch) - pad[1];
-        els[i]->Arrange(Rect(x, y, pos(cw), pos(ch)));
+        els[i]->Arrange(Rect(x + ox, y + oy, pos(cw), pos(ch)));
     }
 }
 
@@ -539,6 +541,10 @@ Size AzPanel::MeasureOverride(Size avail)
     if (!InStep()) return Size(0, 0);
     g_az_overrides++;
     float aw = avail.Width, ah = avail.Height;
+    /* its own padding comes off the room, and goes on what it asks for */
+    float px = own_pad ? pad[0] + pad[2] : 0, py = own_pad ? pad[1] + pad[3] : 0;
+    if (fin(aw)) aw = pos(aw - px);
+    if (fin(ah)) ah = pos(ah - py);
     Size want = mode == 1 ? MeasureView(aw, ah) : mode == 2 ? MeasureFlow(aw, ah) : MeasureStack(aw, ah);
     /* the overlaid children, in the box as far as it is known by now */
     for (size_t i = 0; i < kids.size(); i++) {
@@ -550,7 +556,7 @@ Size AzPanel::MeasureOverride(Size avail)
         Measure1(i, fin(c.w) ? c.w : c.fill_w ? pos(sw) : fin(c.pct_w) ? pos(c.pct_w * bw) : pos(sw),
                     fin(c.h) ? c.h : c.fill_h ? pos(sh) : fin(c.pct_h) ? pos(c.pct_h * bh) : AZ_INF);
     }
-    return want;
+    return Size(want.Width + px, want.Height + py);
 }
 
 Size AzPanel::ArrangeOverride(Size size)
@@ -558,6 +564,13 @@ Size AzPanel::ArrangeOverride(Size size)
     if (!InStep()) return size;
     g_az_arranges++;
     float w = size.Width, h = size.Height;
+    ox = oy = 0;
+    if (own_pad) {
+        ox = pad[0];
+        oy = pad[1];
+        w = pos(w - pad[0] - pad[2]);
+        h = pos(h - pad[1] - pad[3]);
+    }
     if (mode == 1) ArrangeView(w, h);
     else if (mode == 2) ArrangeFlow(w, h);
     else ArrangeStack(w, h);
