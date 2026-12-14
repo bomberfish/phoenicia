@@ -1595,11 +1595,7 @@ static int addr_in_guest_image(uint32_t a)
 #define RP_UDF 0xDE5Au          /* not one of the codes Windows gives a meaning */
 
 enum {
-    RP_RANGE, RP_RANGE_RET, RP_CHAT_CB,
-    RP_TRY, RP_BUSY, RP_STATE, RP_GATE, RP_MODE0, RP_ACK, RP_EXIT,
-    RP_CHECK, RP_F_IN, RP_F_ENTRY, RP_F_E796, RP_F_TOUNREAD, RP_F_HASUNREAD,
-    RP_F_VALUE, RP_F_LAST, RP_F_EARLY1, RP_F_RET,
-    RP_ACT_OK, RP_ACT_STATE, RP_ACT_RES,
+    RP_ACK, RP_QUEUED, RP_TIMER_START, RP_TIMER_FIRED, RP_FLUSH, RP_SEND, RP_SEND_BULK,
     RP_COUNT
 };
 
@@ -1609,40 +1605,26 @@ typedef struct {
     uint16_t orig, next_orig;
 } rp_site_t;
 
+/* The ack on its way out.  The chat calls the ack (RP_ACK); the client
+   queues it, due three seconds on (RP_QUEUED, sub_9DDE48), and starts
+   read_ack's timer if none runs (RP_TIMER_START, sub_A23F68 with the
+   closure at +3A57B2C); the timer's callback (RP_TIMER_FIRED, sub_963888)
+   flushes what is due (RP_FLUSH, sub_9DD080), and each entry becomes a task
+   that sends it (RP_SEND sub_82838C, RP_SEND_BULK sub_828C20).  All of
+   these run only when something is acked. */
 static rp_site_t s_rp[RP_COUNT] = {
-    /* RP_RANGE        */ { 0x00782652, 0x00782656, 0x81, 0xea },
-    /* RP_RANGE_RET    */ { 0x007A11C0, 0x007A11C4, 0x5f, 0xfa },
-    /* RP_CHAT_CB      */ { 0x0246E04A, 0x0246E04C, 0x04, 0x46 },
-    /* RP_TRY          */ { 0x02443FF8, 0x02443FFC, 0x2d, 0xe9 },
-    /* RP_BUSY         */ { 0x02444086, 0x02444088, 0x00, 0x28 },
-    /* RP_STATE        */ { 0x02444090, 0x02444094, 0x80, 0xf0 },
-    /* RP_GATE         */ { 0x0244445A, 0x0244445E, 0x8a, 0xf8 },
-    /* RP_MODE0        */ { 0x0244417E, 0x02444182, 0x94, 0xf8 },
     /* RP_ACK          */ { 0x02444174, 0x02444178, 0xcd, 0xf8 },
-    /* RP_EXIT         */ { 0x02444192, 0x02444194, 0x20, 0x46 },
-    /* RP_CHECK        */ { 0x017AF5D2, 0x017AF5D4, 0x83, 0xb0 },
-    /* RP_F_IN         */ { 0x0206FE46, 0x0206FE48, 0x04, 0x46 },
-    /* RP_F_ENTRY      */ { 0x0206FE66, 0x0206FE68, 0x00, 0x28 },
-    /* RP_F_E796       */ { 0x0206FF10, 0x0206FF12, 0x00, 0x28 },
-    /* RP_F_TOUNREAD   */ { 0x0206FF4E, 0x0206FF50, 0x20, 0x46 },
-    /* RP_F_HASUNREAD  */ { 0x0206FF5A, 0x0206FF5E, 0x47, 0xf2 },
-    /* RP_F_VALUE      */ { 0x0206FF6A, 0x0206FF6C, 0x07, 0x46 },
-    /* RP_F_LAST       */ { 0x0206FF98, 0x0206FF9C, 0x08, 0xf1 },
-    /* RP_F_EARLY1     */ { 0x0206FFC8, 0x0206FFCA, 0x01, 0x27 },
-    /* RP_F_RET        */ { 0x0206FFC0, 0x0206FFC2, 0x38, 0x46 },
-    /* RP_ACT_OK       */ { 0x019E509C, 0x019E509E, 0x04, 0x98 },
-    /* RP_ACT_STATE    */ { 0x0328B912, 0x0328B916, 0x9d, 0xf8 },
-    /* RP_ACT_RES      */ { 0x019E50BC, 0x019E50BE, 0x04, 0x46 },
+    /* RP_QUEUED       */ { 0x009DDE4C, 0x009DDE4E, 0xa1, 0xb0 },
+    /* RP_TIMER_START  */ { 0x00A23F6C, 0x00A23F6E, 0x86, 0xb0 },
+    /* RP_TIMER_FIRED  */ { 0x0096388C, 0x0096388E, 0x87, 0xb0 },
+    /* RP_FLUSH        */ { 0x009DD084, 0x009DD086, 0xf3, 0xb0 },
+    /* RP_SEND         */ { 0x00828390, 0x00828392, 0x84, 0xb0 },
+    /* RP_SEND_BULK    */ { 0x00828C24, 0x00828C26, 0x84, 0xb0 },
 };
 
 static uint32_t s_rp_base;              /* where libapp.so is, once armed */
 static volatile LONG s_rp_lock;
-static char s_rp_trace[1500];           /* one attempt to ack, entry to exit */
-static int  s_rp_open, s_rp_len;
-static unsigned s_rp_seq, s_rp_emitted, s_rp_same, s_rp_force;
-static uint32_t s_rp_seen[6];           /* hashes of the last traces written */
-static char s_rp_last_cb[200], s_rp_last_range[200];
-static unsigned s_rp_cb_lines, s_rp_range_lines, s_rp_drop_lines;
+static unsigned s_rp_lines;
 
 static int rp_rd(uint32_t a, void *out, unsigned n)
 {
@@ -1653,8 +1635,6 @@ static int rp_rd(uint32_t a, void *out, unsigned n)
     memcpy(out, (void*)(uintptr_t)a, n);
     return 1;
 }
-static uint32_t rp_u32(uint32_t a) { uint32_t v = 0xBAD0BAD0u; rp_rd(a, &v, 4); return v; }
-static unsigned rp_u16(uint32_t a) { uint16_t v = 0xBAD0; rp_rd(a, &v, 2); return v; }
 static unsigned rp_u8(uint32_t a)  { uint8_t v = 0xEE; rp_rd(a, &v, 1); return v; }
 
 static void rp_poke(uint32_t va, uint16_t v)
@@ -1664,166 +1644,36 @@ static void rp_poke(uint32_t va, uint16_t v)
     FlushInstructionCache(GetCurrentProcess(), p, 2);
 }
 
-static void rp_add(const char *fmt, ...)
-{
-    va_list ap;
-    int n;
-    if (!s_rp_open || s_rp_len > (int)sizeof(s_rp_trace) - 200) return;
-    va_start(ap, fmt);
-    n = _vsnprintf(s_rp_trace + s_rp_len, sizeof(s_rp_trace) - 1 - s_rp_len, fmt, ap);
-    va_end(ap);
-    if (n > 0) s_rp_len += n;
-    s_rp_trace[s_rp_len] = 0;
-}
-
-/* Write the attempt, unless one just like it was written a moment ago: the
-   guest tries on every range, and only a change says anything. */
-static void rp_emit(void)
-{
-    char lb[400];
-    uint32_t h = 2166136261u;
-    int i, off;
-    s_rp_open = 0;
-    for (i = 0; i < s_rp_len; i++) h = (h ^ (uint8_t)s_rp_trace[i]) * 16777619u;
-    if (!s_rp_force) {
-        for (i = 0; i < 6; i++)
-            if (s_rp_seen[i] == h) { s_rp_same++; return; }
-    } else {
-        s_rp_force--;
-    }
-    if (s_rp_emitted >= 700) return;
-    s_rp_seen[s_rp_emitted++ % 6] = h;
-    for (off = 0; off < s_rp_len; off += 330) {
-        _snprintf(lb, sizeof(lb), "[rp] try #%u%s (%u like earlier ones not shown)%s %.330s",
-                  s_rp_seq, off ? " cont." : "", s_rp_same, off ? "" : ":", s_rp_trace + off);
-        lb[sizeof(lb) - 1] = 0;
-        host_log(lb);
-    }
-    s_rp_same = 0;
-}
-
 static void rp_note(int id, CONTEXT *c)
 {
     uint32_t base = s_rp_base;
-    char lb[400];
+    char lb[200];
+    const char *what = NULL;
 
+    if (s_rp_lines >= 400) return;
+    lb[0] = 0;
     switch (id) {
-    case RP_RANGE: {
-        /* on_range, at the epoch compare */
-        unsigned at_end = rp_u8(c->Sp + 0x34);
-        int differs = c->R0 != c->R11 || c->R1 != c->R10;
-        if (c->R8 != 0 && !differs) break;      /* still scrolling: of no interest */
-        _snprintf(lb, sizeof(lb), "[rp] range list=%08x start=%d end=%d scrolling=%u atEnd=%u epoch list=%x:%x event=%x:%x%s",
-                  (unsigned)c->R4 - 0x10, (int)c->R5, (int)c->R6, (unsigned)c->R8, at_end,
-                  (unsigned)c->R1, (unsigned)c->R0, (unsigned)c->R10, (unsigned)c->R11,
-                  differs ? " EPOCH DIFFERS" : "");
-        lb[sizeof(lb) - 1] = 0;
-        if (strcmp(lb, s_rp_last_range) != 0 && s_rp_range_lines < 500) {
-            s_rp_range_lines++;
-            strcpy(s_rp_last_range, lb);
-            host_log(lb);
-            if (at_end == 1) s_rp_force = 3;    /* show what the guest does with it */
-        }
+    case RP_ACK:         what = "the chat calls the ack"; break;
+    case RP_QUEUED:
+        snprintf(lb, sizeof(lb), "[rp] ack queued (at once: %u), from +%x",
+                 rp_u8(c->Sp + 44), (unsigned)((c->Lr & ~1u) - base));
         break;
+    case RP_TIMER_START:
+        /* everybody's timers start here: only read_ack's is of interest */
+        if (c->R2 - base != 0x03A57B2Cu) return;
+        snprintf(lb, sizeof(lb), "[rp] the ack timer is started (first argument %u)", (unsigned)c->R1);
+        break;
+    case RP_TIMER_FIRED: what = "the ack timer fired"; break;
+    case RP_FLUSH:
+        snprintf(lb, sizeof(lb), "[rp] acks due are flushed, from +%x", (unsigned)((c->Lr & ~1u) - base));
+        break;
+    case RP_SEND:        what = "an ack is handed to a task that sends it"; break;
+    case RP_SEND_BULK:   what = "an ack of the other kind is handed to a task"; break;
     }
-    case RP_RANGE_RET:
-        if ((c->R0 & 0xFF) == 2 && s_rp_drop_lines < 60) {
-            s_rp_drop_lines++;
-            _snprintf(lb, sizeof(lb), "[rp] range DROPPED by the list %08x", (unsigned)c->R7);
-            host_log(lb);
-        }
-        break;
-    case RP_CHAT_CB: {
-        /* the chat's range callback: R0 the chat, R1 its second argument */
-        uint32_t list = rp_u32(c->R0 + 0x3F14);
-        unsigned pend = rp_u32(list + 0x288), at_end = rp_u8(list + 0x3FA);
-        int calls = rp_u32(list + 8) < 0x7FFFFFFFu &&
-                    (pend != 0xFFFFFFFFu ? c->R1 != 0 : at_end == 1 || (at_end == 2 && c->R1 != 0));
-        _snprintf(lb, sizeof(lb), "[rp] chat range callback: chat=%08x list=%08x arg=%u list+8=%x pending-scroll=%x atEnd=%u -> %s",
-                  (unsigned)c->R0, (unsigned)list, (unsigned)c->R1, (unsigned)rp_u32(list + 8),
-                  pend, at_end, calls ? "tries to ack" : "does not try");
-        lb[sizeof(lb) - 1] = 0;
-        if (strcmp(lb, s_rp_last_cb) != 0 && s_rp_cb_lines < 400) {
-            s_rp_cb_lines++;
-            strcpy(s_rp_last_cb, lb);
-            host_log(lb);
-        }
-        break;
-    }
-    case RP_TRY: {
-        uint32_t self = c->R0, lr = (c->Lr & ~1u) - base;
-        if (s_rp_open) { rp_add(" | NO EXIT SEEN"); rp_emit(); }
-        s_rp_open = 1;
-        s_rp_len = 0;
-        s_rp_seq++;
-        rp_add("chat=%08x from=%s%x mode=%u state=%x:%x load=%u e0=%u last-caught=%u hold602=%u chat-atEnd=%u chan=..%06u",
-               (unsigned)self, lr == 0x246E0A0 ? "range+" : "+", (unsigned)lr, rp_u8(c->Sp + 8),
-               (unsigned)rp_u32(self + 0x1C04), (unsigned)rp_u32(self + 0x1C00),
-               rp_u8(self + 0x401A), rp_u8(self + 0x30E0), rp_u8(self + 0x4014),
-               rp_u8(self + 0x602), rp_u8(self + 0x4013), (unsigned)(rp_u32(self + 0x3630) % 1000000u));
-        break;
-    }
-    case RP_BUSY:
-        rp_add(" | busy=%u", (unsigned)c->R0);
-        break;
-    case RP_STATE:
-        rp_add(" state=%x:%x", (unsigned)c->R1, (unsigned)c->R0);
-        break;
-    case RP_GATE: {
-        uint32_t ret = (rp_u32(c->Sp + 0x7C) & ~1u) - base;
-        uint32_t list = rp_u32(c->R9 + 0xE34);
-        rp_add(" | gate(from +%x%s): caught-up=%u at-bottom=%u loaded=%u; list=%08x pending-scroll=%x atEnd=%u own-at-end=%u f2=%u rows=%u load=%u e0=%u",
-               (unsigned)ret, ret == 0x24440C8 ? ", the ack's" : "",
-               (unsigned)(c->R0 & 0xFF), (unsigned)(c->R1 & 0xFF), (unsigned)(c->R6 & 0xFF),
-               (unsigned)list, (unsigned)rp_u32(list + 0x288), rp_u8(list + 0x3FA),
-               rp_u8(list + 0x3ED), rp_u8(list + 0x3F2), (unsigned)rp_u32(list + 0x3C8),
-               rp_u8(c->R9 + 0x401A - 0x30E0), rp_u8(c->R9));
-        break;
-    }
-    case RP_MODE0:
-        rp_add(" | mode 0: hold602=%u", rp_u8(c->R4 + 0x602));
-        break;
-    case RP_ACK:
-        rp_add(" | ACK CALLED");
-        break;
-    case RP_EXIT:
-        if (s_rp_open) { rp_add(" | exit=%u", (unsigned)c->R6); rp_emit(); }
-        break;
-    case RP_CHECK: {
-        uint32_t a5 = c->R2;
-        rp_add(" | check(from +%x): flags=%u,%u,%u,%u,%u,%u",
-               (unsigned)((c->Lr & ~1u) - base), rp_u8(a5), rp_u8(a5 + 1), rp_u8(a5 + 2),
-               rp_u8(a5 + 3), rp_u8(a5 + 4), rp_u8(a5 + 5));
-        break;
-    }
-    case RP_F_IN:
-        rp_add(" | unread-check: queue=%x:%x table=%u",
-               (unsigned)rp_u32(c->R0 + 0x3B5C), (unsigned)rp_u32(c->R0 + 0x3B58),
-               (unsigned)rp_u32(c->R0 + 0x714C));
-        break;
-    case RP_F_ENTRY:
-        rp_add(" channel-known=%u", c->R0 != 0);
-        break;
-    case RP_F_E796:
-        rp_add(" e796=%u type=%u", (unsigned)c->R0, rp_u16(c->R10 + 0x98));
-        break;
-    case RP_F_TOUNREAD:  rp_add(" asks-has-unread"); break;
-    case RP_F_HASUNREAD: rp_add(" has-unread"); break;
-    case RP_F_VALUE:     rp_add(" value=%u", (unsigned)c->R0); break;
-    case RP_F_LAST:      rp_add(" last-checks"); break;
-    case RP_F_EARLY1:    rp_add(" early-yes"); break;
-    case RP_F_RET:       rp_add(" -> %u", (unsigned)c->R7); break;
-    /* the "is the app active" question the gate asks its services */
-    case RP_ACT_OK:
-        rp_add(" | active?: app-reachable=%u", (unsigned)(rp_u32(c->Sp + 0x10) & 1));
-        break;
-    case RP_ACT_STATE:
-        rp_add(" app-state=%x:%x flag20=%u flag21=%u", (unsigned)rp_u32(c->Sp + 4),
-               (unsigned)rp_u32(c->Sp), rp_u8(c->Sp + 0x20), rp_u8(c->Sp + 0x21));
-        break;
-    case RP_ACT_RES:
-        rp_add(" answer=%u (0 is active)", (unsigned)(c->R0 & 0xFF));
-        break;
+    if (what) snprintf(lb, sizeof(lb), "[rp] %s", what);
+    if (lb[0]) {
+        s_rp_lines++;
+        host_log(lb);
     }
 }
 
@@ -1836,7 +1686,7 @@ static int rp_hit(CONTEXT *c)
 
     if (!s_rp_base || !(c->Cpsr & 0x20)) return 0;
     va = (c->Pc & ~1u) - s_rp_base;
-    if (va < 0x00700000u || va > 0x03300000u) return 0;
+    if (va < 0x00800000u || va > 0x02500000u) return 0;
 
     while (InterlockedExchange(&s_rp_lock, 1)) Sleep(0);
     for (i = 0; i < RP_COUNT; i++) {
