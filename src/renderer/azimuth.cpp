@@ -1546,6 +1546,94 @@ static void caches_let_go(void)
     s_thumb_keys.clear();
 }
 
+/* ---- Pictures wait for the screen they are on ----
+ * A screen that opens asks for dozens of pictures in the pass that makes
+ * it, and each fetch (the connection's cryptography, the copy, the decode)
+ * ran at once on pool threads: while the UI thread made the screen and
+ * XAML laid it out, they had the phone's other core and part of this one.
+ * The fetches now wait in a queue.  After a pass that made a screen's
+ * worth of elements they start two frames later, when the screen has been
+ * laid out and drawn; six run at a time. */
+struct PicJob {
+    Windows::Web::Http::HttpClient^ http;
+    Windows::Foundation::Uri^ uri;
+    Imaging::BitmapImage^ bmp;
+};
+static std::deque<PicJob> s_pic_queue;
+static int s_pic_busy;
+static int s_pic_hold;                  /* frames still to wait before starting any */
+static bool s_in_pass;                  /* a render pass is running */
+static ULONGLONG s_pic_done_at;         /* when one last finished */
+static ULONGLONG s_pic_waiting_since;   /* when the queue last began to fill */
+#define PICS_WAIT_MS 300                /* the longest the pictures wait for passes that keep coming */
+#define PICS_AT_ONCE 6
+#define PICS_HOLD_FROM 20               /* elements made by a pass, for the pictures to wait */
+
+static void pic_pump(void);
+
+static void pic_done(void)
+{
+    if (s_pic_busy > 0) s_pic_busy--;
+    s_pic_done_at = GetTickCount64();
+    pic_pump();
+}
+
+static void pic_start(const PicJob &job)
+{
+    auto http = job.http;
+    auto uri = job.uri;
+    auto bmp = job.bmp;
+    auto dispatcher = s_root_panel->Dispatcher;
+    s_pic_busy++;
+    /* the request and the copy into a stream on a worker; the UI
+       thread only hands the stream to the bitmap */
+    Windows::System::Threading::ThreadPool::RunAsync(
+        ref new Windows::System::Threading::WorkItemHandler(
+            [http, uri, bmp, dispatcher](Windows::Foundation::IAsyncAction^) {
+        Windows::Storage::Streams::InMemoryRandomAccessStream^ ms = nullptr;
+        try {
+            auto buf = concurrency::create_task(http->GetBufferAsync(uri)).get();
+            ms = ref new Windows::Storage::Streams::InMemoryRandomAccessStream();
+            concurrency::create_task(ms->WriteAsync(buf)).get();
+            ms->Seek(0);
+        } catch (...) {
+            ms = nullptr;
+        }
+        dispatcher->RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,
+            ref new Windows::UI::Core::DispatchedHandler([bmp, ms, uri]() {
+                bool decoding = false;
+                try {
+                    if (ms) {
+                        concurrency::create_task(bmp->SetSourceAsync(ms)).then([](concurrency::task<void> d) {
+                            try { d.get(); } catch (...) { }
+                            pic_done();
+                        });
+                        decoding = true;
+                    } else {
+                        bmp->UriSource = uri;       /* the fetch failed: let XAML try it its own way */
+                    }
+                } catch (...) { }
+                if (!decoding) pic_done();
+            }));
+    }), Windows::System::Threading::WorkItemPriority::Low);
+}
+
+/* UI thread: start as many as may run. */
+static void pic_pump(void)
+{
+    if (!s_root_panel || s_pic_hold > 0 || s_in_pass) return;
+    /* one that never came back must not hold the rest up for ever */
+    if (s_pic_busy >= PICS_AT_ONCE && !s_pic_queue.empty() && GetTickCount64() - s_pic_done_at > 20000) {
+        s_pic_busy = 0;
+        s_pic_done_at = GetTickCount64();
+    }
+    while (s_pic_busy < PICS_AT_ONCE && !s_pic_queue.empty()) {
+        PicJob job = s_pic_queue.front();
+        s_pic_queue.pop_front();
+        pic_start(job);
+    }
+}
+
 static Imaging::BitmapImage^ web_pic(const std::string &url, int dw, int dh)
 {
     char sz[32];
@@ -1564,35 +1652,16 @@ static Imaging::BitmapImage^ web_pic(const std::string &url, int dw, int dh)
     if ((url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0) && s_root_panel) {
         static Windows::Web::Http::HttpClient^ s_http;
         if (!s_http) s_http = ref new Windows::Web::Http::HttpClient();
-        auto http = s_http;
-        auto dispatcher = s_root_panel->Dispatcher;
-        /* the request and the copy into a stream on a worker; the UI
-           thread only hands the stream to the bitmap */
-        Windows::System::Threading::ThreadPool::RunAsync(
-            ref new Windows::System::Threading::WorkItemHandler(
-                [http, uri, bmp, dispatcher](Windows::Foundation::IAsyncAction^) {
-            Windows::Storage::Streams::InMemoryRandomAccessStream^ ms = nullptr;
-            try {
-                auto buf = concurrency::create_task(http->GetBufferAsync(uri)).get();
-                ms = ref new Windows::Storage::Streams::InMemoryRandomAccessStream();
-                concurrency::create_task(ms->WriteAsync(buf)).get();
-                ms->Seek(0);
-            } catch (...) {
-                ms = nullptr;
-            }
-            dispatcher->RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,
-                ref new Windows::UI::Core::DispatchedHandler([bmp, ms, uri]() {
-                    try {
-                        if (ms) {
-                            concurrency::create_task(bmp->SetSourceAsync(ms)).then([](concurrency::task<void> d) {
-                                try { d.get(); } catch (...) { }
-                            });
-                        } else {
-                            bmp->UriSource = uri;       /* the fetch failed: let XAML try it its own way */
-                        }
-                    } catch (...) { }
-                }));
-        }), Windows::System::Threading::WorkItemPriority::Low);
+        PicJob job;
+        job.http = s_http;
+        job.uri = uri;
+        job.bmp = bmp;
+        if (s_pic_queue.empty()) {
+            s_pic_waiting_since = GetTickCount64();
+            if (s_pic_busy == 0) s_pic_done_at = s_pic_waiting_since;
+        }
+        s_pic_queue.push_back(job);
+        pic_pump();             /* (not from inside a pass: when it is over) */
     } else {
         bmp->UriSource = uri;       /* the package's or the app's own files: no broker */
     }
@@ -6078,7 +6147,7 @@ static Windows::Foundation::EventRegistrationToken s_pace_token;
 
 static void pace_update(void)
 {
-    bool want = s_engine_animating != 0 || s_more_queued || !s_grave.empty();
+    bool want = s_engine_animating != 0 || s_more_queued || !s_grave.empty() || s_pic_hold > 0;
     if (want == s_pace_on) return;
     s_pace_on = want;
     if (want) {
@@ -6086,6 +6155,7 @@ static void pace_update(void)
             ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
                 UiPhase ph("pace");
                 host_display_frame();
+                if (s_pic_hold > 0 && --s_pic_hold == 0) pic_pump();
                 if (s_more_queued) {
                     s_more_queued = false;
                     do_render();
@@ -6811,6 +6881,7 @@ static void do_render(void)
     if (s_in_render) { s_again = true; return; }
     UiPhase ph("render");
     s_in_render = true;
+    s_in_pass = true;
 
     do {
         s_again = false;
@@ -6847,6 +6918,11 @@ static void do_render(void)
             host_log(lb);
         }
 #endif
+
+        /* the pictures a new screen asks for wait until it is drawn */
+        if (s_stat_created >= PICS_HOLD_FROM && !s_pic_queue.empty() &&
+            GetTickCount64() - s_pic_waiting_since < PICS_WAIT_MS)
+            s_pic_hold = 2;
 
         /* what was hidden may show now: the engine steps every frame again,
            and what it wrote meanwhile to a view that shows now is applied */
@@ -6941,6 +7017,8 @@ static void do_render(void)
     } while (s_again);
 
     s_in_render = false;
+    s_in_pass = false;
+    pic_pump();
 }
 
 static volatile LONG s_render_pending;
