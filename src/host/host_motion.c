@@ -20,8 +20,16 @@
  *
  * The tree feeds this from whatever thread applies ops, possibly while the
  * guest is inside a host call, so everything is queued and reaches the
- * engine on the host thread between dispatches (Android does the same by
- * posting to its main thread).
+ * engine on one thread (Android does the same by posting to its main
+ * thread).
+ *
+ * That thread is the engine's own (motion_thread, below), not the guest's.
+ * Leyline runs the guest on a thread of its own ("wasm-guest") and steps
+ * the engine from Android's main thread, so an animation goes on while the
+ * guest works.  Stepped from the guest's tick loop, as it was here, a panel
+ * following the finger stood still for as long as the guest took to build
+ * the lists the panel uncovers: turns of 20 to 60 ms on the Lumia 1020,
+ * with new positions 30 to 60 ms apart whatever the UI thread was doing.
  *
  * The guest is built softfp: float arguments travel in core registers and
  * stack slots.  The entry points are therefore declared with uint32_t in
@@ -166,10 +174,13 @@ enum { Q_APPLY = 1, Q_VIEW_MOTION, Q_DECLARE, Q_DROP, Q_SIZE, Q_PAN, Q_SYSTEM, Q
 static int32_t *s_q;
 static int32_t  s_q_len, s_q_cap;
 
+void host_motion_wake(void);
+
 static int32_t *q_put(int32_t op, int32_t view, int32_t a, int32_t b, int32_t n)
 {
     int32_t need = s_q_len + 5 + (n > 0 ? n : 0);
     int32_t *rec;
+    host_motion_wake();         /* the engine's thread takes it at once */
     if (need > s_q_cap) {
         int32_t cap = s_q_cap ? s_q_cap : 4096;
         int32_t *nq;
@@ -283,6 +294,9 @@ static jintArray ints_array(JNIEnv *env, const int32_t *words, int32_t n)
     return a;
 }
 
+static unsigned s_n_worklet_set, s_n_worklet_gone, s_n_apply, s_n_drop;    /* what the engine has been told */
+static int s_last_active, s_last_wants;
+
 /* Hands the queued records to the engine.  Returns how many there were. */
 static int q_flush(void)
 {
@@ -304,6 +318,9 @@ static int q_flush(void)
         switch (r[0]) {
         case Q_APPLY: {
             jintArray a = ints_array(env, words, n);
+            if (n > 0 && words[0] == 3) s_n_worklet_set++;
+            else if (n > 0 && words[0] == 4) s_n_worklet_gone++;
+            else s_n_apply++;
             if (a) { s_m.apply(env, cls, s_m.handle, a); free(a); }
             break;
         }
@@ -317,6 +334,7 @@ static int q_flush(void)
             s_m.declare(env, cls, s_m.handle, r[1], r[2], (uint32_t)r[3]);
             break;
         case Q_DROP:
+            s_n_drop++;
             s_m.drop_view(env, cls, s_m.handle, r[1]);
             break;
         case Q_SIZE:
@@ -354,6 +372,8 @@ static int q_flush(void)
 }
 
 /* ---- One frame ---- */
+
+volatile long g_motion_steps;       /* steps that wrote something (the renderer's slide timing reads it) */
 
 /* The engine's events for the guest: frame {u32 0, 1, 8, i32 count,
    (i32, i32) * count}, as b0.p() builds it and GuestHost.f() sends it. */
@@ -403,6 +423,7 @@ static int take_result(const int32_t *r, int32_t n, int32_t *next_ms)
     if (nwrites > 0) {
         /* in order after any batch still waiting; never waits for a render */
         view_tree_motion_writes(r + i, nwrites);
+        g_motion_steps++;
         i += nwrites * 3;
 #ifdef _WIN32
         azimuth_motion_update();
@@ -418,6 +439,8 @@ static int take_result(const int32_t *r, int32_t n, int32_t *next_ms)
     i += nev * 2;
 
     active = AT(i) != 0;
+    s_last_active = active;
+    s_last_wants = wants;
     nplace = AT(i + 2);                 /* portal placements, 7 words each */
     if (nplace < 0) nplace = 0;
     if (nplace > 0 && i + 3 + nplace * 7 <= n) {
@@ -462,7 +485,7 @@ static int take_result(const int32_t *r, int32_t n, int32_t *next_ms)
     return active || wants;
 }
 
-void host_motion_frame(void)
+static void motion_frame(void)
 {
     JNIEnv *env;
     jclass cls;
@@ -527,6 +550,14 @@ void host_motion_frame(void)
     if (more) {
         s_m.scheduled = 1;
     } else {
+        static int s_said;
+        if (s_said++ < 40) {
+            char lb[200];
+            snprintf(lb, sizeof(lb), "[motion] nothing to step after frame %u: active=%d wants=%d next=%d ms; told so far: %u worklets set, %u taken away, %u other ops, %u views dropped",
+                     s_m.frames, s_last_active, s_last_wants, (int)next_ms,
+                     s_n_worklet_set, s_n_worklet_gone, s_n_apply, s_n_drop);
+            host_log(lb);
+        }
         s_m.scheduled = 0;
         s_m.last_ms = 0;
         s_m.wake_ms = next_ms > 0 ? now + next_ms : 0;
@@ -541,7 +572,9 @@ int host_motion_animating(void)
 
 /* ---- Start / stop ---- */
 
-int host_motion_start(void *host_lib)
+static void motion_teardown(void);
+
+static int motion_start(void *host_lib)
 {
     JNIEnv *env = host_env();
     jclass cls = host_runtime_class();
@@ -570,7 +603,7 @@ int host_motion_start(void *host_lib)
     s_m.slot        = (fn_slot)sym(host_lib, "PortalNative", "nativeSlot");
     if (!create_first || !set_reduced || !s_m.system || !s_m.apply || !s_m.tick ||
         !s_m.size || !s_m.view_motion || !s_m.declare || !s_m.drop_view) {
-        host_motion_stop();
+        motion_teardown();
         return -1;
     }
 
@@ -585,7 +618,7 @@ int host_motion_start(void *host_lib)
     }
     if (!h) {
         host_log("[motion] no worklet driver");
-        host_motion_stop();
+        motion_teardown();
         return -1;
     }
 
@@ -613,7 +646,7 @@ void host_motion_install(void)
     view_tree_set_motion_sink(&s_sink);
 }
 
-void host_motion_stop(void)
+static void motion_teardown(void)
 {
     view_tree_set_motion_sink(NULL);
     if (s_m.handle && s_m.destroy)
@@ -626,3 +659,143 @@ void host_motion_stop(void)
     s_q_len = s_q_cap = 0;
     q_unlock();
 }
+
+/* ---- The engine's thread ----
+ * It makes the engine, steps it and takes it down: every call into the
+ * engine comes from here.  It wakes on a frame from the screen (while the
+ * engine animates the renderer listens for them), on anything queued for
+ * the engine, and otherwise when the engine asked to be woken. */
+/* 0 steps the engine from the guest's tick loop, as before: to compare. */
+#ifndef MOTION_OWN_THREAD
+#define MOTION_OWN_THREAD 1
+#endif
+#if defined(_WIN32) && MOTION_OWN_THREAD
+/* guest code does not probe its stack: all of it is committed, as for the
+   guest's own thread (CreateThread's size is the commit size) */
+#define MOTION_STACK (2u * 1024u * 1024u)
+
+extern void azimuth_engine_animating(int on);      /* azimuth.cpp: listen for the screen's frames */
+
+static HANDLE s_mt_wake, s_mt_ready, s_mt_thread;
+static volatile LONG s_mt_stop, s_mt_loops;
+static void *s_mt_lib;
+static int s_mt_result;
+
+void host_motion_wake(void)
+{
+    HANDLE e = s_mt_wake;
+    if (e) SetEvent(e);
+}
+
+static DWORD WINAPI motion_thread(LPVOID p)
+{
+    int animating = -1;
+    (void)p;
+    s_mt_result = motion_start(s_mt_lib);
+    SetEvent(s_mt_ready);
+    if (s_mt_result != 0) return 0;
+    host_log("[motion] the engine is stepped on a thread of its own");
+    while (!s_mt_stop) {
+        int a = host_motion_animating();
+        DWORD wait = 50;
+        static double s_said;
+        InterlockedIncrement(&s_mt_loops);
+        if (now_ms() - s_said > 10000.0) {
+            char lb[160];
+            s_said = now_ms();
+            snprintf(lb, sizeof(lb), "[motion] thread: %u frames, scheduled=%d slow=%d, wake in %d ms; %u worklets set, %u taken away, %u other ops, %u views dropped",
+                     s_m.frames, s_m.scheduled, s_m.slow, s_m.wake_ms != 0 ? (int)(s_m.wake_ms - s_said) : -1,
+                     s_n_worklet_set, s_n_worklet_gone, s_n_apply, s_n_drop);
+            host_log(lb);
+        }
+        if (a != animating) { animating = a; azimuth_engine_animating(a); }
+        if (a) {
+            wait = 20;          /* the screen's frames; this if the UI thread composes none */
+        } else if (s_m.wake_ms != 0) {
+            double left = s_m.wake_ms - now_ms();
+            wait = left < 1 ? 1 : left > 50 ? 50 : (DWORD)left;
+        }
+        WaitForSingleObjectEx(s_mt_wake, wait, FALSE);
+        if (s_mt_stop) break;
+        motion_frame();
+    }
+    if (s_m.handle && s_m.destroy)
+        s_m.destroy(host_env(), host_runtime_class(), s_m.handle);
+    s_m.handle = 0;
+    return 0;
+}
+
+int host_motion_start(void *host_lib)
+{
+    if (!host_lib || s_mt_thread) return -1;
+    s_mt_lib = host_lib;
+    InterlockedExchange(&s_mt_stop, 0);
+    if (!s_mt_wake) s_mt_wake = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
+    if (!s_mt_ready) s_mt_ready = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
+    s_mt_thread = CreateThread(NULL, MOTION_STACK, motion_thread, NULL, 0, NULL);
+    if (!s_mt_thread) return -1;
+    WaitForSingleObjectEx(s_mt_ready, INFINITE, FALSE);
+    if (s_mt_result != 0) {
+        WaitForSingleObjectEx(s_mt_thread, INFINITE, FALSE);
+        CloseHandle(s_mt_thread);
+        s_mt_thread = NULL;
+    }
+    return s_mt_result;
+}
+
+/* Every few seconds, from the tick loop's watch: is the engine's thread
+   going round?  Stuck inside the engine, it says where. */
+void host_motion_watch(void)
+{
+    extern void elf_log_thread_sample(HANDLE th, const char *label);
+    static LONG last = -1;
+    static int reports;
+    LONG now = s_mt_loops;
+    if (!s_mt_thread || s_mt_stop) return;
+    if (now == last) {
+        if (reports++ < 4) {
+            host_log("[motion] the engine's thread has not come round in three seconds");
+            elf_log_thread_sample(s_mt_thread, "motion thread");
+        }
+    } else if (reports) {
+        host_log("[motion] the engine's thread is going round again");
+        reports = 0;
+    }
+    last = now;
+}
+
+/* The guest's tick loop still calls this: there is nothing left for it to do. */
+void host_motion_frame(void)
+{
+}
+
+void host_motion_stop(void)
+{
+    if (s_mt_thread) {
+        InterlockedExchange(&s_mt_stop, 1);
+        host_motion_wake();
+        WaitForSingleObjectEx(s_mt_thread, 3000, FALSE);
+        CloseHandle(s_mt_thread);
+        s_mt_thread = NULL;
+    }
+    motion_teardown();
+}
+#else
+void host_motion_wake(void) { }
+void host_motion_watch(void) { }
+int host_motion_start(void *host_lib) { return motion_start(host_lib); }
+void host_motion_frame(void)
+{
+#ifdef _WIN32
+    extern void azimuth_engine_animating(int on);
+    static int s_animating = -1;
+    int a;
+#endif
+    motion_frame();
+#ifdef _WIN32
+    a = host_motion_animating();
+    if (a != s_animating) { s_animating = a; azimuth_engine_animating(a); }
+#endif
+}
+void host_motion_stop(void) { motion_teardown(); }
+#endif

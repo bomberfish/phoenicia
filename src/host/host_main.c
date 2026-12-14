@@ -72,8 +72,8 @@ static HANDLE g_display_frame;      /* set at each display frame (azimuth.cpp) *
    frame is stepped now, so its animation moves once per screen refresh. */
 void host_display_frame(void)
 {
-    HANDLE e = g_display_frame;
-    if (e) SetEvent(e);
+    extern void host_motion_wake(void);
+    host_motion_wake();         /* the engine steps once per frame of the screen */
 }
 #endif
 
@@ -278,6 +278,10 @@ static DWORD WINAPI stall_watch_proc(LPVOID p)
     (void)p;
     for (;;) {
         Sleep(3000);
+        {
+            extern void host_motion_watch(void);
+            host_motion_watch();
+        }
         if (g_tick_count == last && g_running) {
             if (reports < 6) {
                 char lb[200];
@@ -315,27 +319,12 @@ static void run_tick_loop(GuestRuntime *rt)
        nativeStart and nativeDispatch come from the same thread, and this
        one has the committed 8 MB stack that unprobed guest frames need
        (see phoenix_host_start); a default-stack tick thread does not. */
-    /* One engine frame per display frame.  A 16 ms sleep after each frame
-       gave 56-57 frames a second, beating against the 60 Hz screen: every
-       animation the engine drives skipped a frame every few dozen.  When
-       the UI thread is too busy to compose a frame, the engine still steps
-       every 20 ms. */
+    /* The guest's turns, sixteen milliseconds apart.  The motion engine
+       is not stepped here: it has a thread of its own, paced by the
+       screen's frames (host_motion.c), so that what it animates keeps
+       moving while the guest is at work in a turn. */
     for (;;) {
-        HANDLE waits[2];
-        DWORD w;
-        waits[0] = g_shutdown_event;
-        waits[1] = g_display_frame;
-        /* paced by the screen only while the engine animates: listening
-           for every frame keeps XAML composing 60 a second even when
-           nothing moves, which costs battery; otherwise the old timer */
-        {
-            extern int host_motion_animating(void);
-            extern void azimuth_engine_animating(int on);
-            static int s_animating = -1;
-            int a = host_motion_animating();
-            if (a != s_animating) { s_animating = a; azimuth_engine_animating(a); }
-            w = WaitForMultipleObjectsEx(g_display_frame ? 2 : 1, waits, FALSE, a ? 20 : 16, FALSE);
-        }
+        DWORD w = WaitForSingleObjectEx(g_shutdown_event, 16, FALSE);
         {
             extern volatile unsigned long long g_tree_dump_at;
             if (g_tree_dump_at && GetTickCount64() >= g_tree_dump_at) {
