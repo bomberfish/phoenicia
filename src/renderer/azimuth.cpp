@@ -4075,6 +4075,55 @@ static void vis_check(void)
 static std::map<int32_t, long long> s_nav_shown;            /* navigator -> the page shown and its index */
 static std::vector<std::pair<int32_t, int32_t> > s_appeared;
 
+/* ---- Rows as bitmaps ----
+ * XAML draws every text and shape of the scene again for each frame in
+ * which anything moves, and on the Lumia 1020 that is 20 to 60 ms for a
+ * chat screen; a text under a transform that changes is rasterised again
+ * on the UI thread as well.  A row of a list is small, changes seldom, and
+ * there are a few dozen of them on a screen, so each is cached as a bitmap
+ * for as long as it lives: a panel sliding, or the list scrolling, then
+ * moves textures.  Caching the whole panel when a slide starts did the
+ * same for the slide, at the price of 70 to 200 ms for the first frame,
+ * which is how long the phone takes to make a bitmap that size.
+ *
+ * Each row costs its size in memory (a message some 300 KB), so this is
+ * for phones that allow the app room; and a row with a video in it is
+ * left alone, a swap chain not being something a bitmap can hold. */
+static int s_row_cache = -1;
+static bool row_cache_on(void)
+{
+    if (s_row_cache < 0) {
+        unsigned long long limit = 0;
+        try { limit = Windows::System::MemoryManager::AppMemoryUsageLimit; } catch (...) { }
+        s_row_cache = limit >= 400ull * 1024 * 1024 ? 1 : 0;
+        host_log(s_row_cache ? "[azimuth] list rows are cached as bitmaps"
+                             : "[azimuth] list rows are not cached: the app is allowed too little memory");
+    }
+    return s_row_cache == 1;
+}
+
+/* An element that holds a video: no bitmap cache on it or above it. */
+static void uncache_above(UIElement^ el)
+{
+    DependencyObject^ at = el;
+    for (int guard = 0; at && guard < 60; guard++) {
+        auto ue = dynamic_cast<UIElement^>(at);
+        if (ue && ue->CacheMode != nullptr) ue->CacheMode = nullptr;
+        at = VisualTreeHelper::GetParent(at);
+    }
+}
+
+/* After a pass: nothing a video sits in is left cached. */
+static void video_uncache(void)
+{
+    if (s_videos.empty() || !row_cache_on()) return;
+    for (auto it = s_videos.begin(); it != s_videos.end(); ++it) {
+        auto n = s_nodes.find(it->first);
+        if (n == s_nodes.end()) continue;
+        try { uncache_above(n->second.el); } catch (...) { }
+    }
+}
+
 /* ---- Slides ----
  * A slide is the engine moving something big -- a panel, a page -- a frame
  * at a time: Discord's panels following the finger.  The engine writes a
@@ -4088,6 +4137,7 @@ static std::vector<std::pair<int32_t, int32_t> > s_appeared;
  * slide cached: 21 to 31 ms a frame and the UI thread a third busy, against
  * 20 to 108 ms and two thirds to four fifths without. */
 static volatile LONG s_slide_on;
+static bool s_in_motion_pass;           /* apply_motion is called for a write of the engine's, not by a render pass */
 static int s_slide_n;
 static bool s_slide_cache;
 static ULONGLONG s_slide_last;          /* the last write that moved something big */
@@ -4185,12 +4235,14 @@ static void slide_touch(int32_t id, Realized &r, FrameworkElement^ fe, uint32_t 
         s_slide_nodes.push_back(id);
         int beside = 0;
         try {
-            if (r.el->CacheMode == nullptr) {
+            /* with the lists' rows cached one by one there is little left
+               to draw again, and no big bitmap to make as the slide starts */
+            if (!row_cache_on() && r.el->CacheMode == nullptr) {
                 r.el->CacheMode = ref new BitmapCache();
                 s_slide_cached.push_back(r.el);
             }
             /* the big views beside it: what it slides over, or what slides with it */
-            if (r.parent) {
+            if (!row_cache_on() && r.parent) {
                 double W = s_root_panel->ActualWidth, H = s_root_panel->ActualHeight;
                 for (unsigned i = 0; i < r.parent->Children->Size; i++) {
                     auto sib = r.parent->Children->GetAt(i);
@@ -4320,7 +4372,7 @@ static void apply_motion(const ViewNode *node, Realized &r)
         ct->ScaleX = sx == sx ? sx : 1;
         ct->ScaleY = sy == sy ? sy : 1;
         ct->Rotation = rot == rot ? rot : 0;
-        if ((m->has & 0x06) && fe) slide_touch(node->id, r, fe, m->has);
+        if ((m->has & 0x06) && fe && s_in_motion_pass) slide_touch(node->id, r, fe, m->has);
         /* the engine scales about a view's centre and asks for its size (Leyline b0.p()) */
         if ((m->has & 0x38) && fe && fe->ActualWidth > 0 && fe->ActualHeight > 0 &&
             ((float)fe->ActualWidth != r.msize_w || (float)fe->ActualHeight != r.msize_h)) {
@@ -4683,7 +4735,9 @@ static void do_motion(void)
                         continue;
                     }
                     seen = true;
+                    s_in_motion_pass = true;
                     apply_motion(node, r);
+                    s_in_motion_pass = false;
                     if (s_slide_on) {
                         const VtMotion *vm = view_tree_node_motion(node);
                         auto &w = s_slide_writes[((unsigned long long)(unsigned)r.vk << 32) | (vm ? vm->has : 0)];
@@ -4765,6 +4819,7 @@ static void place_children(int32_t parent_id, Realized &r, const std::vector<Kid
 
     /* put each child at its index */
     unsigned int size = children->Size;
+    bool is_list = row_cache_on() && s_lists.find(parent_id) != s_lists.end();
     for (size_t i = 0; i < kids.size(); i++) {
         auto it = s_nodes.find(kids[i].id);
         if (it == s_nodes.end()) continue;
@@ -4785,6 +4840,10 @@ static void place_children(int32_t parent_id, Realized &r, const std::vector<Kid
             }
             size++;
             c.parent = container;
+            /* a row of a list: a bitmap from here on */
+            if (is_list && c.vk != PVK_VIDEO && c.el->CacheMode == nullptr) {
+                try { c.el->CacheMode = ref new BitmapCache(); } catch (...) { }
+            }
         } else {
             unsigned int idx = 0;
             if (!children->IndexOf(c.el, &idx)) {
@@ -7331,6 +7390,7 @@ static bool render_pass(int n)
 {
     try {
         do_render_inner();
+        video_uncache();
         return true;
     } catch (Platform::Exception^ e) {
         char msg[160];
