@@ -4557,6 +4557,16 @@ static void layout_children(const ViewNode *node, Realized &r, const std::vector
     }
 }
 
+/* The elements of nodes that are gone, off the screen already, waiting to
+   be let go. */
+static std::deque<UIElement^> s_grave;
+#define GRAVE_A_FRAME 40
+
+static void grave_drain(void)
+{
+    for (int i = 0; i < GRAVE_A_FRAME && !s_grave.empty(); i++) s_grave.pop_front();
+}
+
 /* Forget a node's element and take it off the screen.  with_parent: the
    node above it is being forgotten too, and its element goes with that
    one's, without a call of its own. */
@@ -4573,7 +4583,12 @@ static void discard_node(int32_t id, bool with_parent = false)
     portal_forget(id);
     {
         PERF_T0();
-        s_nodes.erase(it);          /* the last hold on the element, as a rule: XAML frees it here */
+        /* Its element is not let go here: the last hold on an element is
+           where XAML frees it, some 30 us each on the Lumia 1020, and a
+           screen that closes has hundreds.  They are kept a little longer
+           and let go a few a frame (grave_drain). */
+        if (s_root_panel) s_grave.push_back(it->second.el);
+        s_nodes.erase(it);
         PERF_ADD(s_t_freed);
     }
     s_known_text.erase(id);
@@ -5401,6 +5416,7 @@ static void reset_all(void)
         video_discard(s_videos.begin()->first, n != s_nodes.end() ? n->second.el : nullptr);
     }
     try { s_root_panel->Children->Clear(); } catch (...) { }
+    s_grave.clear();
     s_sheets.clear();
     s_sheet_layer = nullptr;
     s_nodes.clear();
@@ -5935,7 +5951,7 @@ static Windows::Foundation::EventRegistrationToken s_pace_token;
 
 static void pace_update(void)
 {
-    bool want = s_engine_animating != 0 || s_more_queued;
+    bool want = s_engine_animating != 0 || s_more_queued || !s_grave.empty();
     if (want == s_pace_on) return;
     s_pace_on = want;
     if (want) {
@@ -5946,6 +5962,8 @@ static void pace_update(void)
                 if (s_more_queued) {
                     s_more_queued = false;
                     do_render();
+                } else if (!s_grave.empty()) {
+                    grave_drain();          /* in a frame that makes nothing */
                 }
                 pace_update();
             });
