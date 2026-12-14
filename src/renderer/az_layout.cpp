@@ -23,7 +23,9 @@ using namespace Windows::Foundation;
 using namespace Windows::UI::Xaml;
 
 /* how much measuring a layout pass does (azimuth.cpp's timing reads them) */
-extern "C" { volatile long g_az_overrides, g_az_measures, g_az_arranges; }
+extern "C" { volatile long g_az_overrides, g_az_measures, g_az_arranges, g_az_texts; }
+/* the CPU time spent measuring texts, if someone is timing (azimuth.cpp) */
+extern "C" { double (*g_az_clock)(void); double g_az_text_ms; }
 
 static const float AZ_INF = std::numeric_limits<float>::infinity();
 
@@ -65,7 +67,14 @@ void AzPanel::Measure1(size_t i, float w, float h)
     if (!(w > 0)) w = 0;
     if (!(h > 0)) h = 0;
     g_az_measures++;
-    els[i]->Measure(Size(w, h));
+    if (c.kind == 1 && g_az_clock) {
+        double t0 = g_az_clock();
+        els[i]->Measure(Size(w, h));
+        g_az_text_ms += g_az_clock() - t0;
+        g_az_texts++;
+    } else {
+        els[i]->Measure(Size(w, h));
+    }
     Size d = els[i]->DesiredSize;
     c.mw = d.Width;
     c.mh = d.Height;

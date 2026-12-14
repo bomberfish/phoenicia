@@ -38,6 +38,7 @@ struct AzChild {
     bool  shrink;
     unsigned char gh, gv;   /* gravity on each axis: 0 none, 1 start, 2 centre, 3 end */
     bool  absolute, hidden;
+    unsigned char kind;     /* 1: a text (its measures are timed apart; az_layout.cpp) */
     /* what the last measure gave it */
     float mw, mh;
     int   line;             /* flow: the line it is on */

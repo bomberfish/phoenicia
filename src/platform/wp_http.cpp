@@ -269,13 +269,20 @@ static void send_attempt(wp_http_request_t *req, int attempt)
         }
 
         int32_t req_id = req->id;
+        ULONGLONG began = GetTickCount64();
 
         create_task(client->SendRequestAsync(message,
                     HttpCompletionOption::ResponseContentRead))
-        .then([req, req_id, attempt](task<HttpResponseMessage^> sendTask) {
+        .then([req, req_id, attempt, began](task<HttpResponseMessage^> sendTask) {
             HttpResponseMessage^ response;
             try {
                 response = sendTask.get();
+                {
+                    char lb[96];
+                    _snprintf_s(lb, sizeof(lb), _TRUNCATE, "[net] #%d answered after %u ms", (int)req_id,
+                                (unsigned)(GetTickCount64() - began));
+                    host_log(lb);
+                }
             } catch (Exception^ ex) {
                 if (try_again(req, attempt, ex)) {
                     Sleep(250 * (attempt + 1));

@@ -354,13 +354,18 @@ static int s_stat_created, s_stat_updated, s_stat_relaid, s_stat_removed;
 /* where a pass's time went (diagnostic): ms waiting for the tree, making
    elements, applying props, placing children; and the nodes looked at */
 static double s_t_lock, s_t_create, s_t_props, s_t_layout, s_t_begin, s_t_sync, s_t_gone, s_t_freed;
+static double s_t_append, s_t_append_max;   /* putting children into panels: all of it, and the longest one */
+static int s_n_append;
 static int s_stat_visited, s_stat_touched, s_stat_steps;
 static double perf_now_ms(void);
+static double perf_cpu_ms(void);
 #define AZIMUTH_PERF 1        /* time the parts of each pass, and log them */
 #ifdef AZIMUTH_PERF
-#define PERF_T0()        double perf_t0 = perf_now_ms()
-#define PERF_AGAIN()     (perf_t0 = perf_now_ms())
-#define PERF_ADD(sum)    ((sum) += perf_now_ms() - perf_t0)
+/* the parts of a pass are timed in the UI thread's own CPU time (see
+   perf_cpu_ms): the other threads' share of the two cores is not in them */
+#define PERF_T0()        double perf_t0 = perf_cpu_ms()
+#define PERF_AGAIN()     (perf_t0 = perf_cpu_ms())
+#define PERF_ADD(sum)    ((sum) += perf_cpu_ms() - perf_t0)
 #else
 #define PERF_T0()        ((void)0)
 #define PERF_AGAIN()     ((void)0)
@@ -392,6 +397,13 @@ static double app_cpu_ms(void)
     FILETIME a, b, k, u;
     return GetProcessTimes(GetCurrentProcess(), &a, &b, &k, &u) ? ft_ms(k) + ft_ms(u) : 0;
 }
+
+struct ThreadCpu { DWORD tid; double ms; int prio, base; };
+struct ProcCpu { DWORD pid; double ms; char name[20]; };
+#define THREADS_MAX 96
+#define PROCS_MAX 96
+static int threads_cpu(ThreadCpu *out, ProcCpu *procs, int *nprocs);
+extern "C" { WINBASEAPI DWORD WINAPI GetThreadId(HANDLE Thread); }
 
 extern "C" void *host_thread_handle(void);      /* host_main.c: the guest's thread */
 static double host_cpu_ms(void)
@@ -4078,8 +4090,17 @@ static void place_children(int32_t parent_id, Realized &r, const std::vector<Kid
         unsigned int at = (unsigned int)i < size ? (unsigned int)i : size;
         if (c.parent != container) {
             if (c.parent) remove_from_panel(c.parent, c.el);
-            if (at >= size) children->Append(c.el);
-            else children->InsertAt(at, c.el);
+            {
+                PERF_T0();
+                if (at >= size) children->Append(c.el);
+                else children->InsertAt(at, c.el);
+#ifdef AZIMUTH_PERF
+                double took = perf_cpu_ms() - perf_t0;
+                s_t_append += took;
+                s_n_append++;
+                if (took > s_t_append_max) s_t_append_max = took;
+#endif
+            }
             size++;
             c.parent = container;
         } else {
@@ -4297,6 +4318,7 @@ static void az_child(const ViewNode *c, viewkind_t vk, Phoenicia::AzChild &a)
     }
     a.mw = a.mh = 0;
     a.line = 0;
+    a.kind = is_text_kind(vk) ? 1 : 0;
 }
 
 static void layout_az(const ViewNode *node, Realized &r, const std::vector<Kid> &kids)
@@ -5882,7 +5904,48 @@ static double perf_now_ms(void)
     return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
 }
 
-extern "C" { extern volatile long g_az_overrides, g_az_measures, g_az_arranges; }
+/* The calling thread's CPU time in ms, to the microsecond: the system's
+   cycle count for the thread (not declared for phone apps), scaled by a
+   count taken over a few milliseconds of spinning.  The clock time where
+   the phone has no such count. */
+extern "C" { WINBASEAPI HMODULE WINAPI GetModuleHandleW(LPCWSTR lpModuleName); }
+static double perf_cpu_ms(void)
+{
+    typedef BOOL (WINAPI *pfn_cycles)(HANDLE, PULONG64);
+    static pfn_cycles query;
+    static double per_ms;
+    static int state;           /* 0 not tried, 1 cycles, 2 clock */
+    if (state == 0) {
+        state = 2;
+        HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+        query = kb ? (pfn_cycles)GetProcAddress(kb, "QueryThreadCycleTime") : nullptr;
+        ULONG64 c0 = 0, c1 = 0;
+        if (query && query(GetCurrentThread(), &c0)) {
+            for (int tries = 0; tries < 3; tries++) {
+                double t0 = perf_now_ms(), t1;
+                volatile unsigned spin = 0;
+                query(GetCurrentThread(), &c0);
+                do { for (int i = 0; i < 2000; i++) spin++; t1 = perf_now_ms(); } while (t1 - t0 < 2.0);
+                query(GetCurrentThread(), &c1);
+                double rate = (double)(c1 - c0) / (t1 - t0);
+                if (rate > per_ms) per_ms = rate;      /* a spin that was interrupted counts too few */
+            }
+            if (per_ms > 1000) state = 1;
+        }
+        char lb[120];
+        _snprintf(lb, sizeof(lb), state == 1 ? "[perf] CPU times are the thread's cycle count, %.0f cycles a ms"
+                                             : "[perf] no cycle count for threads: CPU times are clock times", per_ms);
+        lb[sizeof(lb) - 1] = 0;
+        host_log(lb);
+    }
+    if (state != 1) return perf_now_ms();
+    ULONG64 c = 0;
+    query(GetCurrentThread(), &c);
+    return (double)c / per_ms;
+}
+
+extern "C" { extern volatile long g_az_overrides, g_az_measures, g_az_arranges, g_az_texts; }
+extern "C" { extern double (*g_az_clock)(void); extern double g_az_text_ms; }
 
 struct Perf {
     int layouts, layout_overrides, layout_measures;
@@ -5893,6 +5956,7 @@ struct Perf {
 };
 static Perf s_perf;
 static double s_render_acc;     /* render time, for the layout timing to leave out */
+static double s_render_cpu, s_render_cpu0;      /* and its CPU time */
 
 static void perf_render(double ms)
 {
@@ -5932,7 +5996,35 @@ static uintptr_t image_size(uintptr_t base)
     return nt->Signature == IMAGE_NT_SIGNATURE ? nt->OptionalHeader.SizeOfImage : 0;
 }
 
+static void module_of_slow(uintptr_t pc, char *out, size_t n, uintptr_t *base_out);
+
+/* Which module pc is in.  The modules it has named are remembered: asking
+   the system each time made the watch thread one of the busier threads of
+   the stalls it watches. */
 static void module_of(uintptr_t pc, char *out, size_t n, uintptr_t *base_out)
+{
+    struct Known { uintptr_t lo, hi; char name[48]; };
+    static Known known[24];
+    static int nknown;
+    for (int i = 0; i < nknown; i++)
+        if (pc >= known[i].lo && pc < known[i].hi) {
+            _snprintf(out, n, "%s", known[i].name);
+            out[n - 1] = 0;
+            *base_out = known[i].lo;
+            return;
+        }
+    module_of_slow(pc, out, n, base_out);
+    uintptr_t size = *base_out ? image_size(*base_out) : 0;
+    if (size && nknown < 24 && strcmp(out, "?") && strcmp(out, "anon") && strncmp(out, "img@", 4)) {
+        known[nknown].lo = *base_out;
+        known[nknown].hi = *base_out + size;
+        _snprintf(known[nknown].name, sizeof(known[nknown].name), "%s", out);
+        known[nknown].name[sizeof(known[nknown].name) - 1] = 0;
+        nknown++;
+    }
+}
+
+static void module_of_slow(uintptr_t pc, char *out, size_t n, uintptr_t *base_out)
 {
     MEMORY_BASIC_INFORMATION mbi;
     *base_out = 0;
@@ -6001,8 +6093,155 @@ static void tally_text(char *out, size_t n, Tally *t, int used, int top)
     for (int i = 0; i < used; i++) if (t[i].n < 0) t[i].n = -t[i].n;
 }
 
+/* Which of the app's threads had the CPU: every thread's time, from the
+   system's own table (not declared for phone apps; in ntdll all the same). */
+typedef LONG (NTAPI *pfn_NtQuerySystemInformation)(ULONG, PVOID, ULONG, PULONG);
+typedef LONG (NTAPI *pfn_NtQueryInformationThread)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+typedef HANDLE (WINAPI *pfn_OpenThread)(DWORD, BOOL, DWORD);
+
+/* The app's threads, and (procs) the CPU time of every other process. */
+static int threads_cpu(ThreadCpu *out, ProcCpu *procs, int *nprocs)
+{
+    static pfn_NtQuerySystemInformation query;
+    static uint8_t *buf;
+    static ULONG room = 512 * 1024;
+    static bool tried, told;
+    if (!tried) {
+        tried = true;
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        query = nt ? (pfn_NtQuerySystemInformation)GetProcAddress(nt, "NtQuerySystemInformation") : nullptr;
+        buf = (uint8_t *)malloc(room);
+    }
+    if (!query || !buf) return 0;
+    ULONG got = 0;
+    LONG st = query(5 /* SystemProcessInformation */, buf, room, &got);
+    if (st < 0) {
+        if (!told) {
+            char lb[120];
+            told = true;
+            _snprintf(lb, sizeof(lb), "[ui-stall] no thread table: status %08x, %u bytes wanted", (unsigned)st, (unsigned)got);
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+        }
+        return 0;
+    }
+    DWORD pid = GetCurrentProcessId();
+    int n = 0, np = 0;
+    for (uint8_t *p = buf;;) {
+        ULONG next = *(ULONG *)p, count = *(ULONG *)(p + 4);
+        DWORD its = (DWORD)*(uintptr_t *)(p + 0x44);
+        if (its == pid) {
+            const uint8_t *t = p + 0xB8;
+            for (ULONG i = 0; i < count && n < THREADS_MAX; i++, t += 0x40) {
+                out[n].tid = (DWORD)*(uintptr_t *)(t + 0x24);
+                out[n].ms = (double)(*(LONGLONG *)t + *(LONGLONG *)(t + 8)) / 10000.0;
+                out[n].prio = *(LONG *)(t + 0x28);
+                out[n].base = *(LONG *)(t + 0x2C);
+                n++;
+            }
+        } else if (procs && its != 0 && np < PROCS_MAX) {      /* (0 is the idle process) */
+            procs[np].pid = its;
+            procs[np].ms = (double)(*(LONGLONG *)(p + 0x28) + *(LONGLONG *)(p + 0x30)) / 10000.0;
+            USHORT len = *(USHORT *)(p + 0x38);
+            const wchar_t *name = *(const wchar_t **)(p + 0x3C);
+            int k = 0;
+            for (; name && k < (int)(len / 2) && k < (int)sizeof(procs[np].name) - 1; k++)
+                procs[np].name[k] = name[k] < 127 ? (char)name[k] : '?';
+            procs[np].name[k] = 0;
+            np++;
+        }
+        if (!next) break;
+        p += next;
+    }
+    if (nprocs) *nprocs = np;
+    return n;
+}
+
+/* Where a thread began, as module+offset: tells the kinds of thread apart. */
+static void thread_origin(DWORD tid, char *out, size_t n)
+{
+    static pfn_OpenThread open_thread;
+    static pfn_NtQueryInformationThread query;
+    static bool tried;
+    if (!tried) {
+        tried = true;
+        HMODULE kb = GetModuleHandleW(L"kernelbase.dll"), nt = GetModuleHandleW(L"ntdll.dll");
+        open_thread = kb ? (pfn_OpenThread)GetProcAddress(kb, "OpenThread") : nullptr;
+        query = nt ? (pfn_NtQueryInformationThread)GetProcAddress(nt, "NtQueryInformationThread") : nullptr;
+    }
+    _snprintf(out, n, "?");
+    if (!open_thread || !query) return;
+    HANDLE h = open_thread(0x0040 /* THREAD_QUERY_INFORMATION */, FALSE, tid);
+    if (!h) return;
+    uintptr_t start = 0, base = 0;
+    if (query(h, 9 /* ThreadQuerySetWin32StartAddress */, &start, sizeof(start), NULL) >= 0 && start) {
+        char m[48];
+        module_of(start, m, sizeof(m), &base);
+        _snprintf(out, n, "%.20s+%x", m, (unsigned)(start - base));
+        out[n - 1] = 0;
+    }
+    CloseHandle(h);
+}
+
+/* " | threads: ui 250 (9/8), guest 141 (8/8), app+1234 90 (8/8), ..." */
+static void threads_text(char *out, size_t n, const ThreadCpu *t0, int n0, const ProcCpu *p0, int np0)
+{
+    static ThreadCpu now[THREADS_MAX];
+    static ProcCpu procs[PROCS_MAX];
+    int np1 = 0;
+    int n1 = threads_cpu(now, procs, &np1);
+    if (!n1) return;
+    DWORD guest = GetThreadId((HANDLE)host_thread_handle());
+    size_t len = strlen(out);
+    _snprintf(out + len, n - len, " | threads (ms, priority now/base):");
+    out[n - 1] = 0;
+    for (int k = 0; k < 7; k++) {
+        int best = -1;
+        double most = 4;        /* a clock tick is 15.6 ms */
+        for (int i = 0; i < n1; i++) {
+            double was = 0;
+            for (int j = 0; j < n0; j++) if (t0[j].tid == now[i].tid) { was = t0[j].ms; break; }
+            if (now[i].ms - was > most) { most = now[i].ms - was; best = i; }
+        }
+        if (best < 0) break;
+        char who[64];
+        if (now[best].tid == g_ui_tid) _snprintf(who, sizeof(who), "ui");
+        else if (now[best].tid == guest) _snprintf(who, sizeof(who), "guest");
+        else thread_origin(now[best].tid, who, sizeof(who));
+        who[sizeof(who) - 1] = 0;
+        len = strlen(out);
+        _snprintf(out + len, n - len, " %s %.0f (%d/%d)", who, most, now[best].prio, now[best].base);
+        out[n - 1] = 0;
+        now[best].ms = -1e9;
+    }
+    /* and what the rest of the phone was doing meanwhile */
+    double all = 0;
+    for (int i = 0; i < np1; i++) {
+        double was = procs[i].ms;       /* one that began since: nothing counted */
+        for (int j = 0; j < np0; j++) if (p0[j].pid == procs[i].pid) { was = p0[j].ms; break; }
+        procs[i].ms -= was;
+        all += procs[i].ms;
+    }
+    len = strlen(out);
+    _snprintf(out + len, n - len, " | other processes %.0f ms:", all);
+    out[n - 1] = 0;
+    for (int k = 0; k < 4; k++) {
+        int best = -1;
+        for (int i = 0; i < np1; i++)
+            if (procs[i].ms > 4 && (best < 0 || procs[i].ms > procs[best].ms)) best = i;
+        if (best < 0) break;
+        len = strlen(out);
+        _snprintf(out + len, n - len, " %s %.0f", procs[best].name[0] ? procs[best].name : "system", procs[best].ms);
+        out[n - 1] = 0;
+        procs[best].ms = 0;
+    }
+}
+
 static DWORD WINAPI ui_watch_proc(LPVOID)
 {
+    static ThreadCpu t0[THREADS_MAX];
+    static ProcCpu p0[PROCS_MAX];
+    int nt0 = 0, np0 = 0;
     bool stalled = false;
     double began = 0, beat0 = 0, cpu0 = 0, app0 = 0, host0 = 0;
     int samples = 0, logs = 0, nphase = 0, nmod = 0, npc = 0;
@@ -6020,6 +6259,7 @@ static DWORD WINAPI ui_watch_proc(LPVOID)
             cpu0 = ui_cpu_ms();
             app0 = app_cpu_ms();
             host0 = host_cpu_ms();
+            nt0 = threads_cpu(t0, p0, &np0);
             samples = nphase = nmod = npc = nwait = 0;
         }
         if (beat != beat0) {
@@ -6027,7 +6267,7 @@ static DWORD WINAPI ui_watch_proc(LPVOID)
             stalled = false;
             if (ms < 150 || ms > 15000 || logs >= 80) continue;
             logs++;
-            char lb[900];
+            char lb[1200];
             _snprintf(lb, sizeof(lb), "[ui-stall] %.0f ms: ui cpu %.0f ms, guest cpu %.0f ms, app cpu %.0f ms, %d samples | in:",
                       ms, ui_cpu_ms() - cpu0, host_cpu_ms() - host0, app_cpu_ms() - app0, samples);
             lb[sizeof(lb) - 1] = 0;
@@ -6040,6 +6280,7 @@ static DWORD WINAPI ui_watch_proc(LPVOID)
                 strncat_s(lb, sizeof(lb), " | waits from:", _TRUNCATE);
                 tally_text(lb, sizeof(lb), waits, nwait, 6);
             }
+            threads_text(lb, sizeof(lb), t0, nt0, p0, np0);
             host_log(lb);
             continue;
         }
@@ -6114,8 +6355,9 @@ static void perf_start(void)
     }
     /* XAML's own layout: from the frame's start (Rendering comes first)
        to the end of its layout pass, with how much AzPanel measured */
-    static double s_frame_t0, s_render0;
-    static long s_ov0, s_me0, s_ar0;
+    static double s_frame_t0, s_render0, s_text0, s_cpu0;
+    static long s_ov0, s_me0, s_ar0, s_tx0;
+    g_az_clock = perf_cpu_ms;
     s_root_panel->LayoutUpdated += ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
         if (!(s_frame_t0 > 0)) return;
         double ms = perf_now_ms() - s_frame_t0 - (s_render_acc - s_render0);
@@ -6128,8 +6370,9 @@ static void perf_start(void)
         s_perf.layout_measures += me;
         if (ms > 40) {
             char lb[200];
-            _snprintf(lb, sizeof(lb), "[perf] xaml layout %.0f ms: %ld panel measures, %ld child measures, %ld arranges, %u elements",
-                      ms, ov, me, ar, (unsigned)s_nodes.size());
+            _snprintf(lb, sizeof(lb), "[perf] xaml layout %.0f ms (cpu %.0f): %ld panel measures, %ld child measures (%ld texts in %.0f ms), %ld arranges, %u elements",
+                      ms, perf_cpu_ms() - s_cpu0 - (s_render_cpu - s_render_cpu0), ov, me, g_az_texts - s_tx0, g_az_text_ms - s_text0,
+                      ar, (unsigned)s_nodes.size());
             lb[sizeof(lb) - 1] = 0;
             host_log(lb);
         }
@@ -6143,6 +6386,10 @@ static void perf_start(void)
             s_ov0 = g_az_overrides;
             s_me0 = g_az_measures;
             s_ar0 = g_az_arranges;
+            s_tx0 = g_az_texts;
+            s_text0 = g_az_text_ms;
+            s_cpu0 = perf_cpu_ms();
+            s_render_cpu0 = s_render_cpu;
             if (s_perf.last_frame > 0) {
                 double gap = now - s_perf.last_frame;
                 s_perf.frames++;
@@ -6225,9 +6472,11 @@ static void do_render(void)
         s_stat_created = s_stat_updated = s_stat_relaid = s_stat_removed = 0;
         s_stat_visited = s_stat_touched = s_stat_steps = 0;
         s_t_lock = s_t_create = s_t_props = s_t_layout = s_t_begin = s_t_sync = s_t_gone = s_t_freed = 0;
+        s_t_append = s_t_append_max = 0;
+        s_n_append = 0;
 
 #ifdef AZIMUTH_PERF
-        double began = perf_now_ms(), cpu_began = this_thread_cpu_ms();
+        double began = perf_now_ms(), cpu_began = perf_cpu_ms();
 #endif
         if (!render_pass(s_renders + 1)) {
             /* the retained elements can no longer be trusted: start over
@@ -6238,16 +6487,17 @@ static void do_render(void)
         }
 #ifdef AZIMUTH_PERF
         double took = perf_now_ms() - began;
+        s_render_cpu += perf_cpu_ms() - cpu_began;
         perf_render(took);
         perf_start();
         if (took > 8 || s_stat_created || s_stat_relaid) {
             _snprintf(lb, sizeof(lb),
-                      "[perf] t=%.0f render #%d took %.1fms (cpu %.0f): touched=%d steps=%d visited=%d created=%d updated=%d relaid=%d removed=%d"
-                      " | lock %.1f begin %.1f sync %.1f (create %.1f props %.1f layout %.1f) gone %.1f (freed %.1f) ms",
-                      began, s_renders + 1, took, this_thread_cpu_ms() - cpu_began,
+                      "[perf] t=%.0f render #%d took %.1fms (cpu %.1f): touched=%d steps=%d visited=%d created=%d updated=%d relaid=%d removed=%d"
+                      " | cpu: begin %.1f sync %.1f (create %.1f props %.1f layout %.1f, of it %d appends %.1f worst %.1f) gone %.1f (freed %.1f) ms",
+                      began, s_renders + 1, took, perf_cpu_ms() - cpu_began,
                       s_stat_touched, s_stat_steps, s_stat_visited, s_stat_created, s_stat_updated,
-                      s_stat_relaid, s_stat_removed, s_t_lock, s_t_begin, s_t_sync, s_t_create, s_t_props, s_t_layout, s_t_gone,
-                      s_t_freed);
+                      s_stat_relaid, s_stat_removed, s_t_begin, s_t_sync, s_t_create, s_t_props, s_t_layout,
+                      s_n_append, s_t_append, s_t_append_max, s_t_gone, s_t_freed);
             lb[sizeof(lb) - 1] = 0;
             host_log(lb);
         }
