@@ -49,9 +49,14 @@ using namespace Windows::UI::Xaml::Media;
 /* What the UI thread is doing, for the stall watch (AZIMUTH_PERF): the
    handler of ours it is in, or NULL for none (XAML's own work). */
 extern "C" { const char *volatile g_ui_phase; DWORD g_ui_tid; }
+/* Something that changes the screen is going on (a pass, a touch, a
+   scroll, a write that shows): what only runs while there is something to
+   see is kept running a little longer (the frame counter, the visibility
+   check).  When nothing is, the UI thread is left to sleep. */
+static void ui_busy(void);
 struct UiPhase {
     const char *was;
-    explicit UiPhase(const char *p) : was(g_ui_phase) { g_ui_phase = p; }
+    explicit UiPhase(const char *p, bool busy = true) : was(g_ui_phase) { g_ui_phase = p; if (busy) ui_busy(); }
     ~UiPhase() { g_ui_phase = was; }
 };
 using namespace Windows::UI::Xaml::Input;
@@ -3827,6 +3832,23 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
 struct VisWatch { int told; double frac; };     /* told: -1 nothing yet */
 static std::map<int32_t, VisWatch> s_vis;
 static Windows::UI::Xaml::DispatcherTimer^ s_vis_timer;
+static bool s_vis_resting;              /* the timer was stopped for want of anything happening */
+static ULONGLONG s_busy_at;             /* when something last went on (ui_busy) */
+#define VIS_REST_MS 3000
+
+static void perf_frames_on(void);
+
+static void ui_busy(void)
+{
+    s_busy_at = GetTickCount64();
+    if (s_vis_resting && s_vis_timer) {
+        s_vis_resting = false;
+        try { s_vis_timer->Start(); } catch (...) { }
+    }
+#ifdef AZIMUTH_PERF
+    perf_frames_on();
+#endif
+}
 
 static void events_seen(const ViewNode *node)
 {
@@ -3920,9 +3942,20 @@ static void vis_check(void)
         ts.Duration = 5000000;      /* 500 ms */
         s_vis_timer->Interval = ts;
         s_vis_timer->Tick += ref new Windows::Foundation::EventHandler<Object^>(
-            [](Object^, Object^) { UiPhase ph("visibility"); try { vis_check(); } catch (...) { } });
+            [](Object^, Object^) {
+                UiPhase ph("visibility", false);
+                /* nothing has happened for a while: nothing has come on or
+                   gone off the screen either (ui_busy starts it again) */
+                if (GetTickCount64() - s_busy_at > VIS_REST_MS) {
+                    s_vis_timer->Stop();
+                    s_vis_resting = true;
+                    return;
+                }
+                try { vis_check(); } catch (...) { }
+            });
     }
     if (!s_vis_timer->IsEnabled) s_vis_timer->Start();
+    s_vis_resting = false;
 }
 
 /* A navigator's page that came into view: told to the guest when the pass
@@ -4131,7 +4164,7 @@ static void perf_motion(double ms);
 
 static void do_motion(void)
 {
-    UiPhase ph("motion");
+    UiPhase ph("motion", s_motion_unseen == 0);
     InterlockedExchange(&s_motion_pending, 0);
     if (!s_root_panel) return;
 #ifdef AZIMUTH_PERF
@@ -5910,6 +5943,7 @@ static void keyboard_room(double height)
     if (m.Bottom == height) return;
     m.Bottom = height;
     s_root_panel->Margin = m;
+    ui_busy();
     char lb[80];
     _snprintf(lb, sizeof(lb), "[azimuth] keyboard takes %.0f", height);
     lb[sizeof(lb) - 1] = 0;
@@ -6108,9 +6142,26 @@ static double perf_now_ms(void)
    count taken over a few milliseconds of spinning.  The clock time where
    the phone has no such count. */
 extern "C" { WINBASEAPI HMODULE WINAPI GetModuleHandleW(LPCWSTR lpModuleName); }
+typedef BOOL (WINAPI *pfn_cycles)(HANDLE, PULONG64);
+static pfn_cycles s_thread_cycles, s_process_cycles;
+static double s_cycles_per_ms;      /* 0: the phone has no cycle counts */
+
+/* Another thread's CPU time, or (thread NULL) the whole app's, by the same
+   count; -1 where there is none.  The times the system keeps a clock tick
+   at a time (GetThreadTimes) charge a thread that wakes on the tick a
+   whole 15.6 ms for a few microseconds of work: an app at rest whose UI
+   thread woke four times a second showed 300 ms of CPU in every 5 s. */
+static double cycles_ms(HANDLE thread)
+{
+    ULONG64 c = 0;
+    if (!(s_cycles_per_ms > 0)) return -1;
+    if (thread) { if (!s_thread_cycles(thread, &c)) return -1; }
+    else if (!s_process_cycles || !s_process_cycles(GetCurrentProcess(), &c)) return -1;
+    return (double)c / s_cycles_per_ms;
+}
+
 static double perf_cpu_ms(void)
 {
-    typedef BOOL (WINAPI *pfn_cycles)(HANDLE, PULONG64);
     static pfn_cycles query;
     static double per_ms;
     static int state;           /* 0 not tried, 1 cycles, 2 clock */
@@ -6118,6 +6169,7 @@ static double perf_cpu_ms(void)
         state = 2;
         HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
         query = kb ? (pfn_cycles)GetProcAddress(kb, "QueryThreadCycleTime") : nullptr;
+        s_process_cycles = kb ? (pfn_cycles)GetProcAddress(kb, "QueryProcessCycleTime") : nullptr;
         ULONG64 c0 = 0, c1 = 0;
         if (query && query(GetCurrentThread(), &c0)) {
             for (int tries = 0; tries < 3; tries++) {
@@ -6129,7 +6181,11 @@ static double perf_cpu_ms(void)
                 double rate = (double)(c1 - c0) / (t1 - t0);
                 if (rate > per_ms) per_ms = rate;      /* a spin that was interrupted counts too few */
             }
-            if (per_ms > 1000) state = 1;
+            if (per_ms > 1000) {
+                state = 1;
+                s_thread_cycles = query;
+                s_cycles_per_ms = per_ms;
+            }
         }
         char lb[120];
         _snprintf(lb, sizeof(lb), state == 1 ? "[perf] CPU times are the thread's cycle count, %.0f cycles a ms"
@@ -6150,7 +6206,7 @@ struct Perf {
     int layouts, layout_overrides, layout_measures;
     double layout_ms, layout_max;
     int renders, motions, frames, late50, late100, late250;
-    double render_ms, render_max, motion_ms, motion_max, frame_max, last_frame;
+    double render_ms, render_max, motion_ms, motion_max, frame_max, last_frame, active_ms;
     int created, updated, relaid;
 };
 static Perf s_perf;
@@ -6450,7 +6506,7 @@ static DWORD WINAPI ui_watch_proc(LPVOID)
     Tally phase[12], mod[16], pcs[48], waits[32];
     int nwait = 0;
     for (;;) {
-        Sleep(4);
+        Sleep(s_ui_beat > 0 ? 4 : 50);
         double beat = s_ui_beat, now = perf_now_ms();
         if (!(beat > 0)) continue;
         if (!stalled) {
@@ -6539,6 +6595,57 @@ static DWORD WINAPI ui_watch_proc(LPVOID)
     return 0;
 }
 
+/* The frame counter: a handler for every frame XAML composes.  Having one
+   keeps XAML composing sixty frames a second whether or not anything
+   changes, which on the Lumia 1020 took an eighth of a core on the UI
+   thread of an app at rest.  So it is there while something goes on
+   (ui_busy) and for a second after, and frames are counted only then; the
+   five-second line says for how long that was ("active"). */
+static double s_frame_t0, s_render0, s_text0, s_cpu0;
+static long s_ov0, s_me0, s_ar0, s_tx0;
+static bool s_perf_ready, s_frames_on;
+static Windows::Foundation::EventRegistrationToken s_frames_token;
+#define FRAMES_REST_MS 1000
+
+static void perf_frames_on(void)
+{
+    if (!s_perf_ready || s_frames_on) return;
+    s_frames_on = true;
+    s_perf.last_frame = 0;
+    s_ui_beat = perf_now_ms();          /* a stall that begins here is one too */
+    s_frames_token = Windows::UI::Xaml::Media::CompositionTarget::Rendering +=
+        ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
+            double now = perf_now_ms();
+            s_ui_beat = now;
+            s_frame_t0 = now;
+            s_render0 = s_render_acc;
+            s_ov0 = g_az_overrides;
+            s_me0 = g_az_measures;
+            s_ar0 = g_az_arranges;
+            s_tx0 = g_az_texts;
+            s_text0 = g_az_text_ms;
+            s_cpu0 = perf_cpu_ms();
+            s_render_cpu0 = s_render_cpu;
+            if (s_perf.last_frame > 0) {
+                double gap = now - s_perf.last_frame;
+                s_perf.frames++;
+                s_perf.active_ms += gap;
+                if (gap > 50) s_perf.late50++;
+                if (gap > 100) s_perf.late100++;
+                if (gap > 250) s_perf.late250++;
+                if (gap > s_perf.frame_max) s_perf.frame_max = gap;
+            }
+            s_perf.last_frame = now;
+            /* nothing going on, and nobody else wants the frames either */
+            if (GetTickCount64() - s_busy_at > FRAMES_REST_MS && !s_pace_on) {
+                Windows::UI::Xaml::Media::CompositionTarget::Rendering -= s_frames_token;
+                s_frames_on = false;
+                s_ui_beat = 0;
+                s_perf.last_frame = 0;
+            }
+        });
+}
+
 static void perf_start(void)
 {
     static bool started = false;
@@ -6557,8 +6664,6 @@ static void perf_start(void)
     }
     /* XAML's own layout: from the frame's start (Rendering comes first)
        to the end of its layout pass, with how much AzPanel measured */
-    static double s_frame_t0, s_render0, s_text0, s_cpu0;
-    static long s_ov0, s_me0, s_ar0, s_tx0;
     g_az_clock = perf_cpu_ms;
     s_root_panel->LayoutUpdated += ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
         if (!(s_frame_t0 > 0)) return;
@@ -6579,29 +6684,8 @@ static void perf_start(void)
             host_log(lb);
         }
     });
-    Windows::UI::Xaml::Media::CompositionTarget::Rendering +=
-        ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
-            double now = perf_now_ms();
-            s_ui_beat = now;
-            s_frame_t0 = now;
-            s_render0 = s_render_acc;
-            s_ov0 = g_az_overrides;
-            s_me0 = g_az_measures;
-            s_ar0 = g_az_arranges;
-            s_tx0 = g_az_texts;
-            s_text0 = g_az_text_ms;
-            s_cpu0 = perf_cpu_ms();
-            s_render_cpu0 = s_render_cpu;
-            if (s_perf.last_frame > 0) {
-                double gap = now - s_perf.last_frame;
-                s_perf.frames++;
-                if (gap > 50) s_perf.late50++;
-                if (gap > 100) s_perf.late100++;
-                if (gap > 250) s_perf.late250++;
-                if (gap > s_perf.frame_max) s_perf.frame_max = gap;
-            }
-            s_perf.last_frame = now;
-        });
+    s_perf_ready = true;
+    perf_frames_on();
     auto timer = ref new DispatcherTimer();
     Windows::Foundation::TimeSpan ts;
     ts.Duration = 50000000;     /* 5 s */
@@ -6609,14 +6693,16 @@ static void perf_start(void)
     timer->Tick += ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
         char lb[500];
         static double s_ui_cpu, s_app_cpu, s_host_cpu;
-        double ui_cpu = this_thread_cpu_ms(), app_cpu = app_cpu_ms(), host_cpu = host_cpu_ms();
+        double ui_cpu = perf_cpu_ms(), app_cpu = cycles_ms(NULL), host_cpu = cycles_ms((HANDLE)host_thread_handle());
+        if (app_cpu < 0) app_cpu = app_cpu_ms();
+        if (host_cpu < 0) host_cpu = host_cpu_ms();
         _snprintf(lb, sizeof(lb),
-                  "[perf] t=%.0f frames=%d late>50ms=%d >100ms=%d >250ms=%d worst=%.0fms | "
+                  "[perf] t=%.0f frames=%d active=%.0fms late>50ms=%d >100ms=%d >250ms=%d worst=%.0fms | "
                   "renders=%d %.0fms worst=%.0fms created=%d updated=%d relaid=%d | "
                   "motion=%d %.0fms worst=%.1fms | elements=%u | "
                   "layout=%d %.0fms worst=%.0fms panel-measures=%d child-measures=%d | "
                   "cpu ui=%.0fms guest=%.0fms app=%.0fms",
-                  perf_now_ms(), s_perf.frames, s_perf.late50, s_perf.late100, s_perf.late250,
+                  perf_now_ms(), s_perf.frames, s_perf.active_ms, s_perf.late50, s_perf.late100, s_perf.late250,
                   s_perf.frame_max, s_perf.renders, s_perf.render_ms, s_perf.render_max,
                   s_perf.created, s_perf.updated, s_perf.relaid,
                   s_perf.motions, s_perf.motion_ms, s_perf.motion_max, (unsigned)s_nodes.size(),
