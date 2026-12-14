@@ -4968,6 +4968,7 @@ static void base_slot(int32_t id, UIElement^ el, const ViewNode *c, viewkind_t v
 #define RK_HAIRLINE     228
 
 static float az_nan(void) { return std::numeric_limits<float>::quiet_NaN(); }
+static bool fin_f(float v) { return v == v && v < 1e30f && v > -1e30f; }
 
 /* A size prop: a number, "fill", or "N%". */
 static void az_size(const ViewNode *c, uint16_t key, float *own, float *pct, bool *fill)
@@ -5005,8 +5006,16 @@ static void az_child(const ViewNode *c, viewkind_t vk, Phoenicia::AzChild &a)
         if (!(a.w == a.w)) a.w = 48;
         if (!(a.h == a.h)) a.h = a.w;
     }
-    a.min_w = az_number(c, RK_MIN_WIDTH);
-    a.min_h = az_number(c, RK_MIN_HEIGHT);
+    {
+        /* a minimum may be a fraction of the parent ("33.333%": each of
+           three tabs takes a third) */
+        bool f1;
+        float own;
+        az_size(c, RK_MIN_WIDTH, &own, &a.min_pct_w, &f1);
+        a.min_own_w = a.min_w = fin_f(own) ? own : az_number(c, RK_MIN_WIDTH);
+        az_size(c, RK_MIN_HEIGHT, &own, &a.min_pct_h, &f1);
+        a.min_own_h = a.min_h = fin_f(own) ? own : az_number(c, RK_MIN_HEIGHT);
+    }
     a.max_w = az_number(c, RK_MAX_WIDTH);
     a.max_h = az_number(c, RK_MAX_HEIGHT);
     if (!(a.max_w > 0)) a.max_w = az_nan();
@@ -5032,6 +5041,10 @@ static void az_child(const ViewNode *c, viewkind_t vk, Phoenicia::AzChild &a)
         case RK_INSET_PCT:
             if (p->tag == WV_RECT)
                 for (int k = 0; k < 4; k++) a.inset[k] = p->v.rect[k];
+            else if (p->tag == WV_ARR && p->v.arr.words && p->v.arr.nwords >= 4)
+                /* as an array: four floats, kept as their bits (the GIF
+                   grid's right column is insetPct [0.5, 0, 0, 0]) */
+                for (int k = 0; k < 4; k++) memcpy(&a.inset[k], &p->v.arr.words[k], 4);
             break;
         case RK_SHRINK:   a.shrink = p->tag == WV_BOOL && p->v.boolean; break;
         case RK_ABSOLUTE: a.absolute = p->tag == WV_BOOL && p->v.boolean; break;

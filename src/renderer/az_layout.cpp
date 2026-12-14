@@ -61,6 +61,26 @@ AzPanel::AzPanel()
     ox = oy = 0;
 }
 
+/* Minimums given as fractions, made numbers against the parent's inner size
+   (bw, bh; unbounded leaves only the child's own). */
+void AzPanel::ResolveMins(float bw, float bh)
+{
+    for (size_t i = 0; i < kids.size(); i++) {
+        AzChild &c = kids[i];
+        float w = c.min_own_w, h = c.min_own_h;
+        if (fin(c.min_pct_w) && fin(bw)) {
+            float v = c.min_pct_w * bw;
+            if (!fin(w) || v > w) w = v;
+        }
+        if (fin(c.min_pct_h) && fin(bh)) {
+            float v = c.min_pct_h * bh;
+            if (!fin(h) || v > h) h = v;
+        }
+        c.min_w = w;
+        c.min_h = h;
+    }
+}
+
 /* Measures child i in a room of w by h (either may be unbounded) and
    notes what it asks for. */
 void AzPanel::Measure1(size_t i, float w, float h)
@@ -545,6 +565,7 @@ Size AzPanel::MeasureOverride(Size avail)
     float px = own_pad ? pad[0] + pad[2] : 0, py = own_pad ? pad[1] + pad[3] : 0;
     if (fin(aw)) aw = pos(aw - px);
     if (fin(ah)) ah = pos(ah - py);
+    ResolveMins(aw, ah);
     Size want = mode == 1 ? MeasureView(aw, ah) : mode == 2 ? MeasureFlow(aw, ah) : MeasureStack(aw, ah);
     /* the overlaid children, in the box as far as it is known by now */
     for (size_t i = 0; i < kids.size(); i++) {
@@ -571,9 +592,107 @@ Size AzPanel::ArrangeOverride(Size size)
         w = pos(w - pad[0] - pad[2]);
         h = pos(h - pad[1] - pad[3]);
     }
+    ResolveMins(w, h);
     if (mode == 1) ArrangeView(w, h);
     else if (mode == 2) ArrangeFlow(w, h);
     else ArrangeStack(w, h);
     ArrangeOverlaid(w, h);
     return size;
+}
+
+/* ---- AzScrollContent ---- */
+
+AzScrollContent::AzScrollContent()
+{
+    viewport = 0;
+    page = -1;
+    last_page = -1;
+}
+
+void AzScrollContent::Changed()
+{
+    InvalidateMeasure();
+    float p = page < 0 ? -1 : page > 0 ? page : viewport;
+    if (p != last_page) {
+        last_page = p;
+        HorizontalSnapPointsChanged(this, nullptr);
+    }
+}
+
+Size AzScrollContent::MeasureOverride(Size avail)
+{
+    unsigned n = Children->Size;
+    float W = 0, H = 0;
+    float h = avail.Height;
+    widths.resize(n);
+    for (unsigned i = 0; i < n; i++) {
+        UIElement^ el = Children->GetAt(i);
+        float f = i < frac.size() ? frac[i] : std::numeric_limits<float>::quiet_NaN();
+        float mf = i < min_frac.size() ? min_frac[i] : std::numeric_limits<float>::quiet_NaN();
+        float w;
+        g_az_measures++;
+        if (fin(f) && viewport > 0) {
+            w = f * viewport;
+            el->Measure(Size(w, h));
+        } else {
+            el->Measure(Size(AZ_INF, h));
+            w = el->DesiredSize.Width;
+            if (fin(mf) && viewport > 0 && w < mf * viewport) {
+                /* measured again in the room it is to have: what fills it
+                   then has a width to fill */
+                w = mf * viewport;
+                el->Measure(Size(w, h));
+            }
+        }
+        widths[i] = w;
+        W += w;
+        if (el->DesiredSize.Height > H) H = el->DesiredSize.Height;
+    }
+    return Size(W, H);
+}
+
+Size AzScrollContent::ArrangeOverride(Size size)
+{
+    unsigned n = Children->Size;
+    float x = 0;
+    for (unsigned i = 0; i < n; i++) {
+        UIElement^ el = Children->GetAt(i);
+        float w = i < widths.size() ? widths[i] : el->DesiredSize.Width;
+        el->Arrange(Rect(x, 0, w, size.Height));
+        x += w;
+    }
+    return size;
+}
+
+bool AzScrollContent::AreHorizontalSnapPointsRegular::get()
+{
+    return page >= 0;
+}
+
+bool AzScrollContent::AreVerticalSnapPointsRegular::get()
+{
+    return false;
+}
+
+Windows::Foundation::Collections::IVectorView<float>^ AzScrollContent::GetIrregularSnapPoints(
+    Windows::UI::Xaml::Controls::Orientation, Windows::UI::Xaml::Controls::Primitives::SnapPointsAlignment)
+{
+    /* the children's edges */
+    auto v = ref new Platform::Collections::Vector<float>();
+    float x = 0;
+    for (size_t i = 0; i < widths.size(); i++) {
+        v->Append(x);
+        x += widths[i];
+    }
+    return v->GetView();
+}
+
+float AzScrollContent::GetRegularSnapPoints(Windows::UI::Xaml::Controls::Orientation orientation,
+                                            Windows::UI::Xaml::Controls::Primitives::SnapPointsAlignment,
+                                            float *offset)
+{
+    if (offset) *offset = 0;
+    if (orientation != Windows::UI::Xaml::Controls::Orientation::Horizontal) return 0;
+    float p = page > 0 ? page : viewport;
+    return p > 0 ? p : 0;
 }

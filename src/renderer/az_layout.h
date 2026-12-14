@@ -28,6 +28,10 @@ struct AzChild {
     float pct_w, pct_h;     /* a fraction of the parent's inner size */
     bool  fill_w, fill_h;
     float min_w, min_h, max_w, max_h;
+    /* a minimum given as a fraction of the parent's inner size ("33.333%"),
+       and the minimum of its own (a number) that min_w and min_h are made
+       from at each measure */
+    float min_pct_w, min_pct_h, min_own_w, min_own_h;
     float m[4];             /* margin: left, top, right, bottom */
     bool  auto_m[4];        /* marginAuto */
     float inset[4];         /* insetPct: fractions of the box, for an overlaid child */
@@ -78,6 +82,7 @@ protected:
 private:
     float ox, oy;           /* where the children's box begins in the panel (an arrange) */
     bool InStep();
+    void ResolveMins(float bw, float bh);
     void Measure1(size_t i, float w, float h);
     Windows::Foundation::Size MeasureStack(float aw, float ah);
     Windows::Foundation::Size MeasureView(float aw, float ah);
@@ -88,6 +93,48 @@ private:
     void ArrangeOverlaid(float w, float h);
     void FlexSizes(float main_room, std::vector<float> &sizes);
     void Lines(float room, std::vector<float> &line_w, std::vector<float> &line_h);
+};
+
+/* What a horizontal scroll holds: its children side by side, each measured
+ * in the room it asks for.  A ScrollViewer that scrolls sideways offers its
+ * content all the width there is, so a child that is "fill", "N%" wide or
+ * at least "N%" wide (a tab bar at least as wide as the scroll) would have
+ * nothing to take its share of: the share is of the scroll's viewport,
+ * which the renderer keeps here.
+ *
+ * It is also where the ScrollViewer finds its snap points, a page apart
+ * (Leyline's paging: a page is the viewport's width, or pageStep). */
+ref class AzScrollContent sealed : public Windows::UI::Xaml::Controls::Panel,
+                                   public Windows::UI::Xaml::Controls::Primitives::IScrollSnapPointsInfo {
+internal:
+    AzScrollContent();
+
+    float viewport;                 /* the scroll's width; 0 not known yet */
+    float page;                     /* paging: the page width (0: the viewport); <0: no paging */
+    std::vector<float> frac;        /* each child's width as a fraction of the viewport, or NaN */
+    std::vector<float> min_frac;    /* each child's least width so, or NaN */
+
+    void Changed();
+
+public:
+    virtual property bool AreHorizontalSnapPointsRegular { bool get(); }
+    virtual property bool AreVerticalSnapPointsRegular { bool get(); }
+    virtual Windows::Foundation::Collections::IVectorView<float>^ GetIrregularSnapPoints(
+        Windows::UI::Xaml::Controls::Orientation orientation,
+        Windows::UI::Xaml::Controls::Primitives::SnapPointsAlignment alignment);
+    virtual float GetRegularSnapPoints(Windows::UI::Xaml::Controls::Orientation orientation,
+                                       Windows::UI::Xaml::Controls::Primitives::SnapPointsAlignment alignment,
+                                       float *offset);
+    virtual event Windows::Foundation::EventHandler<Platform::Object^>^ HorizontalSnapPointsChanged;
+    virtual event Windows::Foundation::EventHandler<Platform::Object^>^ VerticalSnapPointsChanged;
+
+protected:
+    virtual Windows::Foundation::Size MeasureOverride(Windows::Foundation::Size avail) override;
+    virtual Windows::Foundation::Size ArrangeOverride(Windows::Foundation::Size size) override;
+
+private:
+    std::vector<float> widths;      /* what the last measure gave each child */
+    float last_page;
 };
 
 }
