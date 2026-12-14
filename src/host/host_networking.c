@@ -611,6 +611,10 @@ static void start_request(const FrameHdr *hdr, const uint8_t *body, size_t body_
                 lb[at++] = (req.body[i] >= 32 && req.body[i] < 127) ? (char)req.body[i] : '.';
             lb[at] = 0;
             host_log(lb);
+            {
+                extern void elf_check_has_names(const char *when);
+                elf_check_has_names("at the search");
+            }
         }
         wp_http_send(&req);
         /* wp_http_send takes a shallow copy — its async callback
