@@ -353,7 +353,7 @@ static bool s_setting_text = false;
 static int s_stat_created, s_stat_updated, s_stat_relaid, s_stat_removed;
 /* where a pass's time went (diagnostic): ms waiting for the tree, making
    elements, applying props, placing children; and the nodes looked at */
-static double s_t_lock, s_t_create, s_t_props, s_t_layout, s_t_begin, s_t_sync, s_t_gone;
+static double s_t_lock, s_t_create, s_t_props, s_t_layout, s_t_begin, s_t_sync, s_t_gone, s_t_freed;
 static int s_stat_visited, s_stat_touched, s_stat_steps;
 static double perf_now_ms(void);
 #define AZIMUTH_PERF 1        /* time the parts of each pass, and log them */
@@ -369,6 +369,37 @@ static double perf_now_ms(void);
 
 extern "C" void host_log(const char *msg);
 extern "C" void phx_show_window(const char *why);     /* App.xaml.cpp */
+
+/* not declared for phone apps, but in kernel32 (borg_loader.c does the same) */
+extern "C" {
+WINBASEAPI BOOL WINAPI GetThreadContext(HANDLE hThread, LPCONTEXT lpContext);
+WINBASEAPI BOOL WINAPI GetThreadTimes(HANDLE, LPFILETIME, LPFILETIME, LPFILETIME, LPFILETIME);
+WINBASEAPI BOOL WINAPI GetProcessTimes(HANDLE, LPFILETIME, LPFILETIME, LPFILETIME, LPFILETIME);
+}
+static double ft_ms(const FILETIME &f) { return (double)(((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime) / 10000.0; }
+
+/* CPU time, in ms, of the calling thread and of the whole app.  The system
+   counts it a clock tick (15.6 ms) at a time: good for a pass of a hundred
+   milliseconds, noise for one of ten. */
+static double this_thread_cpu_ms(void)
+{
+    FILETIME a, b, k, u;
+    return GetThreadTimes(GetCurrentThread(), &a, &b, &k, &u) ? ft_ms(k) + ft_ms(u) : 0;
+}
+
+static double app_cpu_ms(void)
+{
+    FILETIME a, b, k, u;
+    return GetProcessTimes(GetCurrentProcess(), &a, &b, &k, &u) ? ft_ms(k) + ft_ms(u) : 0;
+}
+
+extern "C" void *host_thread_handle(void);      /* host_main.c: the guest's thread */
+static double host_cpu_ms(void)
+{
+    FILETIME a, b, k, u;
+    HANDLE h = (HANDLE)host_thread_handle();
+    return h && GetThreadTimes(h, &a, &b, &k, &u) ? ft_ms(k) + ft_ms(u) : 0;
+}
 
 static bool is_layer_kind(viewkind_t vk)
 {
@@ -4336,7 +4367,11 @@ static void discard_node(int32_t id, bool with_parent = false)
     element_forget(it->second.el);
     if (it->second.vk == PVK_VIDEO) video_discard(id, it->second.el);
     portal_forget(id);
-    s_nodes.erase(it);
+    {
+        PERF_T0();
+        s_nodes.erase(it);          /* the last hold on the element, as a rule: XAML frees it here */
+        PERF_ADD(s_t_freed);
+    }
     s_known_text.erase(id);
     s_forced_serial.erase(id);
     s_lists.erase(id);
@@ -5829,12 +5864,6 @@ static void perf_motion(double ms)
  * got.  A stall with little UI CPU was waiting or crowded out; one in
  * Windows.UI.Xaml with no handler of ours is XAML's own work. */
 extern "C" int elf_describe_addr(uintptr_t addr, char *buf, size_t bufsz);
-/* not declared for phone apps, but in kernel32 (borg_loader.c does the same) */
-extern "C" {
-WINBASEAPI BOOL WINAPI GetThreadContext(HANDLE hThread, LPCONTEXT lpContext);
-WINBASEAPI BOOL WINAPI GetThreadTimes(HANDLE, LPFILETIME, LPFILETIME, LPFILETIME, LPFILETIME);
-WINBASEAPI BOOL WINAPI GetProcessTimes(HANDLE, LPFILETIME, LPFILETIME, LPFILETIME, LPFILETIME);
-}
 static volatile double s_ui_beat;
 static HANDLE s_ui_thread;
 static uintptr_t s_app_lo, s_app_hi, s_xaml_lo, s_xaml_hi;     /* known once seen */
@@ -5882,18 +5911,10 @@ static void module_of(uintptr_t pc, char *out, size_t n, uintptr_t *base_out)
     if (!s_xaml_lo && !_stricmp(out, "windows.ui.xaml.dll")) { s_xaml_lo = base; s_xaml_hi = base + image_size(base); }
 }
 
-static double ft_ms(const FILETIME &f) { return (double)(((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime) / 10000.0; }
-
 static double ui_cpu_ms(void)
 {
     FILETIME a, b, k, u;
     return GetThreadTimes(s_ui_thread, &a, &b, &k, &u) ? ft_ms(k) + ft_ms(u) : 0;
-}
-
-static double app_cpu_ms(void)
-{
-    FILETIME a, b, k, u;
-    return GetProcessTimes(GetCurrentProcess(), &a, &b, &k, &u) ? ft_ms(k) + ft_ms(u) : 0;
 }
 
 struct Tally { char name[48]; int n; };
@@ -5927,7 +5948,7 @@ static void tally_text(char *out, size_t n, Tally *t, int used, int top)
 static DWORD WINAPI ui_watch_proc(LPVOID)
 {
     bool stalled = false;
-    double began = 0, beat0 = 0, cpu0 = 0, app0 = 0;
+    double began = 0, beat0 = 0, cpu0 = 0, app0 = 0, host0 = 0;
     int samples = 0, logs = 0, nphase = 0, nmod = 0, npc = 0;
     Tally phase[12], mod[16], pcs[48], waits[32];
     int nwait = 0;
@@ -5942,6 +5963,7 @@ static DWORD WINAPI ui_watch_proc(LPVOID)
             beat0 = beat;
             cpu0 = ui_cpu_ms();
             app0 = app_cpu_ms();
+            host0 = host_cpu_ms();
             samples = nphase = nmod = npc = nwait = 0;
         }
         if (beat != beat0) {
@@ -5950,8 +5972,8 @@ static DWORD WINAPI ui_watch_proc(LPVOID)
             if (ms < 150 || ms > 15000 || logs >= 80) continue;
             logs++;
             char lb[900];
-            _snprintf(lb, sizeof(lb), "[ui-stall] %.0f ms: ui cpu %.0f ms, app cpu %.0f ms, %d samples | in:",
-                      ms, ui_cpu_ms() - cpu0, app_cpu_ms() - app0, samples);
+            _snprintf(lb, sizeof(lb), "[ui-stall] %.0f ms: ui cpu %.0f ms, guest cpu %.0f ms, app cpu %.0f ms, %d samples | in:",
+                      ms, ui_cpu_ms() - cpu0, host_cpu_ms() - host0, app_cpu_ms() - app0, samples);
             lb[sizeof(lb) - 1] = 0;
             tally_text(lb, sizeof(lb), phase, nphase, 6);
             strncat_s(lb, sizeof(lb), " | modules:", _TRUNCATE);
@@ -6080,18 +6102,25 @@ static void perf_start(void)
     ts.Duration = 50000000;     /* 5 s */
     timer->Interval = ts;
     timer->Tick += ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
-        char lb[440];
+        char lb[500];
+        static double s_ui_cpu, s_app_cpu, s_host_cpu;
+        double ui_cpu = this_thread_cpu_ms(), app_cpu = app_cpu_ms(), host_cpu = host_cpu_ms();
         _snprintf(lb, sizeof(lb),
                   "[perf] t=%.0f frames=%d late>50ms=%d >100ms=%d >250ms=%d worst=%.0fms | "
                   "renders=%d %.0fms worst=%.0fms created=%d updated=%d relaid=%d | "
                   "motion=%d %.0fms worst=%.1fms | elements=%u | "
-                  "layout=%d %.0fms worst=%.0fms panel-measures=%d child-measures=%d",
+                  "layout=%d %.0fms worst=%.0fms panel-measures=%d child-measures=%d | "
+                  "cpu ui=%.0fms guest=%.0fms app=%.0fms",
                   perf_now_ms(), s_perf.frames, s_perf.late50, s_perf.late100, s_perf.late250,
                   s_perf.frame_max, s_perf.renders, s_perf.render_ms, s_perf.render_max,
                   s_perf.created, s_perf.updated, s_perf.relaid,
                   s_perf.motions, s_perf.motion_ms, s_perf.motion_max, (unsigned)s_nodes.size(),
                   s_perf.layouts, s_perf.layout_ms, s_perf.layout_max,
-                  s_perf.layout_overrides, s_perf.layout_measures);
+                  s_perf.layout_overrides, s_perf.layout_measures,
+                  ui_cpu - s_ui_cpu, host_cpu - s_host_cpu, app_cpu - s_app_cpu);
+        s_ui_cpu = ui_cpu;
+        s_app_cpu = app_cpu;
+        s_host_cpu = host_cpu;
         lb[sizeof(lb) - 1] = 0;
         host_log(lb);
         double last = s_perf.last_frame;
@@ -6128,7 +6157,7 @@ static void do_render(void)
     static int s_renders = 0;
     static bool s_in_render = false;
     static bool s_again = false;
-    char lb[300];
+    char lb[400];
 
     /* a XAML call made by a render can come back in here: finish first */
     if (s_in_render) { s_again = true; return; }
@@ -6139,10 +6168,10 @@ static void do_render(void)
         s_again = false;
         s_stat_created = s_stat_updated = s_stat_relaid = s_stat_removed = 0;
         s_stat_visited = s_stat_touched = s_stat_steps = 0;
-        s_t_lock = s_t_create = s_t_props = s_t_layout = s_t_begin = s_t_sync = s_t_gone = 0;
+        s_t_lock = s_t_create = s_t_props = s_t_layout = s_t_begin = s_t_sync = s_t_gone = s_t_freed = 0;
 
 #ifdef AZIMUTH_PERF
-        double began = perf_now_ms();
+        double began = perf_now_ms(), cpu_began = this_thread_cpu_ms();
 #endif
         if (!render_pass(s_renders + 1)) {
             /* the retained elements can no longer be trusted: start over

@@ -261,6 +261,9 @@ void host_log(const char *msg);
 static volatile LONG g_tick_count;
 static HANDLE g_host_thread_dup;
 
+/* The host thread (the guest's main thread), for whoever counts its CPU time. */
+void *host_thread_handle(void) { return g_host_thread_dup; }
+
 static DWORD WINAPI stall_watch_proc(LPVOID p)
 {
     extern void elf_log_thread_sample(HANDLE th, const char *label);
