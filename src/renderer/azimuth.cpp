@@ -4075,6 +4075,118 @@ static void vis_check(void)
 static std::map<int32_t, long long> s_nav_shown;            /* navigator -> the page shown and its index */
 static std::vector<std::pair<int32_t, int32_t> > s_appeared;
 
+/* ---- Slides ----
+ * A slide is the engine moving something big -- a panel, a page -- a frame
+ * at a time: Discord's panels following the finger, then settling.  The
+ * engine writes a translation, the element's RenderTransform takes it, and
+ * XAML composes the frame.  What that costs is measured per slide (frames,
+ * the worst, where the UI thread was), and every other slide the moved
+ * elements are cached as bitmaps for as long as it lasts, to compare: a
+ * cached element is one texture to the compositor, moved without its
+ * hundreds of children being drawn again. */
+static volatile LONG s_slide_on;
+static int s_slide_n;
+static bool s_slide_cache;
+static ULONGLONG s_slide_last;          /* the last write that moved something big */
+static double s_slide_began, s_slide_wrote, s_slide_frame_at, s_slide_worst, s_slide_cpu0, s_slide_cpu;
+static int s_slide_frames, s_slide_late33, s_slide_late50;
+static std::vector<int32_t> s_slide_nodes;
+static std::map<int32_t, char> s_slide_kind;            /* 1 big, 2 not */
+static std::map<unsigned long long, std::pair<int, int32_t> > s_slide_writes;   /* (kind, channels) -> times, a node */
+static DispatcherTimer^ s_slide_timer;
+
+static void slide_end(void)
+{
+    char lb[400];
+    for (size_t i = 0; i < s_slide_nodes.size(); i++) {
+        auto it = s_nodes.find(s_slide_nodes[i]);
+        if (it != s_nodes.end() && s_slide_cache) {
+            try { it->second.el->CacheMode = nullptr; } catch (...) { }
+        }
+    }
+    double ms = s_slide_wrote - s_slide_began;
+    _snprintf(lb, sizeof(lb), "[slide] #%d %s: %.0f ms, %d frames (%.1f ms each), worst %.0f ms, over 33 ms: %d, over 50 ms: %d, ui cpu %.0f ms | writes:",
+              s_slide_n, s_slide_cache ? "CACHED" : "plain", ms, s_slide_frames,
+              s_slide_frames ? ms / s_slide_frames : 0.0, s_slide_worst, s_slide_late33, s_slide_late50,
+              s_slide_cpu - s_slide_cpu0);
+    lb[sizeof(lb) - 1] = 0;
+    int shown = 0;
+    for (auto it = s_slide_writes.begin(); it != s_slide_writes.end() && shown < 8; ++it, ++shown) {
+        size_t len = strlen(lb);
+        _snprintf(lb + len, sizeof(lb) - len, " kind%u ch=%x x%d (#%d)", (unsigned)(it->first >> 32),
+                  (unsigned)(it->first & 0xFFFFFFFFu), it->second.first, (int)it->second.second);
+        lb[sizeof(lb) - 1] = 0;
+    }
+    host_log(lb);
+    s_slide_nodes.clear();
+    s_slide_writes.clear();
+    InterlockedExchange(&s_slide_on, 0);
+    if (s_slide_timer) s_slide_timer->Stop();
+}
+
+/* Every frame XAML composes while a slide is on. */
+static void slide_frame(double now)
+{
+    if (GetTickCount64() - s_slide_last > 60) { s_slide_frame_at = 0; return; }    /* the engine has stopped writing */
+    if (s_slide_frame_at > 0) {
+        double gap = now - s_slide_frame_at;
+        s_slide_frames++;
+        if (gap > 33) s_slide_late33++;
+        if (gap > 50) s_slide_late50++;
+        if (gap > s_slide_worst) s_slide_worst = gap;
+    }
+    s_slide_frame_at = now;
+}
+
+/* The engine moved this view (channels 1 and 2 of its motion). */
+static void slide_touch(int32_t id, Realized &r, FrameworkElement^ fe, uint32_t has)
+{
+    char &k = s_slide_kind[id];
+    if (!k) {
+        double W = s_root_panel->ActualWidth, H = s_root_panel->ActualHeight;
+        double w = fe->ActualWidth, h = fe->ActualHeight;
+        if (W > 0 && H > 0 && w > 0 && h > 0) k = w * h >= 0.3 * W * H ? 1 : 2;
+        if (s_slide_kind.size() > 600) { s_slide_kind.clear(); return; }
+    }
+    if (k != 1) return;
+    if (!s_slide_on) {
+        s_slide_n++;
+        s_slide_cache = (s_slide_n & 1) == 0;
+        s_slide_began = perf_now_ms();
+        s_slide_cpu0 = perf_cpu_ms();
+        s_slide_frames = s_slide_late33 = s_slide_late50 = 0;
+        s_slide_worst = 0;
+        s_slide_frame_at = 0;
+        InterlockedExchange(&s_slide_on, 1);
+        if (!s_slide_timer) {
+            s_slide_timer = ref new DispatcherTimer();
+            Windows::Foundation::TimeSpan ts;
+            ts.Duration = 1000000;      /* 100 ms */
+            s_slide_timer->Interval = ts;
+            s_slide_timer->Tick += ref new Windows::Foundation::EventHandler<Object^>(
+                [](Object^, Object^) {
+                    if (s_slide_on && GetTickCount64() - s_slide_last > 300) slide_end();
+                });
+        }
+        s_slide_timer->Start();
+    }
+    s_slide_last = GetTickCount64();
+    s_slide_wrote = perf_now_ms();
+    s_slide_cpu = perf_cpu_ms();
+    if (std::find(s_slide_nodes.begin(), s_slide_nodes.end(), id) == s_slide_nodes.end()) {
+        char lb[200];
+        s_slide_nodes.push_back(id);
+        if (s_slide_cache) {
+            try { r.el->CacheMode = ref new BitmapCache(); } catch (...) { }
+        }
+        _snprintf(lb, sizeof(lb), "[slide] #%d %s moves node %d: kind %u, %.0fx%.0f, channels %x, %s",
+                  s_slide_n, s_slide_cache ? "CACHED" : "plain", (int)id, (unsigned)r.vk,
+                  fe->ActualWidth, fe->ActualHeight, (unsigned)has, r.flat ? "a panel alone" : "in a border");
+        lb[sizeof(lb) - 1] = 0;
+        host_log(lb);
+    }
+}
+
 /* ---- Motion ----
  * What the guest's motion engine last wrote to a view (view_tree.h, Motion)
  * overrides the view's own opacity, colours, size and transform. */
@@ -4183,6 +4295,7 @@ static void apply_motion(const ViewNode *node, Realized &r)
         ct->ScaleX = sx == sx ? sx : 1;
         ct->ScaleY = sy == sy ? sy : 1;
         ct->Rotation = rot == rot ? rot : 0;
+        if ((m->has & 0x06) && fe) slide_touch(node->id, r, fe, m->has);
         /* the engine scales about a view's centre and asks for its size (Leyline b0.p()) */
         if ((m->has & 0x38) && fe && fe->ActualWidth > 0 && fe->ActualHeight > 0 &&
             ((float)fe->ActualWidth != r.msize_w || (float)fe->ActualHeight != r.msize_h)) {
@@ -4308,6 +4421,11 @@ static void do_motion(void)
                     }
                     seen = true;
                     apply_motion(node, r);
+                    if (s_slide_on) {
+                        const VtMotion *vm = view_tree_node_motion(node);
+                        auto &w = s_slide_writes[((unsigned long long)(unsigned)r.vk << 32) | (vm ? vm->has : 0)];
+                        if (!w.first++) w.second = ids[i];
+                    }
                 } else {
                     apply_props(node, r, false);     /* its worklet is gone */
                 }
@@ -6450,7 +6568,7 @@ static double ui_cpu_ms(void)
     return GetThreadTimes(s_ui_thread, &a, &b, &k, &u) ? ft_ms(k) + ft_ms(u) : 0;
 }
 
-struct Tally { char name[48]; int n; };
+struct Tally { char name[80]; int n; };
 static void tally(Tally *t, int max, int *used, const char *name)
 {
     for (int i = 0; i < *used; i++)
@@ -6622,22 +6740,114 @@ static void threads_text(char *out, size_t n, const ThreadCpu *t0, int n0, const
     }
 }
 
+/* The nearest export at or below pc in a system module: it gives the
+   D3DKMT and Nt calls a thread sits in a name. */
+static bool export_near(uintptr_t base, uintptr_t pc, char *out, size_t n)
+{
+    struct Hit { uintptr_t key; char name[40]; };
+    static Hit hits[64];
+    static unsigned next;
+    uintptr_t key = pc >> 5;
+    for (int i = 0; i < 64; i++)
+        if (hits[i].key == key) {
+            if (!hits[i].name[0]) return false;
+            _snprintf(out, n, "%s", hits[i].name);
+            out[n - 1] = 0;
+            return true;
+        }
+    Hit &h = hits[next++ & 63];
+    h.key = key;
+    h.name[0] = 0;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    const IMAGE_NT_HEADERS32 *nt = (const IMAGE_NT_HEADERS32 *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    const IMAGE_DATA_DIRECTORY &ed = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!ed.VirtualAddress) return false;
+    const IMAGE_EXPORT_DIRECTORY *ex = (const IMAGE_EXPORT_DIRECTORY *)(base + ed.VirtualAddress);
+    const DWORD *names = (const DWORD *)(base + ex->AddressOfNames);
+    const WORD *ords = (const WORD *)(base + ex->AddressOfNameOrdinals);
+    const DWORD *funcs = (const DWORD *)(base + ex->AddressOfFunctions);
+    DWORD rva = (DWORD)(pc - base), best = 0;
+    const char *bn = NULL;
+    for (DWORD i = 0; i < ex->NumberOfNames; i++) {
+        if (ords[i] >= ex->NumberOfFunctions) continue;
+        DWORD f = funcs[ords[i]] & ~1u;
+        if (f <= rva && f > best) { best = f; bn = (const char *)(base + names[i]); }
+    }
+    if (!bn || rva - best > 0x300) return false;
+    _snprintf(h.name, sizeof(h.name), "%s", bn);
+    h.name[sizeof(h.name) - 1] = 0;
+    _snprintf(out, n, "%s", h.name);
+    out[n - 1] = 0;
+    return true;
+}
+
+/* Where the UI thread was, over a stall, a slow frame or a slide. */
+struct Prof {
+    Tally phase[12], mod[16], pcs[48], waits[32];
+    int nphase, nmod, npc, nwait, samples;
+};
+static void prof_reset(Prof &p) { p.nphase = p.nmod = p.npc = p.nwait = p.samples = 0; }
+static void prof_text(char *lb, size_t n, Prof &p)
+{
+    strncat_s(lb, n, " | in:", _TRUNCATE);
+    tally_text(lb, n, p.phase, p.nphase, 6);
+    strncat_s(lb, n, " | modules:", _TRUNCATE);
+    tally_text(lb, n, p.mod, p.nmod, 6);
+    strncat_s(lb, n, " | at:", _TRUNCATE);
+    tally_text(lb, n, p.pcs, p.npc, 8);
+    if (p.nwait) {
+        strncat_s(lb, n, " | waits from:", _TRUNCATE);
+        tally_text(lb, n, p.waits, p.nwait, 6);
+    }
+}
+
 static DWORD WINAPI ui_watch_proc(LPVOID)
 {
     static ThreadCpu t0[THREADS_MAX];
     static ProcCpu p0[PROCS_MAX];
+    static Prof stall, frame, slide;
     int nt0 = 0, np0 = 0;
     bool stalled = false;
-    double began = 0, beat0 = 0, cpu0 = 0, app0 = 0, host0 = 0;
-    int samples = 0, logs = 0, nphase = 0, nmod = 0, npc = 0;
-    Tally phase[12], mod[16], pcs[48], waits[32];
-    int nwait = 0;
+    double began = 0, beat0 = 0, cpu0 = 0, app0 = 0, host0 = 0, fbeat = 0;
+    int logs = 0, slow_logs = 0, slide_logs = 0;
+    LONG was_slide = 0;
+    prof_reset(stall);
+    prof_reset(frame);
+    prof_reset(slide);
     for (;;) {
         Sleep(s_ui_beat > 0 ? 4 : 50);
         double beat = s_ui_beat, now = perf_now_ms();
-        if (!(beat > 0)) continue;
-        if (!stalled) {
-            if (now - beat < 100) continue;
+        LONG sliding = s_slide_on;
+        if (was_slide && !sliding) {
+            /* the slide is over: where the UI thread was while it lasted */
+            if (slide.samples && slide_logs++ < 60) {
+                char lb[1200];
+                _snprintf(lb, sizeof(lb), "[slide] #%d the UI thread, %d samples", s_slide_n, slide.samples);
+                lb[sizeof(lb) - 1] = 0;
+                prof_text(lb, sizeof(lb), slide);
+                host_log(lb);
+            }
+            prof_reset(slide);
+        }
+        was_slide = sliding;
+        if (!(beat > 0)) { fbeat = 0; continue; }
+        if (beat != fbeat) {
+            /* a frame is over: one that took long says where it went */
+            double ms = fbeat > 0 ? beat - fbeat : 0;
+            if (ms >= 40 && ms < 150 && frame.samples && slow_logs < 200) {
+                char lb[1200];
+                slow_logs++;
+                _snprintf(lb, sizeof(lb), "[ui-slow] %.0f ms%s, %d samples", ms, sliding ? " (in a slide)" : "", frame.samples);
+                lb[sizeof(lb) - 1] = 0;
+                prof_text(lb, sizeof(lb), frame);
+                host_log(lb);
+            }
+            fbeat = beat;
+            prof_reset(frame);
+        }
+        if (!stalled && now - beat >= 100) {
             stalled = true;
             began = beat;
             beat0 = beat;
@@ -6645,29 +6855,21 @@ static DWORD WINAPI ui_watch_proc(LPVOID)
             app0 = app_cpu_ms();
             host0 = host_cpu_ms();
             nt0 = threads_cpu(t0, p0, &np0);
-            samples = nphase = nmod = npc = nwait = 0;
+            prof_reset(stall);
         }
-        if (beat != beat0) {
+        if (stalled && beat != beat0) {
             double ms = beat - began;
             stalled = false;
-            if (ms < 150 || ms > 15000 || logs >= 80) continue;
-            logs++;
-            char lb[1200];
-            _snprintf(lb, sizeof(lb), "[ui-stall] %.0f ms: ui cpu %.0f ms, guest cpu %.0f ms, app cpu %.0f ms, %d samples | in:",
-                      ms, ui_cpu_ms() - cpu0, host_cpu_ms() - host0, app_cpu_ms() - app0, samples);
-            lb[sizeof(lb) - 1] = 0;
-            tally_text(lb, sizeof(lb), phase, nphase, 6);
-            strncat_s(lb, sizeof(lb), " | modules:", _TRUNCATE);
-            tally_text(lb, sizeof(lb), mod, nmod, 6);
-            strncat_s(lb, sizeof(lb), " | at:", _TRUNCATE);
-            tally_text(lb, sizeof(lb), pcs, npc, 8);
-            if (nwait) {
-                strncat_s(lb, sizeof(lb), " | waits from:", _TRUNCATE);
-                tally_text(lb, sizeof(lb), waits, nwait, 6);
+            if (ms >= 150 && ms <= 15000 && logs < 80) {
+                logs++;
+                char lb[1200];
+                _snprintf(lb, sizeof(lb), "[ui-stall] %.0f ms: ui cpu %.0f ms, guest cpu %.0f ms, app cpu %.0f ms, %d samples",
+                          ms, ui_cpu_ms() - cpu0, host_cpu_ms() - host0, app_cpu_ms() - app0, stall.samples);
+                lb[sizeof(lb) - 1] = 0;
+                prof_text(lb, sizeof(lb), stall);
+                threads_text(lb, sizeof(lb), t0, nt0, p0, np0);
+                host_log(lb);
             }
-            threads_text(lb, sizeof(lb), t0, nt0, p0, np0);
-            host_log(lb);
-            continue;
         }
         /* one sample of where the UI thread is */
         CONTEXT c;
@@ -6689,34 +6891,45 @@ static DWORD WINAPI ui_watch_proc(LPVOID)
         }
         ResumeThread(s_ui_thread);
         if (!got) continue;
-        samples++;
-        tally(phase, 12, &nphase, ph ? ph : "none");
-        char m[48], ml[48], at[48];
+        char m[48], ml[48], at[80], wk[48], ex[40];
         uintptr_t base = 0, lbase = 0;
         module_of((uintptr_t)c.Pc, m, sizeof(m), &base);
-        tally(mod, 16, &nmod, m);
         module_of((uintptr_t)c.Lr, ml, sizeof(ml), &lbase);
-        /* where in the module, to the 256 bytes, and who called (for a
-           pc in ntdll or kernelbase, the lr says what waits) */
-        _snprintf(at, sizeof(at), "%.14s+%x<%.10s+%x", m, (unsigned)(((uintptr_t)c.Pc - base) & ~0xFFu),
-                  ml, (unsigned)(((uintptr_t)c.Lr - lbase) & ~0xFFu));
+        /* where in the module: the export it is in, or to the 256 bytes;
+           and who called (for a pc in ntdll or kernelbase, the lr says
+           what waits) */
+        bool inner = !strcmp(m, "app") || !_stricmp(m, "windows.ui.xaml.dll");
+        if (!inner && base && strcmp(m, "?") && strcmp(m, "anon") && strncmp(m, "img@", 4) &&
+            export_near(base, (uintptr_t)c.Pc, ex, sizeof(ex)))
+            _snprintf(at, sizeof(at), "%.12s!%.30s<%.10s+%x", m, ex, ml, (unsigned)(((uintptr_t)c.Lr - lbase) & ~0xFFu));
+        else
+            _snprintf(at, sizeof(at), "%.14s+%x<%.10s+%x", m, (unsigned)(((uintptr_t)c.Pc - base) & ~0xFFu),
+                      ml, (unsigned)(((uintptr_t)c.Lr - lbase) & ~0xFFu));
         at[sizeof(at) - 1] = 0;
-        tally(pcs, 48, &npc, at);
         /* outside the app and XAML (a wait, a call to another process):
            the nearest return into the app, and into XAML, on its stack */
-        if (strcmp(m, "app") && _stricmp(m, "windows.ui.xaml.dll")) {
+        wk[0] = 0;
+        if (!inner) {
             uint32_t in_app = 0, in_xaml = 0;
             for (int k = 0; k < nstack && (!in_app || !in_xaml); k++) {
                 uint32_t v = stack[k];
                 if (!in_app && s_app_lo && v > s_app_lo && v < s_app_hi && (v & 1)) in_app = v;
                 if (!in_xaml && s_xaml_lo && v > s_xaml_lo && v < s_xaml_hi && (v & 1)) in_xaml = v;
             }
-            char wk[48];
             if (in_app) _snprintf(wk, sizeof(wk), "app+%x", (unsigned)((in_app - s_app_lo) & ~0xFu));
             else if (in_xaml) _snprintf(wk, sizeof(wk), "xaml+%x", (unsigned)((in_xaml - s_xaml_lo) & ~0xFu));
             else _snprintf(wk, sizeof(wk), "neither");
             wk[sizeof(wk) - 1] = 0;
-            tally(waits, 32, &nwait, wk);
+        }
+        Prof *into[3] = { &frame, stalled ? &stall : NULL, sliding ? &slide : NULL };
+        for (int k = 0; k < 3; k++) {
+            Prof *pr = into[k];
+            if (!pr) continue;
+            pr->samples++;
+            tally(pr->phase, 12, &pr->nphase, ph ? ph : "none");
+            tally(pr->mod, 16, &pr->nmod, m);
+            tally(pr->pcs, 48, &pr->npc, at);
+            if (wk[0]) tally(pr->waits, 32, &pr->nwait, wk);
         }
     }
     return 0;
@@ -6753,6 +6966,7 @@ static void perf_frames_on(void)
             s_text0 = g_az_text_ms;
             s_cpu0 = perf_cpu_ms();
             s_render_cpu0 = s_render_cpu;
+            if (s_slide_on) slide_frame(now);
             if (s_perf.last_frame > 0) {
                 double gap = now - s_perf.last_frame;
                 s_perf.frames++;
