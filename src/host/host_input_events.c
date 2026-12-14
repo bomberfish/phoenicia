@@ -509,6 +509,58 @@ void host_list_event(int32_t list_id, const char *name)
     }
 }
 
+void host_view_event_nums(int32_t node_id, const char *name, uint16_t event_key, int n,
+                          const uint16_t *keys, const double *vals, const unsigned char *is_int)
+{
+    int listens, i;
+    WireWriter payload;
+    uint8_t *pbuf;
+    size_t plen;
+
+    view_tree_lock();
+    listens = view_tree_node_has_event(view_tree_get(node_id), name);
+    view_tree_unlock();
+    if (!listens) return;
+    ww_init(&payload);
+    ww_object(&payload, n);
+    for (i = 0; i < n; i++) {
+        ww_u16(&payload, keys[i]);
+        if (is_int[i]) ww_integer(&payload, (int32_t)vals[i]);
+        else ww_real(&payload, vals[i]);
+    }
+    pbuf = ww_take(&payload, &plen);
+    if (pbuf) {
+        send_view_event(node_id, event_key, pbuf, plen);
+        free(pbuf);
+    }
+}
+
+#define KEY_KEY_PRESS     594
+#define KEY_KEY           593
+
+void host_key_press(int32_t node_id, const char *key)
+{
+    int listens;
+    WireWriter payload;
+    uint8_t *pbuf;
+    size_t plen;
+
+    view_tree_lock();
+    listens = view_tree_node_has_event(view_tree_get(node_id), "keyPress");
+    view_tree_unlock();
+    if (!listens) return;
+    ww_init(&payload);
+    ww_object(&payload, 1);
+    ww_u16(&payload, KEY_KEY);
+    ww_string_c(&payload, key);
+    pbuf = ww_take(&payload, &plen);
+    if (pbuf) {
+        send_view_event(node_id, KEY_KEY_PRESS, pbuf, plen);
+        free(pbuf);
+    }
+    fprintf(stderr, "[input] keyPress node=%d key=%s\n", (int)node_id, key);
+}
+
 /* ---- Hardware back button ---- */
 
 #define KEY_BACK          87

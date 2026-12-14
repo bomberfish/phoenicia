@@ -2070,6 +2070,12 @@ static Control^ create_input(int32_t nid, bool secure)
     }
     ctl->KeyDown += ref new KeyEventHandler(
         [nid](Object^ sender, Windows::UI::Xaml::Input::KeyRoutedEventArgs^ e) {
+            /* the search box takes a filter away with Backspace in an
+               empty box: the guest hears of the key (keyPress) */
+            if (e->Key == Windows::System::VirtualKey::Back) {
+                host_key_press(nid, "Backspace");
+                return;
+            }
             if (e->Key != Windows::System::VirtualKey::Enter) return;
             /* in a multi-line box Enter is a line break */
             auto box = dynamic_cast<TextBox^>(sender);

@@ -88,6 +88,16 @@ void host_list_range(int32_t list_id, int32_t start, int32_t end, int scrolling,
  * node listens for it. */
 void host_list_event(int32_t list_id, const char *name);
 
+/* An event with numbers for fields, if the node listens for it: name is its
+ * name in the node's "on", event_key its number; each field is keys[i] =
+ * vals[i], an integer where is_int[i], else a real. */
+void host_view_event_nums(int32_t node_id, const char *name, uint16_t event_key, int n,
+                          const uint16_t *keys, const double *vals, const unsigned char *is_int);
+
+/* keyPress {key}: a key the text box does not turn into text ("Backspace"),
+ * if the node listens for it (Leyline q8.onKeyDown, m8). */
+void host_key_press(int32_t node_id, const char *key);
+
 /*
  * Get the current event counter for a node. Returns 0 if the node has
  * no tracked counter yet. Used by forceValue to check freshness:
