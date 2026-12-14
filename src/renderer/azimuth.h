@@ -37,6 +37,13 @@ void azimuth_update(void);
  */
 void azimuth_motion_update(void);
 
+/*
+ * Nonzero while nothing the motion engine has moved lately can be seen
+ * (every view it writes to is under a hidden one): the host then steps the
+ * engine a few times a second, not once a frame. Any thread.
+ */
+int azimuth_motion_unseen(void);
+
 /* The motion engine's portal placements (key, x, y, w, h, radius, visible;
    n of them).  Any thread. */
 void azimuth_portal_placements(const int32_t *words, int32_t n);

@@ -3915,6 +3915,56 @@ static void apply_motion(const ViewNode *node, Realized &r)
     }
 }
 
+/* ---- Animations nobody can see ----
+ * Discord keeps "skeleton" rows, each pulsing by a worklet, under a view it
+ * has hidden, for as long as the screen above them is up: the engine then
+ * has an animation running for ever, writes fourteen opacities a frame,
+ * and with them the host steps it sixty times a second and XAML composes
+ * sixty frames a second, of a still picture.  That took a sixth of a core
+ * on the UI thread alone (measured on the Lumia 1020, idle on a chat
+ * screen: 750 to 850 ms of UI thread CPU in every 5 s).
+ *
+ * So the renderer says whether anything the engine moves can be seen: a
+ * view under a collapsed one (hidden, or a page its navigator does not
+ * show) cannot.  When nothing has shown for two seconds, the host steps
+ * the engine four times a second (host_motion.c); the first write to a
+ * view that shows, any new command from the guest and any pass that makes
+ * or places an element bring every frame back at once. */
+static volatile LONG s_motion_unseen;
+static ULONGLONG s_motion_seen_at;
+#define MOTION_UNSEEN_MS 2000
+
+extern "C" int azimuth_motion_unseen(void) { return s_motion_unseen != 0; }
+
+/* Can the view be seen, as far as its place in the tree goes?  Only what
+   the renderer itself knows is asked (no call into XAML): whether it or a
+   view above it was collapsed when it was placed. */
+static bool motion_shows(int32_t id, const ViewNode *node)
+{
+    /* a size or a padding the engine drives may be opening it from nothing */
+    const VtMotion *m = view_tree_node_motion(node);
+    if (m && (m->has & ((1u << 17) | (1u << 18) | (1u << 19) | (1u << 27)))) return true;
+    int32_t cur = id;
+    for (int guard = 0; guard < 300; guard++) {
+        auto it = s_nodes.find(cur);
+        if (it == s_nodes.end()) return false;      /* no element: nothing to see */
+        if (it->second.at_hidden) return false;
+        if (cur == s_root_id || !it->second.parent_id) return true;    /* the root, a sheet, or not known */
+        cur = it->second.parent_id;
+    }
+    return true;
+}
+
+static void motion_seen(bool seen)
+{
+    ULONGLONG now = GetTickCount64();
+    if (seen || !s_motion_seen_at) s_motion_seen_at = now;
+    LONG unseen = now - s_motion_seen_at >= MOTION_UNSEEN_MS ? 1 : 0;
+    if (InterlockedExchange(&s_motion_unseen, unseen) != unseen)
+        host_log(unseen ? "[motion] nothing that moves can be seen: the engine steps four times a second"
+                        : "[motion] something that moves can be seen: the engine steps every frame");
+}
+
 /* The views the engine wrote to since the last time, and nothing else:
    an animation frame must not cost a render pass. */
 static volatile LONG s_motion_pending;
@@ -3932,6 +3982,10 @@ static void do_motion(void)
     view_tree_lock();
     try {
         int32_t ids[256], n;
+        /* does anything of what moved show?  Looked at every pass while
+           the engine is slowed, every sixth otherwise */
+        static unsigned s_looks;
+        bool look = s_motion_unseen != 0 || (++s_looks % 6) == 0, seen = false;
         do {
             n = view_tree_motion_take_dirty(ids, 256);
             for (int32_t i = 0; i < n; i++) {
@@ -3945,8 +3999,10 @@ static void do_motion(void)
                 if (view_tree_node_motion(node)) apply_motion(node, r);
                 else apply_props(node, r, false);     /* its worklet is gone */
                 r.motion_rev = view_tree_node_motion_rev(node);
+                if (look && !seen && motion_shows(ids[i], node)) seen = true;
             }
         } while (n == 256);
+        if (look) motion_seen(seen);
     } catch (...) {
         host_log("[azimuth] motion update threw");
     }
@@ -6186,14 +6242,19 @@ static void do_render(void)
         perf_start();
         if (took > 8 || s_stat_created || s_stat_relaid) {
             _snprintf(lb, sizeof(lb),
-                      "[perf] t=%.0f render #%d took %.1fms: touched=%d steps=%d visited=%d created=%d updated=%d relaid=%d removed=%d"
-                      " | lock %.1f begin %.1f sync %.1f (create %.1f props %.1f layout %.1f) gone %.1f ms",
-                      began, s_renders + 1, took, s_stat_touched, s_stat_steps, s_stat_visited, s_stat_created, s_stat_updated,
-                      s_stat_relaid, s_stat_removed, s_t_lock, s_t_begin, s_t_sync, s_t_create, s_t_props, s_t_layout, s_t_gone);
+                      "[perf] t=%.0f render #%d took %.1fms (cpu %.0f): touched=%d steps=%d visited=%d created=%d updated=%d relaid=%d removed=%d"
+                      " | lock %.1f begin %.1f sync %.1f (create %.1f props %.1f layout %.1f) gone %.1f (freed %.1f) ms",
+                      began, s_renders + 1, took, this_thread_cpu_ms() - cpu_began,
+                      s_stat_touched, s_stat_steps, s_stat_visited, s_stat_created, s_stat_updated,
+                      s_stat_relaid, s_stat_removed, s_t_lock, s_t_begin, s_t_sync, s_t_create, s_t_props, s_t_layout, s_t_gone,
+                      s_t_freed);
             lb[sizeof(lb) - 1] = 0;
             host_log(lb);
         }
 #endif
+
+        /* what was hidden may show now: the engine steps every frame again */
+        if (s_stat_created || s_stat_relaid) motion_seen(true);
 
         try {
             bool have_tree = !s_nodes.empty();
@@ -6396,6 +6457,7 @@ void azimuth_init(void *root_panel)   { (void)root_panel; }
 void azimuth_update(void)             { }
 void azimuth_engine_animating(int on) { (void)on; }
 void azimuth_motion_update(void)      { }
+int  azimuth_motion_unseen(void)      { return 0; }
 void azimuth_portal_placements(const int32_t *words, int32_t n) { (void)words; (void)n; }
 void azimuth_restyle(void)            { }
 void azimuth_set_theme(int dark)      { (void)dark; }

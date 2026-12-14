@@ -125,7 +125,15 @@ static struct {
     double        last_ms;      /* when the previous frame ran; 0 after idling */
     double        wake_ms;      /* when the engine asked to be woken; 0 = not */
     unsigned      frames;
+    double        busy_ms;      /* the guest sent a command: every frame until then */
+    double        slow_next;    /* slowed (nothing it moves can be seen): the next step */
+    int           slow;
 } s_m;
+
+/* While nothing the engine moves can be seen (azimuth.cpp), it is stepped
+   this often and not every frame.  Its clock still gets the real time. */
+#define SLOW_STEP_MS 250.0
+#define BUSY_MS      1000.0
 
 #define MOTION_NS "Java_com_discord_nativeapp_leyline_motion_"
 
@@ -466,13 +474,26 @@ void host_motion_frame(void)
 
     if (!s_m.handle)
         return;
-    if (q_flush() > 0)
-        s_m.scheduled = 1;
     now = now_ms();
+    if (q_flush() > 0) {
+        s_m.scheduled = 1;
+        s_m.busy_ms = now + BUSY_MS;        /* the guest is at something */
+    }
     if (!s_m.scheduled) {
         if (s_m.wake_ms == 0 || now < s_m.wake_ms)
             return;
     }
+#ifdef _WIN32
+    /* an animation that runs where nobody sees it: a few steps a second */
+    if (now >= s_m.busy_ms && azimuth_motion_unseen()) {
+        s_m.slow = 1;
+        if (now < s_m.slow_next)
+            return;
+        s_m.slow_next = now + SLOW_STEP_MS;
+    } else {
+        s_m.slow = 0;
+    }
+#endif
     s_m.wake_ms = 0;
 
     env = host_env();
@@ -515,7 +536,7 @@ void host_motion_frame(void)
 /* The engine has frames to step (an animation is running). */
 int host_motion_animating(void)
 {
-    return s_m.handle && s_m.scheduled;
+    return s_m.handle && s_m.scheduled && !s_m.slow;
 }
 
 /* ---- Start / stop ---- */
