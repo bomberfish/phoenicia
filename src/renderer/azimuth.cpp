@@ -5372,6 +5372,8 @@ static void do_render(void)
     s_in_render = false;
 }
 
+static volatile LONG s_render_pending;
+
 extern "C" void azimuth_update(void)
 {
     if (!s_root_panel) return;
@@ -5381,9 +5383,16 @@ extern "C" void azimuth_update(void)
     if (dispatcher->HasThreadAccess) {
         do_render();
     } else {
+        /* One pass waiting is enough: it takes the tree as it is when it
+           starts, every batch so far included (view_tree.c applies those
+           that came during a pass as the lock is next taken).  Batches
+           that came while a long pass ran used to queue a pass each, run
+           back to back after it. */
+        if (InterlockedCompareExchange(&s_render_pending, 1, 0) != 0) return;
         dispatcher->RunAsync(
             Windows::UI::Core::CoreDispatcherPriority::Normal,
             ref new Windows::UI::Core::DispatchedHandler([]() {
+                InterlockedExchange(&s_render_pending, 0);
                 do_render();
             }));
     }
