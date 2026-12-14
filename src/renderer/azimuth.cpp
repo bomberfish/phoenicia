@@ -2736,6 +2736,10 @@ struct PanState {
     Platform::WeakReference src;
     std::vector<ScrollViewer^> locked;
     std::vector<ScrollMode> locked_v, locked_h;
+    /* the scrollers the finger went down in, and where each stood then:
+       one that has moved since has the touch, whatever the travel says */
+    std::vector<ScrollViewer^> under;
+    std::vector<double> under_x, under_y;
     /* the touch */
     bool     tracking, active, failed, hold_pending;
     unsigned pointer;
@@ -2916,6 +2920,39 @@ static int pan_decide(const PanState &P, double dx, double dy)
     return sqrt(dx * dx + dy * dy) > PAN_SLOP ? 1 : 0;
 }
 
+/* How far the scrollers the finger went down in have moved since. */
+static double pan_scrolled(const PanState &P)
+{
+    double most = 0;
+    for (size_t i = 0; i < P.under.size(); i++) {
+        try {
+            double d = fabs(P.under[i]->VerticalOffset - P.under_y[i]);
+            double e = fabs(P.under[i]->HorizontalOffset - P.under_x[i]);
+            if (d > most) most = d;
+            if (e > most) most = e;
+        } catch (...) { }
+    }
+    return most;
+}
+
+/* The scrollers between where the finger went down and the window, and
+   where each stands now. */
+static void pan_note_scrollers(PanState &P, Object^ source)
+{
+    P.under.clear();
+    P.under_x.clear();
+    P.under_y.clear();
+    auto at = dynamic_cast<DependencyObject^>(source);
+    for (int guard = 0; at != nullptr && guard < 200; guard++) {
+        if (auto sv = dynamic_cast<ScrollViewer^>(at)) {
+            P.under.push_back(sv);
+            P.under_x.push_back(sv->HorizontalOffset);
+            P.under_y.push_back(sv->VerticalOffset);
+        }
+        at = VisualTreeHelper::GetParent(at);
+    }
+}
+
 /* The travel is in P.tr_x/y as of ms: wait, fail, begin the drag or carry
    it on.  True while the drag is on. */
 static bool pan_travel(int32_t id, PanState &P, double ms)
@@ -2934,9 +2971,40 @@ static bool pan_travel(int32_t id, PanState &P, double ms)
         }
         P.hold_pending = false;
     }
+    /* A scroller under the finger that has moved has the touch.  A
+       sideways drag is followed by the phone's manipulation, and while a
+       list scrolls that hears the finger's drift across but little of
+       the travel along, which the list took: by the travel alone the
+       drift would begin the drag, and the panels would wobble beside the
+       scrolling list. */
+    double scrolled = pan_scrolled(P);
+    if (scrolled > PAN_SLOP) {
+        static int s_said = 0;
+        if (s_said < 20) {
+            char lb[140];
+            s_said++;
+            _snprintf(lb, sizeof(lb), "[pan] node %d: a scroller moved %.0f under the finger (travel %.0f,%.0f): not a drag",
+                      (int)id, scrolled, dx, dy);
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+        }
+        P.failed = true;
+        return false;
+    }
     int verdict = pan_decide(P, dx, dy);
     if (verdict < 0) { P.failed = true; return false; }
     if (verdict == 0) return false;
+    {
+        static int s_said = 0;
+        if (s_said < 40) {
+            char lb[140];
+            s_said++;
+            _snprintf(lb, sizeof(lb), "[pan] node %d: a drag begins at %.0f,%.0f after %d moves%s",
+                      (int)id, dx, dy, P.moves, P.by_manip ? " (manipulation)" : "");
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+        }
+    }
 
     /* the drag begins: the travel so far is set aside, unless it took a hold */
     P.active = true;
@@ -3050,6 +3118,7 @@ static void pan_pressed(int32_t id, UIElement^ el, PointerRoutedEventArgs^ e)
     P.vn = 0;
     pan_sample(P, P.down_ms);
     pan_unlock(P);
+    pan_note_scrollers(P, e->OriginalSource);
     if (P.hold_pending) {
         P.held = e->Pointer;
         P.src = Platform::WeakReference(e->OriginalSource);
@@ -3148,6 +3217,7 @@ static void pan_released(int32_t id, UIElement^ el, PointerRoutedEventArgs^ e, b
     P.tracking = false;
     P.vn = 0;
     pan_unlock(P);
+    if (up || !P.by_manip) P.under.clear();
     if (was_active) {
         try { el->ReleasePointerCapture(e->Pointer); } catch (...) { }
     }
