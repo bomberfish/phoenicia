@@ -3715,6 +3715,246 @@ static void video_discard(int32_t nid, UIElement^ el)
     s_videos.erase(v);
 }
 
+/* ---- Horizontal scrolls ----
+ * Leyline's hscroll (leyline/v1.java) is a HorizontalScrollView: its one
+ * child, as wide as it likes, scrolls sideways.  The content is an
+ * AzScrollContent (az_layout.h), which gives "fill" and "N%" their share of
+ * the viewport.  With "paging" each child of that one child is a page as
+ * wide as the scroll (v1.onMeasure), the scroll snaps from page to page,
+ * and the guest hears of it: pageScroll {offset in pages}, pageSelect
+ * {page} while the finger moves it, pageSettle {page} where it comes to
+ * rest.  "page" {seq, index, animated} is the guest asking for a page (a
+ * tab pressed).  Notes: leyline-lists-events.md, section 3. */
+#define RK_PAGE          334
+#define RK_PAGE_STEP     336
+#define RK_PAGING        337
+#define RK_SEQ           450
+#define RK_INDEX_F       252
+#define RK_ANIMATED      73
+struct HScroll {
+    ScrollViewer^ sv;
+    Phoenicia::AzScrollContent^ content;
+    float vp;               /* the viewport's width, 0 until laid out */
+    bool  paging;
+    float page_step;        /* pageStep's width; 0: a page is the viewport */
+    double page_seq;        /* the "page" request last seen (NaN: none) */
+    bool  page_due;         /* ... and it is still to be carried out */
+    int   page_index;
+    bool  page_animated;
+    int   sel_page;         /* the page last told as selected */
+    uint32_t goto_serial;   /* the ScrollTo request last taken up */
+    bool  goto_due;
+};
+static std::map<int32_t, HScroll> s_hscrolls;
+
+static float hscroll_page_w(const HScroll &h)
+{
+    return h.page_step > 0 ? h.page_step : h.vp;
+}
+
+/* The pages (the children of the scroll's one child) are as wide as a page. */
+static void hscroll_page_widths(int32_t id)
+{
+    auto it = s_hscrolls.find(id);
+    auto n = s_nodes.find(id);
+    if (it == s_hscrolls.end() || n == s_nodes.end() || !it->second.paging) return;
+    float pw = hscroll_page_w(it->second);
+    if (!(pw > 0)) return;
+    for (size_t i = 0; i < n->second.placed.size(); i++) {
+        auto c = s_nodes.find(n->second.placed[i]);
+        if (c == s_nodes.end() || !c->second.az) continue;
+        Phoenicia::AzPanel^ p = c->second.az;
+        bool changed = false;
+        for (size_t k = 0; k < p->kids.size(); k++) {
+            if (p->kids[k].absolute) continue;
+            if (p->kids[k].w != pw) { p->kids[k].w = pw; changed = true; }
+        }
+        if (changed) p->Changed();
+    }
+}
+
+static void hscroll_try_page(int32_t id)
+{
+    auto it = s_hscrolls.find(id);
+    if (it == s_hscrolls.end()) return;
+    HScroll &h = it->second;
+    if (!h.page_due) return;
+    float pw = hscroll_page_w(h);
+    if (!(pw > 0)) return;
+    double x = h.page_index * (double)pw;
+    if (x > h.sv->ScrollableWidth + 0.5) return;        /* not laid out that far yet */
+    h.page_due = false;
+    h.sel_page = h.page_index;
+    h.sv->ChangeView(ref new Platform::Box<double>(x), nullptr, nullptr, !h.page_animated);
+}
+
+/* A ScrollTo for the scroll: child "index" of its one child into view. */
+static void hscroll_try_goto(int32_t id)
+{
+    auto it = s_hscrolls.find(id);
+    auto n = s_nodes.find(id);
+    if (it == s_hscrolls.end() || n == s_nodes.end()) return;
+    HScroll &h = it->second;
+    if (!h.goto_due || !(h.vp > 0) || n->second.placed.empty()) return;
+    const ViewNode *node = view_tree_get(id);
+    auto c = s_nodes.find(n->second.placed[0]);
+    if (!node || c == s_nodes.end()) return;
+    int32_t idx = node->scroll_to.index;
+    if (idx < 0 || idx >= (int32_t)c->second.placed.size()) { h.goto_due = false; return; }
+    auto t = s_nodes.find(c->second.placed[idx]);
+    auto fe = t == s_nodes.end() ? nullptr : dynamic_cast<FrameworkElement^>(t->second.el);
+    if (!fe || fe->ActualWidth <= 0) return;           /* not laid out yet */
+    h.goto_due = false;
+    double left;
+    try {
+        left = fe->TransformToVisual(h.content)->TransformPoint(Windows::Foundation::Point(0, 0)).X;
+    } catch (...) { return; }
+    double off = h.sv->HorizontalOffset, x = off;
+    double before = node->scroll_to.offset;
+    if (node->scroll_to.align == 0) x = left - before;
+    else if (node->scroll_to.align == 1) x = left + fe->ActualWidth / 2 - h.vp / 2;
+    else if (node->scroll_to.align == 2) x = left + fe->ActualWidth - h.vp + node->scroll_to.end_offset;
+    else if (left - before < off) x = left - before;
+    else if (left + fe->ActualWidth > off + h.vp) x = left + fe->ActualWidth - h.vp;
+    if (x < 0) x = 0;
+    if (x > h.sv->ScrollableWidth) x = h.sv->ScrollableWidth;
+    if (fabs(x - off) < 0.5) return;
+    h.sv->ChangeView(ref new Platform::Box<double>(x), nullptr, nullptr, !node->scroll_to.animated);
+}
+
+static void hscroll_viewed(int32_t id, bool intermediate)
+{
+    auto it = s_hscrolls.find(id);
+    if (it == s_hscrolls.end()) return;
+    HScroll &h = it->second;
+    double off = h.sv->HorizontalOffset;
+    {
+        uint16_t k[3] = { 317, 635, 578 };      /* offset, viewport, content */
+        double v[3] = { off, h.sv->ViewportWidth, h.sv->ExtentWidth };
+        unsigned char ints[3] = { 0, 0, 0 };
+        host_view_event_nums(id, "scrollOffset", 440, 3, k, v, ints);
+    }
+    float pw = hscroll_page_w(h);
+    if (h.paging && pw > 0) {
+        uint16_t kp = 317, kg = 334;
+        double pages = off / pw;
+        unsigned char f = 0, i1 = 1;
+        host_view_event_nums(id, "pageScroll", 661, 1, &kp, &pages, &f);
+        int pg = (int)floor(pages + 0.5);
+        double dpg = pg;
+        if (intermediate && pg != h.sel_page) {
+            h.sel_page = pg;
+            host_view_event_nums(id, "pageSelect", 609, 1, &kg, &dpg, &i1);
+        }
+        if (!intermediate) {
+            h.sel_page = pg;
+            host_view_event_nums(id, "pageSettle", 610, 1, &kg, &dpg, &i1);
+        }
+    }
+    if (!intermediate) {
+        uint16_t k = 317;
+        unsigned char f = 0;
+        host_view_event_nums(id, "scrollSettle", 441, 1, &k, &off, &f);
+    }
+}
+
+static void hscroll_create(int32_t nid, Realized &r)
+{
+    auto sv = ref new ScrollViewer();
+    sv->HorizontalScrollMode = ScrollMode::Enabled;
+    sv->HorizontalScrollBarVisibility = ScrollBarVisibility::Hidden;
+    sv->VerticalScrollMode = ScrollMode::Disabled;
+    sv->VerticalScrollBarVisibility = ScrollBarVisibility::Disabled;
+    sv->ZoomMode = ZoomMode::Disabled;
+    sv->IsHorizontalRailEnabled = true;
+    auto content = ref new Phoenicia::AzScrollContent();
+    sv->Content = content;
+    HScroll h;
+    h.sv = sv;
+    h.content = content;
+    h.vp = 0;
+    h.paging = false;
+    h.page_step = 0;
+    h.page_seq = std::numeric_limits<double>::quiet_NaN();
+    h.page_due = false;
+    h.page_index = 0;
+    h.page_animated = false;
+    h.sel_page = -1;
+    h.goto_serial = 0;
+    h.goto_due = false;
+    s_hscrolls[nid] = h;
+    sv->SizeChanged += ref new SizeChangedEventHandler([nid](Object^, SizeChangedEventArgs^ e) {
+        auto it = s_hscrolls.find(nid);
+        if (it == s_hscrolls.end()) return;
+        float w = (float)e->NewSize.Width;
+        if (w == it->second.vp) return;
+        it->second.vp = w;
+        it->second.content->viewport = w;
+        it->second.content->Changed();
+        hscroll_page_widths(nid);
+    });
+    content->SizeChanged += ref new SizeChangedEventHandler([nid](Object^, SizeChangedEventArgs^) {
+        hscroll_try_page(nid);
+        hscroll_try_goto(nid);
+    });
+    sv->ViewChanged += ref new Windows::Foundation::EventHandler<ScrollViewerViewChangedEventArgs^>(
+        [nid](Object^, ScrollViewerViewChangedEventArgs^ e) {
+            UiPhase ph("list-scroll", e->IsIntermediate);
+            try { hscroll_viewed(nid, e->IsIntermediate); } catch (...) { }
+        });
+    r.el = sv;
+    r.container = content;
+}
+
+/* Its props: paging, pageStep, a page asked for, a ScrollTo. */
+static void hscroll_props(const ViewNode *node)
+{
+    auto it = s_hscrolls.find(node->id);
+    if (it == s_hscrolls.end()) return;
+    HScroll &h = it->second;
+    bool paging = view_tree_node_bool(node, RK_PAGING) != 0;
+    double step = 0, seq, v;
+    view_tree_node_obj_num(node, RK_PAGE_STEP, PROP_WIDTH, &step);
+    if (paging != h.paging || (float)step != h.page_step) {
+        h.paging = paging;
+        h.page_step = step > 0 ? (float)step : 0;
+        h.content->page = paging ? h.page_step : -1;
+        h.sv->HorizontalSnapPointsType = paging ? SnapPointsType::MandatorySingle : SnapPointsType::None;
+        h.sv->HorizontalSnapPointsAlignment = Windows::UI::Xaml::Controls::Primitives::SnapPointsAlignment::Near;
+        h.content->Changed();
+    }
+    if (view_tree_node_obj_num(node, RK_PAGE, RK_SEQ, &seq) && !(seq == h.page_seq)) {
+        h.page_seq = seq;
+        h.page_index = view_tree_node_obj_num(node, RK_PAGE, RK_INDEX_F, &v) ? (int)v : 0;
+        h.page_animated = view_tree_node_obj_num(node, RK_PAGE, RK_ANIMATED, &v) && v != 0;
+        h.page_due = true;
+        char lb[120];
+        _snprintf(lb, sizeof(lb), "[azimuth] hscroll %d: page %d asked for (seq %.0f%s)",
+                  (int)node->id, h.page_index, seq, h.page_animated ? ", animated" : "");
+        lb[sizeof(lb) - 1] = 0;
+        host_log(lb);
+    }
+    if (node->scroll_to.serial && node->scroll_to.serial != h.goto_serial) {
+        h.goto_serial = node->scroll_to.serial;
+        h.goto_due = true;
+    }
+    if (h.page_due || h.goto_due) {
+        int32_t id = node->id;
+        s_root_panel->Dispatcher->RunAsync(Windows::UI::Core::CoreDispatcherPriority::Low,
+            ref new Windows::UI::Core::DispatchedHandler([id]() {
+                try { hscroll_try_page(id); hscroll_try_goto(id); } catch (...) { }
+            }));
+    }
+}
+
+/* Its children: what share of the viewport each asks for. */
+static void hscroll_children(Realized &r, const std::vector<Kid> &kids);
+
+static bool is_hscroll(const ViewNode *node, viewkind_t vk)
+{
+    return vk == PVK_HSCROLL || (vk == PVK_LIST && flow_is_horizontal(node));
+}
+
 static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
 {
     int32_t nid = node->id;
@@ -3767,6 +4007,8 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
         r.container = grid;
     } else if (vk == PVK_LIST && !flow_is_horizontal(node)) {
         list_create(nid, r);
+    } else if (is_hscroll(node, vk)) {
+        hscroll_create(nid, r);
     } else if (is_scroll_kind(vk)) {
         auto sv = ref new ScrollViewer();
         auto sp = ref new StackPanel();
@@ -3899,12 +4141,13 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
         else fe->ClearValue(FrameworkElement::WidthProperty);
         if (prop_number(node, PROP_HEIGHT, &v) && v > 0) fe->Height = v;
         else fe->ClearValue(FrameworkElement::HeightProperty);
-        if (vk == PVK_LIST) {
+        if (vk == PVK_LIST && !is_hscroll(node, vk)) {
             /* where the view is, before anything moves (the rows may be
                about to change too: what is noted here then stands) */
             if (!fresh) list_take_anchor(node->id, r);
             list_changed(node, r, fresh);
         }
+        if (is_hscroll(node, vk)) hscroll_props(node);
         r.el->Opacity = prop_number(node, PROP_OPACITY, &opacity) ? opacity : 1.0;
     } else if (vk != PVK_INPUT) {
         auto fe = dynamic_cast<FrameworkElement^>(r.el);
@@ -5084,6 +5327,24 @@ static void az_child(const ViewNode *c, viewkind_t vk, Phoenicia::AzChild &a)
     a.kind = is_text_kind(vk) ? 1 : 0;
 }
 
+/* An hscroll's children: what share of its viewport each asks for. */
+static void hscroll_children(Realized &r, const std::vector<Kid> &kids)
+{
+    auto content = dynamic_cast<Phoenicia::AzScrollContent^>(r.container);
+    if (!content) return;
+    content->frac.resize(kids.size());
+    content->min_frac.resize(kids.size());
+    for (size_t i = 0; i < kids.size(); i++) {
+        float own, pct, mown, mpct;
+        bool fill, mfill;
+        az_size(kids[i].node, PROP_WIDTH, &own, &pct, &fill);
+        az_size(kids[i].node, RK_MIN_WIDTH, &mown, &mpct, &mfill);
+        content->frac[i] = fill ? 1.0f : pct;
+        content->min_frac[i] = mfill ? 1.0f : mpct;
+    }
+    content->Changed();
+}
+
 static void layout_az(const ViewNode *node, Realized &r, const std::vector<Kid> &kids)
 {
     if (!r.az) {
@@ -5136,6 +5397,17 @@ static void layout_az(const ViewNode *node, Realized &r, const std::vector<Kid> 
         w.hit = !prop_is(kids[i].node, RK_POINTER_EVENTS, "none");
         slot_apply(kids[i].id, kids[i].el, w);
     }
+    /* the one child of a paging hscroll: its children are pages, each as
+       wide as the scroll (Leyline v1.onMeasure) */
+    {
+        auto hs = s_hscrolls.find(view_tree_parent_of(node->id));
+        if (hs != s_hscrolls.end() && hs->second.paging) {
+            float pw = hscroll_page_w(hs->second);
+            if (pw > 0)
+                for (size_t i = 0; i < p->kids.size(); i++)
+                    if (!p->kids[i].absolute) p->kids[i].w = pw;
+        }
+    }
     p->Changed();
 }
 
@@ -5149,7 +5421,7 @@ static void layout_children(const ViewNode *node, Realized &r, const std::vector
         return;
     }
 
-    if (vk == PVK_LIST) list_take_anchor(node->id, r);
+    if (vk == PVK_LIST && !is_hscroll(node, vk)) list_take_anchor(node->id, r);
     place_children(node->id, r, kids);
 
     if (is_layer_kind(vk)) {
@@ -5193,7 +5465,8 @@ static void layout_children(const ViewNode *node, Realized &r, const std::vector
     } else {
         for (size_t i = 0; i < kids.size(); i++)
             base_slot(kids[i].id, kids[i].el, kids[i].node, kids[i].vk, Thickness(0));
-        if (vk == PVK_LIST) list_changed(node, r, false);
+        if (is_hscroll(node, vk)) hscroll_children(r, kids);
+        else if (vk == PVK_LIST) list_changed(node, r, false);
     }
 }
 
@@ -5235,6 +5508,7 @@ static void discard_node(int32_t id, bool with_parent = false)
     s_known_text.erase(id);
     s_forced_serial.erase(id);
     s_lists.erase(id);
+    s_hscrolls.erase(id);
     {
         auto pan = s_pans.find(id);
         if (pan != s_pans.end()) { pan_unlock(pan->second); s_pans.erase(pan); }
@@ -6065,6 +6339,7 @@ static void reset_all(void)
     s_by_element.clear();
     s_more.clear();
     s_lists.clear();
+    s_hscrolls.clear();
     for (auto it = s_pans.begin(); it != s_pans.end(); ++it) pan_unlock(it->second);
     s_pans.clear();
     s_vis.clear();
