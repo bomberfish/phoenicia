@@ -4089,6 +4089,30 @@ static bool motion_shows(int32_t id, const ViewNode *node)
     return true;
 }
 
+/* Views the engine has written to while they could not be seen: their
+   elements have not had those writes.  A pass that un-hides anything has
+   them looked at again. */
+static std::set<int32_t> s_motion_held;
+static bool s_unhidden;
+
+static void apply_motion(const ViewNode *node, Realized &r);
+
+static void motion_release(void)
+{
+    for (auto it = s_motion_held.begin(); it != s_motion_held.end(); ) {
+        const ViewNode *node = view_tree_get(*it);
+        auto n = s_nodes.find(*it);
+        if (!node || n == s_nodes.end()) { it = s_motion_held.erase(it); continue; }
+        if (!motion_shows(*it, node)) { ++it; continue; }
+        if (n->second.gen == node->gen && view_tree_node_motion(node) &&
+            n->second.motion_rev != view_tree_node_motion_rev(node)) {
+            apply_motion(node, n->second);
+            n->second.motion_rev = view_tree_node_motion_rev(node);
+        }
+        it = s_motion_held.erase(it);
+    }
+}
+
 static void motion_seen(bool seen)
 {
     ULONGLONG now = GetTickCount64();
@@ -4116,10 +4140,7 @@ static void do_motion(void)
     view_tree_lock();
     try {
         int32_t ids[256], n;
-        /* does anything of what moved show?  Looked at every pass while
-           the engine is slowed, every sixth otherwise */
-        static unsigned s_looks;
-        bool look = s_motion_unseen != 0 || (++s_looks % 6) == 0, seen = false;
+        bool seen = false;      /* does anything of what moved show? */
         do {
             n = view_tree_motion_take_dirty(ids, 256);
             for (int32_t i = 0; i < n; i++) {
@@ -4130,13 +4151,26 @@ static void do_motion(void)
                 /* an element the next render is going to remake or re-prop
                    gets its motion there */
                 if (r.gen != node->gen || r.props_rev != node->props_rev) continue;
-                if (view_tree_node_motion(node)) apply_motion(node, r);
-                else apply_props(node, r, false);     /* its worklet is gone */
+                if (view_tree_node_motion(node)) {
+                    /* A view that cannot be seen is not written to: every
+                       write to an element has XAML compose a frame, shown
+                       or not (20 writes a second to hidden views cost the
+                       UI thread 75 ms a second on the Lumia 1020).  It
+                       gets what the engine last wrote when it shows
+                       (motion_release). */
+                    if (!motion_shows(ids[i], node)) {
+                        s_motion_held.insert(ids[i]);
+                        continue;
+                    }
+                    seen = true;
+                    apply_motion(node, r);
+                } else {
+                    apply_props(node, r, false);     /* its worklet is gone */
+                }
                 r.motion_rev = view_tree_node_motion_rev(node);
-                if (look && !seen && motion_shows(ids[i], node)) seen = true;
             }
         } while (n == 256);
-        if (look) motion_seen(seen);
+        motion_seen(seen);
     } catch (...) {
         host_log("[azimuth] motion update threw");
     }
@@ -4320,6 +4354,7 @@ static void slot_apply(int32_t id, UIElement^ el, const SlotWant &w)
         fe->Visibility = w.hidden ? Windows::UI::Xaml::Visibility::Collapsed
                                   : Windows::UI::Xaml::Visibility::Visible;
         r.at_hidden = w.hidden;
+        if (!w.hidden) s_unhidden = true;       /* what is under it may have writes waiting */
     }
     if (w.z != r.at_z) { Canvas::SetZIndex(fe, w.z); r.at_z = w.z; }
     if (w.hit != r.at_hit) { fe->IsHitTestVisible = w.hit; r.at_hit = w.hit; }
@@ -4600,6 +4635,7 @@ static void discard_node(int32_t id, bool with_parent = false)
     }
     s_vis.erase(id);
     s_nav_shown.erase(id);
+    if (!s_motion_held.empty()) s_motion_held.erase(id);
     s_stat_removed++;
 }
 
@@ -6669,8 +6705,17 @@ static void do_render(void)
         }
 #endif
 
-        /* what was hidden may show now: the engine steps every frame again */
+        /* what was hidden may show now: the engine steps every frame again,
+           and what it wrote meanwhile to a view that shows now is applied */
         if (s_stat_created || s_stat_relaid) motion_seen(true);
+        if (s_unhidden) {
+            s_unhidden = false;
+            if (!s_motion_held.empty()) {
+                view_tree_lock();
+                try { motion_release(); } catch (...) { }
+                view_tree_unlock();
+            }
+        }
 
         try {
             bool have_tree = !s_nodes.empty();
