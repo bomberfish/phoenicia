@@ -144,10 +144,20 @@ static int lock_or_defer(int kind, const void *data, size_t len)
     return 0;
 }
 
+extern const char *volatile g_ui_phase;     /* azimuth.cpp: the stall watch */
+extern DWORD g_ui_tid;
+
 void view_tree_lock(void)
 {
     lock_ready();
-    EnterCriticalSection(&s_lock);
+    if (g_ui_tid && GetCurrentThreadId() == g_ui_tid && !TryEnterCriticalSection(&s_lock)) {
+        const char *was = g_ui_phase;
+        g_ui_phase = "lock-wait";
+        EnterCriticalSection(&s_lock);
+        g_ui_phase = was;
+    } else if (!(g_ui_tid && GetCurrentThreadId() == g_ui_tid)) {
+        EnterCriticalSection(&s_lock);
+    }
     if (++s_depth == 1) pend_drain();
 }
 

@@ -44,6 +44,15 @@ using namespace Windows::UI;
 using namespace Windows::UI::Xaml;
 using namespace Windows::UI::Xaml::Controls;
 using namespace Windows::UI::Xaml::Media;
+
+/* What the UI thread is doing, for the stall watch (AZIMUTH_PERF): the
+   handler of ours it is in, or NULL for none (XAML's own work). */
+extern "C" { const char *volatile g_ui_phase; DWORD g_ui_tid; }
+struct UiPhase {
+    const char *was;
+    explicit UiPhase(const char *p) : was(g_ui_phase) { g_ui_phase = p; }
+    ~UiPhase() { g_ui_phase = was; }
+};
 using namespace Windows::UI::Xaml::Input;
 using namespace Platform;
 
@@ -2227,6 +2236,7 @@ static void list_create(int32_t id, Realized &r)
 
     L.sv->ViewChanged += ref new Windows::Foundation::EventHandler<ScrollViewerViewChangedEventArgs^>(
         [id](Object^, ScrollViewerViewChangedEventArgs^ e) {
+            UiPhase ph("list-scroll");
             try { list_view_changed(id, e->IsIntermediate); }
             catch (...) { host_log("[azimuth] list view change threw"); }
         });
@@ -2245,6 +2255,7 @@ static void list_create(int32_t id, Realized &r)
         [id](Object^, Object^) {
             auto it = s_lists.find(id);
             if (it == s_lists.end() || !it->second.settle) return;
+            UiPhase ph("list-settle");
             try { list_settle(id); }
             catch (...) { host_log("[azimuth] list settle threw"); }
         });
@@ -2648,16 +2659,19 @@ static void pan_update(const ViewNode *node, Realized &r)
     el->AddHandler(UIElement::PointerPressedEvent, ref new PointerEventHandler(
         [id, weak](Object^, PointerRoutedEventArgs^ e) {
             auto self = weak.Resolve<UIElement>();
+            UiPhase ph("input");
             if (self) { try { pan_pressed(id, self, e); } catch (...) { } }
         }), true);
     el->AddHandler(UIElement::PointerMovedEvent, ref new PointerEventHandler(
         [id, weak](Object^, PointerRoutedEventArgs^ e) {
             auto self = weak.Resolve<UIElement>();
+            UiPhase ph("input");
             if (self) { try { pan_moved(id, self, e); } catch (...) { } }
         }), true);
     el->AddHandler(UIElement::PointerReleasedEvent, ref new PointerEventHandler(
         [id, weak](Object^, PointerRoutedEventArgs^ e) {
             auto self = weak.Resolve<UIElement>();
+            UiPhase ph("input");
             if (self) { try { pan_released(id, self, e, true); } catch (...) { } }
         }), true);
     el->AddHandler(UIElement::PointerCanceledEvent, ref new PointerEventHandler(
@@ -2819,12 +2833,62 @@ static __declspec(noinline) void root_holding(Object^, HoldingRoutedEventArgs^ e
     }
 }
 
+/* A press on a row of a list that listens for rowPressDown, until it is
+   released (see host_row_press_release). */
+struct RowPress { int32_t list; unsigned int pointer; double x, y; bool release; };
+static RowPress s_row_press;
+
+static void row_press_end(const char *why)
+{
+    if (!s_row_press.list) return;
+    int32_t list = s_row_press.list;
+    bool release = s_row_press.release;
+    s_row_press.list = 0;
+    if (release) host_row_press_release(list, why);
+}
+
+static void row_press_begin(const std::vector<int32_t> &ids, PointerRoutedEventArgs^ e)
+{
+    row_press_end("another press");
+    for (size_t i = 0; i < ids.size(); i++) {
+        int32_t index = row_index_at(ids[i], e->OriginalSource, "rowPressDown");
+        if (index < 0) continue;
+        bool release;
+        view_tree_lock();
+        const ViewNode *n = view_tree_get(ids[i]);
+        release = n && view_tree_node_has_event(n, "rowPressRelease");
+        view_tree_unlock();
+        auto pt = e->GetCurrentPoint(s_root_panel)->Position;
+        s_row_press.list = ids[i];
+        s_row_press.pointer = e->Pointer->PointerId;
+        s_row_press.x = pt.X;
+        s_row_press.y = pt.Y;
+        s_row_press.release = release;
+        host_row_press_down(ids[i], index);
+        return;
+    }
+}
+
+static __declspec(noinline) void root_pointer_moved(Object^, PointerRoutedEventArgs^ e)
+{
+    if (!s_row_press.list || e->Pointer->PointerId != s_row_press.pointer) return;
+    auto pt = e->GetCurrentPoint(s_root_panel)->Position;
+    double dx = pt.X - s_row_press.x, dy = pt.Y - s_row_press.y;
+    if (dx * dx + dy * dy > 8.0 * 8.0) row_press_end("moved");      /* Android's touch slop, 8 dp */
+}
+
+static __declspec(noinline) void root_pointer_up(PointerRoutedEventArgs^ e, const char *why)
+{
+    if (s_row_press.list && e->Pointer->PointerId == s_row_press.pointer) row_press_end(why);
+}
+
 /* the deepest pressable element shows the press */
 static __declspec(noinline) void root_pressed(Object^, PointerRoutedEventArgs^ e)
 {
     if (s_press_pointer == e->Pointer->PointerId) return;
     std::vector<int32_t> ids;
     nodes_under(e->OriginalSource, ids);
+    row_press_begin(ids, e);
     for (size_t i = 0; i < ids.size(); i++) {
         int32_t nid = ids[i];
         bool pressable, quiet;
@@ -2853,7 +2917,15 @@ static void root_listen(void)
     /* handled presses too: a control that takes the press for itself did
        not keep it from the elements inside it */
     s_root_panel->AddHandler(UIElement::PointerPressedEvent, ref new PointerEventHandler(
-        [](Object^ o, PointerRoutedEventArgs^ e) { try { root_pressed(o, e); } catch (...) { } }), true);
+        [](Object^ o, PointerRoutedEventArgs^ e) { UiPhase ph("input"); try { root_pressed(o, e); } catch (...) { } }), true);
+    s_root_panel->AddHandler(UIElement::PointerMovedEvent, ref new PointerEventHandler(
+        [](Object^ o, PointerRoutedEventArgs^ e) { try { root_pointer_moved(o, e); } catch (...) { } }), true);
+    s_root_panel->AddHandler(UIElement::PointerReleasedEvent, ref new PointerEventHandler(
+        [](Object^, PointerRoutedEventArgs^ e) { try { root_pointer_up(e, "lifted"); } catch (...) { } }), true);
+    s_root_panel->AddHandler(UIElement::PointerCanceledEvent, ref new PointerEventHandler(
+        [](Object^, PointerRoutedEventArgs^ e) { try { root_pointer_up(e, "cancelled"); } catch (...) { } }), true);
+    s_root_panel->AddHandler(UIElement::PointerCaptureLostEvent, ref new PointerEventHandler(
+        [](Object^, PointerRoutedEventArgs^ e) { try { root_pointer_up(e, "capture lost"); } catch (...) { } }), true);
 }
 
 /* ---- portals ----
@@ -3491,6 +3563,7 @@ static void perf_motion(double ms);
 
 static void do_motion(void)
 {
+    UiPhase ph("motion");
     InterlockedExchange(&s_motion_pending, 0);
     if (!s_root_panel) return;
 #ifdef AZIMUTH_PERF
@@ -5113,6 +5186,7 @@ static void pace_update(void)
     if (want) {
         s_pace_token = Windows::UI::Xaml::Media::CompositionTarget::Rendering +=
             ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
+                UiPhase ph("pace");
                 host_display_frame();
                 if (s_more_queued) {
                     s_more_queued = false;
@@ -5251,11 +5325,170 @@ static void perf_motion(double ms)
 }
 
 #ifdef AZIMUTH_PERF
+/* ---- Stall watch ----
+ * A thread of its own notices the UI thread going 100 ms without a frame,
+ * and while it lasts samples where that thread is (its pc, by module, and
+ * which handler of ours it is in), and how much CPU it and the whole app
+ * got.  A stall with little UI CPU was waiting or crowded out; one in
+ * Windows.UI.Xaml with no handler of ours is XAML's own work. */
+extern "C" int elf_describe_addr(uintptr_t addr, char *buf, size_t bufsz);
+/* not declared for phone apps, but in kernel32 (borg_loader.c does the same) */
+extern "C" {
+WINBASEAPI BOOL WINAPI GetThreadContext(HANDLE hThread, LPCONTEXT lpContext);
+WINBASEAPI BOOL WINAPI GetThreadTimes(HANDLE, LPFILETIME, LPFILETIME, LPFILETIME, LPFILETIME);
+WINBASEAPI BOOL WINAPI GetProcessTimes(HANDLE, LPFILETIME, LPFILETIME, LPFILETIME, LPFILETIME);
+}
+static volatile double s_ui_beat;
+static HANDLE s_ui_thread;
+
+static void module_of(uintptr_t pc, char *out, size_t n, uintptr_t *base_out)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    *base_out = 0;
+    if (elf_describe_addr(pc, out, n)) {            /* the guest's */
+        char *plus = strchr(out, '+');
+        if (plus) *plus = 0;
+        return;
+    }
+    _snprintf(out, n, "?");
+    out[n - 1] = 0;
+    if (!VirtualQuery((void *)pc, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return;
+    uintptr_t base = (uintptr_t)mbi.AllocationBase;
+    *base_out = base;
+    {
+        MEMORY_BASIC_INFORMATION self;
+        if (VirtualQuery((void *)&module_of, &self, sizeof(self)) && (uintptr_t)self.AllocationBase == base) {
+            _snprintf(out, n, "app");
+            return;
+        }
+    }
+    if (mbi.Type != MEM_IMAGE) { _snprintf(out, n, "anon"); return; }
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    const IMAGE_NT_HEADERS32 *nt = (const IMAGE_NT_HEADERS32 *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    const IMAGE_DATA_DIRECTORY &ed = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!ed.VirtualAddress) { _snprintf(out, n, "img@%08x", (unsigned)base); return; }
+    const IMAGE_EXPORT_DIRECTORY *ex = (const IMAGE_EXPORT_DIRECTORY *)(base + ed.VirtualAddress);
+    _snprintf(out, n, "%s", (const char *)(base + ex->Name));
+    out[n - 1] = 0;
+}
+
+static double ft_ms(const FILETIME &f) { return (double)(((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime) / 10000.0; }
+
+static double ui_cpu_ms(void)
+{
+    FILETIME a, b, k, u;
+    return GetThreadTimes(s_ui_thread, &a, &b, &k, &u) ? ft_ms(k) + ft_ms(u) : 0;
+}
+
+static double app_cpu_ms(void)
+{
+    FILETIME a, b, k, u;
+    return GetProcessTimes(GetCurrentProcess(), &a, &b, &k, &u) ? ft_ms(k) + ft_ms(u) : 0;
+}
+
+struct Tally { char name[48]; int n; };
+static void tally(Tally *t, int max, int *used, const char *name)
+{
+    for (int i = 0; i < *used; i++)
+        if (!strcmp(t[i].name, name)) { t[i].n++; return; }
+    if (*used >= max) return;
+    _snprintf(t[*used].name, sizeof(t[*used].name), "%s", name);
+    t[*used].name[sizeof(t[*used].name) - 1] = 0;
+    t[*used].n = 1;
+    (*used)++;
+}
+
+static void tally_text(char *out, size_t n, Tally *t, int used, int top)
+{
+    size_t len = strlen(out);
+    for (int k = 0; k < top; k++) {
+        int best = -1;
+        for (int i = 0; i < used; i++)
+            if (t[i].n > 0 && (best < 0 || t[i].n > t[best].n)) best = i;
+        if (best < 0) break;
+        _snprintf(out + len, n - len, " %s %d", t[best].name, t[best].n);
+        out[n - 1] = 0;
+        len = strlen(out);
+        t[best].n = -t[best].n;
+    }
+    for (int i = 0; i < used; i++) if (t[i].n < 0) t[i].n = -t[i].n;
+}
+
+static DWORD WINAPI ui_watch_proc(LPVOID)
+{
+    bool stalled = false;
+    double began = 0, beat0 = 0, cpu0 = 0, app0 = 0;
+    int samples = 0, logs = 0, nphase = 0, nmod = 0, npc = 0;
+    Tally phase[12], mod[16], pcs[48];
+    for (;;) {
+        Sleep(4);
+        double beat = s_ui_beat, now = perf_now_ms();
+        if (!(beat > 0)) continue;
+        if (!stalled) {
+            if (now - beat < 100) continue;
+            stalled = true;
+            began = beat;
+            beat0 = beat;
+            cpu0 = ui_cpu_ms();
+            app0 = app_cpu_ms();
+            samples = nphase = nmod = npc = 0;
+        }
+        if (beat != beat0) {
+            double ms = beat - began;
+            stalled = false;
+            if (ms < 150 || ms > 15000 || logs >= 80) continue;
+            logs++;
+            char lb[900];
+            _snprintf(lb, sizeof(lb), "[ui-stall] %.0f ms: ui cpu %.0f ms, app cpu %.0f ms, %d samples | in:",
+                      ms, ui_cpu_ms() - cpu0, app_cpu_ms() - app0, samples);
+            lb[sizeof(lb) - 1] = 0;
+            tally_text(lb, sizeof(lb), phase, nphase, 6);
+            strncat_s(lb, sizeof(lb), " | modules:", _TRUNCATE);
+            tally_text(lb, sizeof(lb), mod, nmod, 6);
+            strncat_s(lb, sizeof(lb), " | at:", _TRUNCATE);
+            tally_text(lb, sizeof(lb), pcs, npc, 8);
+            host_log(lb);
+            continue;
+        }
+        /* one sample of where the UI thread is */
+        CONTEXT c;
+        memset(&c, 0, sizeof(c));
+        c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        const char *ph = g_ui_phase;
+        if (SuspendThread(s_ui_thread) == (DWORD)-1) continue;
+        BOOL got = GetThreadContext(s_ui_thread, &c);
+        ResumeThread(s_ui_thread);
+        if (!got) continue;
+        samples++;
+        tally(phase, 12, &nphase, ph ? ph : "none");
+        char m[48], ml[48], at[48];
+        uintptr_t base = 0, lbase = 0;
+        module_of((uintptr_t)c.Pc, m, sizeof(m), &base);
+        tally(mod, 16, &nmod, m);
+        module_of((uintptr_t)c.Lr, ml, sizeof(ml), &lbase);
+        /* where in the module, to the 256 bytes, and who called (for a
+           pc in ntdll or kernelbase, the lr says what waits) */
+        _snprintf(at, sizeof(at), "%.14s+%x<%.10s+%x", m, (unsigned)(((uintptr_t)c.Pc - base) & ~0xFFu),
+                  ml, (unsigned)(((uintptr_t)c.Lr - lbase) & ~0xFFu));
+        at[sizeof(at) - 1] = 0;
+        tally(pcs, 48, &npc, at);
+    }
+    return 0;
+}
+
 static void perf_start(void)
 {
     static bool started = false;
     if (started) return;
     started = true;
+    g_ui_tid = GetCurrentThreadId();
+    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &s_ui_thread,
+                        0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        HANDLE w = CreateThread(NULL, 64 * 1024, ui_watch_proc, NULL, 0, NULL);
+        if (w) CloseHandle(w);
+    }
     /* XAML's own layout: from the frame's start (Rendering comes first)
        to the end of its layout pass, with how much AzPanel measured */
     static double s_frame_t0, s_render0;
@@ -5281,6 +5514,7 @@ static void perf_start(void)
     Windows::UI::Xaml::Media::CompositionTarget::Rendering +=
         ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
             double now = perf_now_ms();
+            s_ui_beat = now;
             s_frame_t0 = now;
             s_render0 = s_render_acc;
             s_ov0 = g_az_overrides;
@@ -5353,6 +5587,7 @@ static void do_render(void)
 
     /* a XAML call made by a render can come back in here: finish first */
     if (s_in_render) { s_again = true; return; }
+    UiPhase ph("render");
     s_in_render = true;
 
     do {
