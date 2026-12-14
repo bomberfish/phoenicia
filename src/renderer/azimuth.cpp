@@ -6159,8 +6159,11 @@ static void module_of(uintptr_t pc, char *out, size_t n, uintptr_t *base_out)
             return;
         }
     module_of_slow(pc, out, n, base_out);
-    uintptr_t size = *base_out ? image_size(*base_out) : 0;
-    if (size && nknown < 24 && strcmp(out, "?") && strcmp(out, "anon") && strncmp(out, "img@", 4)) {
+    /* only what has a name is a loaded image, with a header to read the
+       size from: memory of any other kind may not even be readable there */
+    if (!*base_out || nknown >= 24 || !strcmp(out, "?") || !strcmp(out, "anon") || !strncmp(out, "img@", 4)) return;
+    uintptr_t size = image_size(*base_out);
+    if (size) {
         known[nknown].lo = *base_out;
         known[nknown].hi = *base_out + size;
         _snprintf(known[nknown].name, sizeof(known[nknown].name), "%s", out);
