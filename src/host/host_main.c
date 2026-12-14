@@ -149,6 +149,12 @@ static void fire_initial_events(void)
         host_send_appearance(dark);
     }
 
+    /* the app is in front */
+    {
+        extern void host_send_app_state(int active);
+        host_send_app_state(1);
+    }
+
     /* EVENT_CONNECTED (312): network connected → true */
     {
         WireWriter w;

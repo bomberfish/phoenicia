@@ -38,6 +38,29 @@ void host_send_appearance(int dark)
     fprintf(stderr, "[appstate] the phone's theme is %s\n", dark ? "dark" : "light");
 }
 
+/* @app {state, onScreen}: whether the app is in front.  The guest holds
+   back what only makes sense while somebody is looking -- marking a channel
+   read when its end is reached, for one -- until it has been told "active".
+   (Leyline mh/j0.java; MainActivity sends "background" from onPause.) */
+void host_send_app_state(int active)
+{
+    WireWriter w;
+    uint8_t *args;
+    size_t args_len;
+    ww_init(&w);
+    ww_object(&w, 2);
+    ww_u16(&w, 548);
+    ww_string_c(&w, active ? "active" : "background");
+    ww_u16(&w, 5858);
+    ww_bool(&w, active ? 1 : 0);
+    args = ww_take(&w, &args_len);
+    if (args) {
+        host_send_event(299, args, args_len, NULL, 0);
+        free(args);
+    }
+    fprintf(stderr, "[appstate] the app is %s\n", active ? "active" : "in the background");
+}
+
 int host_appstate_back_handler(void)
 {
     return s_back_handler;
