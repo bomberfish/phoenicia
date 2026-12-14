@@ -336,12 +336,26 @@ static void handle_send(const FrameHdr *hdr, int is_text)
     id = id_val->v.i32;
 
     {
+        /* The size, and of a text frame the number after "op" (the kind
+           of gateway message): never anything else of what is sent. */
         static int s_sends = 0;
-        if (s_sends < 40) {
+        if (s_sends < 3000) {
             char lb[100];
+            int op = -1;
+            size_t i, n = hdr->body_len < 96 ? hdr->body_len : 96;
+            const char *b = (const char *)hdr->body;
             s_sends++;
-            snprintf(lb, sizeof(lb), "[ws] send id=%d %s %u bytes", (int)id,
-                     is_text ? "text" : "binary", (unsigned)hdr->body_len);
+            for (i = 0; is_text && b && i + 5 < n; i++) {
+                if (memcmp(b + i, "\"op\":", 5) == 0) {
+                    size_t k = i + 5;
+                    op = 0;
+                    while (k < n && b[k] == ' ') k++;
+                    while (k < n && b[k] >= '0' && b[k] <= '9') op = op * 10 + (b[k++] - '0');
+                    break;
+                }
+            }
+            snprintf(lb, sizeof(lb), "[ws] send id=%d %s %u bytes op=%d", (int)id,
+                     is_text ? "text" : "binary", (unsigned)hdr->body_len, op);
             host_log(lb);
         }
     }
