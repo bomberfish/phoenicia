@@ -61,12 +61,56 @@ void host_jni_set_listener(void (*fn)(const char *kind, const char *json)) { g_o
 
 #define SIG_ON_EVENT "(Ljava/lang/String;Ljava/lang/String;)V"
 
-/* ---- unimpl handler ---- */
+/* ---- unimplemented slots ----
+ *
+ * A JNI function the bridge doesn't implement used to abort, so a newer
+ * build of Discord that calls one more of them simply died.  Each slot now
+ * gets its own small function: it logs the slot's index in the JNI
+ * function table (jni.h's order: 4 reserved, then GetVersion is 4), once,
+ * and returns 0 -- NULL, JNI_FALSE or 0, which JNI callers mostly take as
+ * a failure they handle.
+ */
 
-static void jni_unimpl(void)
+static jlong jni_unimpl_at(int slot)
 {
-    fprintf(stderr, "JNI-UNIMPL called\n");
-    abort();
+    static uint8_t s_told[320];
+    if (slot >= 0 && slot < (int)sizeof(s_told) && !s_told[slot]) {
+        s_told[slot] = 1;
+        fprintf(stderr, "JNI-UNIMPL: function %d of the JNI table is not implemented; it returns 0\n", slot);
+    }
+    return 0;
+}
+
+#define JU(a, b, c) static jlong jni_un_##a##b##c(void) { return jni_unimpl_at(a * 100 + b * 10 + c); }
+#define JU10(a, b) JU(a, b, 0) JU(a, b, 1) JU(a, b, 2) JU(a, b, 3) JU(a, b, 4) \
+                   JU(a, b, 5) JU(a, b, 6) JU(a, b, 7) JU(a, b, 8) JU(a, b, 9)
+#define JU100(a) JU10(a, 0) JU10(a, 1) JU10(a, 2) JU10(a, 3) JU10(a, 4) \
+                 JU10(a, 5) JU10(a, 6) JU10(a, 7) JU10(a, 8) JU10(a, 9)
+JU100(0) JU100(1) JU100(2)
+#undef JU
+#define JU(a, b, c) (void *)jni_un_##a##b##c,
+static void *const s_jni_unimpl[300] = { JU100(0) JU100(1) JU100(2) };
+#undef JU
+#undef JU10
+#undef JU100
+
+/* ---- natives the guest registers ----
+ *
+ * A library may hand its Java entry points to RegisterNatives instead of
+ * exporting them by name; these are kept, so that the host can still find
+ * them (host_jni_registered).
+ */
+
+#define MAX_NATIVES 128
+static struct { char cls[96]; char name[64]; void *fn; } g_natives[MAX_NATIVES];
+static int g_nnatives;
+
+void *host_jni_registered(const char *name)
+{
+    int i;
+    for (i = 0; i < g_nnatives; i++)
+        if (strcmp(g_natives[i].name, name) == 0) return g_natives[i].fn;
+    return NULL;
 }
 
 /* ---- registries: classes, methods, fields ---- */
@@ -382,8 +426,15 @@ static jint jni_RegisterNatives(JNIEnv *e, jclass c, const void *methods, jint n
     const NativeMethod *m = (const NativeMethod *)methods;
     (void)e;
     fprintf(stderr, "JNI RegisterNatives: %s count=%d\n", class_name(c), (int)n);
-    for (i = 0; i < n; i++)
+    for (i = 0; i < n; i++) {
         fprintf(stderr, "  native: %s %s -> %p\n", m[i].name, m[i].sig, m[i].fn);
+        if (g_nnatives < MAX_NATIVES && m[i].name) {
+            snprintf(g_natives[g_nnatives].cls, sizeof(g_natives[0].cls), "%s", class_name(c));
+            snprintf(g_natives[g_nnatives].name, sizeof(g_natives[0].name), "%s", m[i].name);
+            g_natives[g_nnatives].fn = m[i].fn;
+            g_nnatives++;
+        }
+    }
     return JNI_OK;
 }
 
@@ -954,8 +1005,8 @@ void jni_shim_init(void)
 #endif
 
     n = sizeof(g_funcs) / sizeof(void *);
-    for (i = 0; i < n; i++)
-        ((void **)&g_funcs)[i] = (void *)jni_unimpl;
+    for (i = 0; i < n && i < (int)(sizeof(s_jni_unimpl) / sizeof(s_jni_unimpl[0])); i++)
+        ((void **)&g_funcs)[i] = s_jni_unimpl[i];
 
     g_funcs.GetVersion = jni_GetVersion;
     g_funcs.DefineClass = jni_DefineClass;

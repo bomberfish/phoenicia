@@ -534,7 +534,16 @@ static void *get_trap_stub(const char *name)
         g_trap_pool = (uint8_t*)exec_alloc(MAX_TRAP_STUBS * TRAP_STUB_SIZE, "trap stubs");
         if (!g_trap_pool) return NULL;
     }
-    if (g_trap_count >= MAX_TRAP_STUBS) return NULL;
+    /* past the pool's end, every further import shares its last stub, which
+       logs one name for them all: still a logged call, never a jump to 0 */
+    if (g_trap_count >= MAX_TRAP_STUBS - 1) {
+        if (g_trap_count == MAX_TRAP_STUBS - 1) {
+            host_log("[elf] trap stubs full: further unresolved imports share one");
+            name = "(an unresolved import past the trap pool)";
+        } else {
+            return g_trap_index[MAX_TRAP_STUBS - 1].addr;
+        }
+    }
 
     st = g_trap_pool + g_trap_count * TRAP_STUB_SIZE;
     hw = (uint16_t*)st;
@@ -2477,6 +2486,36 @@ void *wp_load_elf(const char *path)
 void *wp_dlsym(void *handle, const char *name)
 {
     return elf_dlsym((elf_soinfo_t *)handle, name);
+}
+
+/* The first defined symbol whose name ends in suffix, by a walk of the
+   whole table: for a name whose prefix a new build may change (a Java
+   package).  *found gets the name. */
+void *wp_dlsym_suffix(void *handle, const char *suffix, const char **found)
+{
+    elf_soinfo_t *h = (elf_soinfo_t *)handle;
+    size_t sl, n, i;
+    if (!h || !suffix || h->is_64bit || !h->symtab32 || !h->strtab) return NULL;
+    sl = strlen(suffix);
+    if (h->sysv_hash)
+        n = h->sysv_hash[1];
+    else if ((uintptr_t)h->strtab > (uintptr_t)h->symtab32)
+        n = ((uintptr_t)h->strtab - (uintptr_t)h->symtab32) / sizeof(Elf32_Sym);   /* .dynsym runs up to .dynstr */
+    else
+        return NULL;
+    if (n > 1000000) return NULL;
+    for (i = 1; i < n; i++) {
+        const Elf32_Sym *s = &h->symtab32[i];
+        const char *nm = h->strtab + s->st_name;
+        size_t nl;
+        if (s->st_shndx == SHN_UNDEF || !s->st_value) continue;
+        nl = strlen(nm);
+        if (nl >= sl && memcmp(nm + nl - sl, suffix, sl) == 0) {
+            if (found) *found = nm;
+            return (void *)((uintptr_t)h->base + s->st_value);
+        }
+    }
+    return NULL;
 }
 
 /* ========================================================================

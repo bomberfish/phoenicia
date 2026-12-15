@@ -27,6 +27,9 @@ jobject host_context_obj(void);
 jobject host_listener_obj(void);
 void host_jni_set_listener(void (*fn)(const char *kind, const char *json));
 
+/* A native the guest handed to RegisterNatives, by method name; NULL if none. */
+void *host_jni_registered(const char *name);
+
 void jni_shim_init(void);
 
 #ifdef __cplusplus

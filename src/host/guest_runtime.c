@@ -33,6 +33,7 @@ extern void host_log(const char *msg);
 extern void *wp_load_elf(const char *path);
 extern void *wp_dlsym(void *handle, const char *name);
 extern int elf_module_range(const char *name, uintptr_t *base, size_t *size);
+extern void *wp_dlsym_suffix(void *handle, const char *suffix, const char **found);
 #define DL_OPEN(path)      wp_load_elf(path)
 #define DL_SYM(h, name)    wp_dlsym(h, name)
 #define DL_ERROR()          "load failed"
@@ -61,7 +62,29 @@ static void *resolve_entry(void *lib, const char *suffix)
     if (sym) return sym;
     snprintf(buf, sizeof(buf),
              "Java_com_discord_nativeapp_bridge_WasmRuntime_%s", suffix);
-    return DL_SYM(lib, buf);
+    sym = DL_SYM(lib, buf);
+    if (sym) return sym;
+#ifdef _WIN32
+    /* a build that moves WasmRuntime to another Java package */
+    {
+        const char *found = NULL;
+        snprintf(buf, sizeof(buf), "_WasmRuntime_%s", suffix);
+        sym = wp_dlsym_suffix(lib, buf, &found);
+        if (sym) {
+            char lb[300];
+            snprintf(lb, sizeof(lb), "[guest] %s found as %s", suffix, found);
+            host_log(lb);
+            return sym;
+        }
+    }
+#endif
+    /* a build that registers its natives instead of exporting them */
+    sym = host_jni_registered(suffix);
+    if (sym) {
+        snprintf(buf, sizeof(buf), "[guest] %s found among the registered natives", suffix);
+        host_log(buf);
+    }
+    return sym;
 }
 
 struct GuestRuntime {
@@ -123,22 +146,6 @@ int guest_runtime_start(GuestRuntime *rt, const char *so_path,
     }
     host_log("[guest] host LINK-OK");
 
-    /* Resolve WasmRuntime entry points from the host lib */
-    create       = (fn_create)resolve_entry(rt->host_lib, "nativeCreateLinked");
-    start        = (fn_start)resolve_entry(rt->host_lib, "nativeStart");
-    rt->dispatch = (fn_dispatch)resolve_entry(rt->host_lib, "nativeDispatch");
-    rt->destroy  = (fn_destroy)resolve_entry(rt->host_lib, "nativeDestroy");
-
-    if (!create || !start || !rt->dispatch || !rt->destroy) {
-        char logbuf[256];
-        snprintf(logbuf, sizeof(logbuf),
-                 "[guest] LINK-FAIL: entry missing c=%p s=%p d=%p D=%p",
-                 (void*)create, (void*)start,
-                 (void*)rt->dispatch, (void*)rt->destroy);
-        host_log(logbuf);
-        return -1;
-    }
-    host_log("[guest] WasmRuntime symbols resolved");
 
     /*
      * Step 2: Resolve JNI_OnLoad. Try the host lib first; if not there,
@@ -176,6 +183,24 @@ int guest_runtime_start(GuestRuntime *rt, const char *so_path,
     }
     if (version < 0) return -1;
 
+    /* Resolve WasmRuntime entry points from the host lib, once JNI_OnLoad
+       has run: a build may register them rather than export them */
+    create       = (fn_create)resolve_entry(rt->host_lib, "nativeCreateLinked");
+    start        = (fn_start)resolve_entry(rt->host_lib, "nativeStart");
+    rt->dispatch = (fn_dispatch)resolve_entry(rt->host_lib, "nativeDispatch");
+    rt->destroy  = (fn_destroy)resolve_entry(rt->host_lib, "nativeDestroy");
+
+    if (!create || !start || !rt->dispatch || !rt->destroy) {
+        char logbuf[256];
+        snprintf(logbuf, sizeof(logbuf),
+                 "[guest] LINK-FAIL: entry missing c=%p s=%p d=%p D=%p",
+                 (void*)create, (void*)start,
+                 (void*)rt->dispatch, (void*)rt->destroy);
+        host_log(logbuf);
+        return -1;
+    }
+    host_log("[guest] WasmRuntime symbols resolved");
+
 #ifdef _WIN32
     /* libapp.so is in memory now: check that its wire tables are the ones
        the host's numbers were written against (guest_check.c) */
@@ -200,6 +225,17 @@ int guest_runtime_start(GuestRuntime *rt, const char *so_path,
         typedef jobject (*fn_app_loaded)(JNIEnv *, jclass, jstring);
         fn_app_loaded app_loaded = (fn_app_loaded)DL_SYM(rt->host_lib,
             "Java_com_discord_nativeapp_leyline_bridge_AppLibrary_nativeLoaded");
+#ifdef _WIN32
+        if (!app_loaded) {
+            const char *found = NULL;
+            app_loaded = (fn_app_loaded)wp_dlsym_suffix(rt->host_lib, "_AppLibrary_nativeLoaded", &found);
+            if (app_loaded) {
+                char lb[300];
+                snprintf(lb, sizeof(lb), "[guest] AppLibrary.nativeLoaded found as %s", found);
+                host_log(lb);
+            }
+        }
+#endif
         if (app_loaded) {
             JNIEnv *env = host_env();
             jstring jpath = (*env)->NewStringUTF(env, app_path);
