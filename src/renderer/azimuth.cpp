@@ -2159,7 +2159,20 @@ static void press_layer_attach(void)
  * came to, not by moving the view.  The view is the finger's while it
  * drags, and moving it then (ChangeView) is what made the list jump about
  * as it was scrolled; the spacer above is a guess anyway, and is put right
- * (with the view moved to match) only at the top, when the finger is off. */
+ * (with the view moved to match) only at the top, when the finger is off.
+ *
+ * The spacers are as tall as the rows they stand for were when last seen:
+ * each row's height is kept by its place in the list (and the places moved
+ * along when rows come in or go above, which a row in the window before and
+ * after tells), and only a row never seen is the average.  Taken from the
+ * average of the window alone, every move of the window changed the length
+ * of the whole list by tens of rows' worth of rounding: the scroll bar
+ * jumped and the end of the list was never where it had been.
+ *
+ * Nothing moves the view while a finger (or its fling, or one of our own
+ * animated moves) does: what would have is kept for when it stops.  When
+ * the rows above the held one come to more than the spacer above has room
+ * for, they reach above the top for that long (a negative margin). */
 
 struct ListState {
     ScrollViewer^ sv;
@@ -2189,6 +2202,16 @@ struct ListState {
     bool          lead_abs;     /* the spacer above is set from the guess (not held to the rows) */
     bool          manip;        /* a finger (or what it set going) moves the view */
     bool          fix_due;      /* the spacer above is to be put right when it stops */
+    StackPanel^   rows;
+    std::map<int32_t, double> hc;       /* row heights seen, by place in the list */
+    double        hsum;                 /* their sum and number: the average */
+    int           hn;
+    std::map<void *, int32_t> was_at;   /* the rows' places when last looked at */
+    int32_t       last_count;
+    bool          going;        /* an animated move of ours is under way */
+    double        going_to;
+    ULONGLONG     going_until;
+    double        last_off;     /* the offset of the last view change */
 };
 static std::map<int32_t, ListState> s_lists;
 
@@ -2207,7 +2230,104 @@ static double fe_outer_height(FrameworkElement^ fe)
    has just changed, an element's transform still tells the old place. */
 static double list_rows_top(ListState &L)
 {
-    return L.outer->Margin.Top + L.lead->ActualHeight - L.sv->VerticalOffset;
+    return L.outer->Margin.Top + L.lead->ActualHeight + L.rows->Margin.Top - L.sv->VerticalOffset;
+}
+
+/* A row's height: as it was seen, or the average for one never seen. */
+static double list_row_h(const ListState &L, int32_t idx)
+{
+    auto f = L.hc.find(idx);
+    return f != L.hc.end() ? f->second : L.est;
+}
+
+/* The height of the rows [a, b), by list_row_h. */
+static double list_span(const ListState &L, int32_t a, int32_t b)
+{
+    if (b <= a) return 0;
+    double known = 0;
+    int32_t nknown = 0;
+    for (auto it = L.hc.lower_bound(a); it != L.hc.end() && it->first < b; ++it) {
+        known += it->second;
+        nknown++;
+    }
+    return known + (double)(b - a - nknown) * L.est;
+}
+
+/* The room above the rows: the spacer, or (below zero) how far the rows
+   reach above the top while the view may not be moved. */
+static double list_above(ListState &L)
+{
+    return L.lead->Height + L.rows->Margin.Top;
+}
+
+static void list_put_above(ListState &L, double want)
+{
+    Thickness m = L.rows->Margin;
+    if (want >= 0) {
+        L.lead->Height = want;
+        if (m.Top != 0) { m.Top = 0; L.rows->Margin = m; }
+    } else {
+        L.lead->Height = 0;
+        m.Top = want;
+        L.rows->Margin = m;
+        L.fix_due = true;               /* folded in when the view is free */
+    }
+}
+
+/* Moves the view, and says so (a list that jumps is otherwise a mystery). */
+static void list_move(int32_t id, ListState &L, double to, bool instant, const char *why)
+{
+    static int s_said = 0;
+    if (s_said < 300) {
+        char lb[160];
+        s_said++;
+        _snprintf(lb, sizeof(lb), "[azimuth] list %d moves the view %.0f -> %.0f (%s)%s",
+                  (int)id, L.sv->VerticalOffset, to, why, L.manip ? " while it moved" : "");
+        lb[sizeof(lb) - 1] = 0;
+        host_log(lb);
+    }
+    L.sv->ChangeView(nullptr, to, nullptr, instant);
+}
+
+/* Notes the heights of the rows here by their places, after moving the
+   heights already noted along with the rows, if rows came in or went
+   above them since. */
+static void list_note_heights(ListState &L, Panel^ rows)
+{
+    unsigned int n = rows->Children->Size;
+    /* the places moved by what most of the rows that were here before
+       moved by */
+    std::map<int32_t, int> deltas;
+    for (unsigned int i = 0; i < n; i++) {
+        auto was = L.was_at.find((void *)rows->Children->GetAt(i));
+        if (was != L.was_at.end()) deltas[L.first + (int32_t)i - was->second]++;
+    }
+    int32_t delta = 0;
+    int best = 0;
+    for (auto it = deltas.begin(); it != deltas.end(); ++it)
+        if (it->second > best) { best = it->second; delta = it->first; }
+    if (best > 0 && delta != 0) {
+        std::map<int32_t, double> moved;
+        for (auto it = L.hc.begin(); it != L.hc.end(); ++it)
+            if (it->first + delta >= 0) moved[it->first + delta] = it->second;
+        L.hc.swap(moved);
+    } else if (best == 0 && L.count != L.last_count && !L.hc.empty()) {
+        L.hc.clear();                   /* a different list: nothing to go by */
+    }
+    if (L.hc.size() > 4000) L.hc.clear();
+    L.last_count = L.count;
+    L.was_at.clear();
+    for (unsigned int i = 0; i < n; i++) {
+        auto el = rows->Children->GetAt(i);
+        L.was_at[(void *)el] = L.first + (int32_t)i;
+        auto fe = dynamic_cast<FrameworkElement^>(el);
+        if (fe && fe->ActualHeight > 0) L.hc[L.first + (int32_t)i] = fe_outer_height(fe);
+    }
+    double sum = 0;
+    for (auto it = L.hc.begin(); it != L.hc.end(); ++it) sum += it->second;
+    L.hsum = sum;
+    L.hn = (int)L.hc.size();
+    if (L.hn > 0) L.est = L.hsum / L.hn;
 }
 
 /* Top of one row in the viewport.  False if it is not among the rows. */
@@ -2234,23 +2354,12 @@ static bool list_spacers(const ViewNode *node, Realized &r, ListState &L, bool l
     L.nrows = (int32_t)r.container->Children->Size;
     L.count = prop_number(node, RK_COUNT, &v) ? (int32_t)v : L.first + L.nrows;
     if (L.count < L.first + L.nrows) L.count = L.first + L.nrows;
-    /* what a row that is not here is taken to be: the average of the rows
-       that have been laid out (not the panel's height over its children:
-       the height is of the last layout, the children of now) */
-    {
-        double sum = 0;
-        int laid = 0;
-        for (int32_t i = 0; i < L.nrows; i++) {
-            auto fe = dynamic_cast<FrameworkElement^>(r.container->Children->GetAt((unsigned)i));
-            if (fe && fe->ActualHeight > 0) { sum += fe_outer_height(fe); laid++; }
-        }
-        if (laid > 0) L.est = sum / laid;
-    }
-    double lead = L.first * L.est;
-    double trail = (L.count - L.first - L.nrows) * L.est;
+    list_note_heights(L, r.container);
+    double lead = list_span(L, 0, L.first);
+    double trail = list_span(L, L.first + L.nrows, L.count);
     bool changed = false;
-    if (lead_too && (fabs(L.lead->Height - lead) >= 0.5 || L.lead->Height != L.lead->Height)) {
-        L.lead->Height = lead;
+    if (lead_too && (fabs(list_above(L) - lead) >= 0.5 || L.lead->Height != L.lead->Height)) {
+        list_put_above(L, lead);
         changed = true;
     }
     if (fabs(L.trail->Height - trail) >= 0.5 || L.trail->Height != L.trail->Height) {
@@ -2448,7 +2557,7 @@ static void list_goto(int32_t id, Realized &r, ListState &L)
         to = L.sv->ScrollableHeight;
         /* at once, not by an animation: while one runs the view is not at
            its end, and rows arriving then would unpin it */
-        if (now < to - 0.5) L.sv->ChangeView(nullptr, to, nullptr, true);
+        if (now < to - 0.5) list_move(id, L, to, true, "to its last row");
         _snprintf(lb, sizeof(lb), "[azimuth] list %d scrolls to its last row %d: to the end, offset %.0f -> %.0f",
                   (int)id, (int)index, now, to);
         lb[sizeof(lb) - 1] = 0;
@@ -2460,15 +2569,15 @@ static void list_goto(int32_t id, Realized &r, ListState &L)
     bool laid = false;                      /* the row is here, with a size */
     if (index < L.first) {
         /* the spacer above stands for rows first-1 back to 0, from its bottom */
-        top = L.outer->Margin.Top + L.lead->ActualHeight - (L.first - index) * est;
+        top = L.outer->Margin.Top + L.lead->ActualHeight + L.rows->Margin.Top - list_span(L, index, L.first);
         if (top < L.outer->Margin.Top) top = L.outer->Margin.Top;
     } else {
         /* past the rows before the window, and the rows here up to it */
-        top = L.outer->Margin.Top + L.lead->ActualHeight;
+        top = L.outer->Margin.Top + L.lead->ActualHeight + L.rows->Margin.Top;
         int32_t here = (int32_t)r.container->Children->Size;
         for (int32_t i = 0; i < here && L.first + i <= index; i++) {
             auto fe = dynamic_cast<FrameworkElement^>(r.container->Children->GetAt((unsigned)i));
-            double h = fe && fe->ActualHeight > 0 ? fe_outer_height(fe) : est;
+            double h = fe && fe->ActualHeight > 0 ? fe_outer_height(fe) : list_row_h(L, L.first + i);
             if (L.first + i == index) {
                 height = h;
                 laid = fe && fe->ActualHeight > 0;
@@ -2476,7 +2585,7 @@ static void list_goto(int32_t id, Realized &r, ListState &L)
                 top += h;
             }
         }
-        if (index >= L.first + here) top += (index - L.first - here) * est;
+        if (index >= L.first + here) top += list_span(L, L.first + here, index);
     }
     /* done with once its row has been aimed at for what it is, or after a
        few guesses */
@@ -2492,7 +2601,17 @@ static void list_goto(int32_t id, Realized &r, ListState &L)
     if (to < 0) to = 0;
     L.pinned = false;
     L.has_anchor = false;
-    if (fabs(to - now) >= 0.5) L.sv->ChangeView(nullptr, to, nullptr, !animated);
+    if (fabs(to - now) >= 0.5) {
+        /* while it runs the view is on its way, not at its end: it is not
+           pinned there again by passing it, nor moved by a settle */
+        L.at_top = false;               /* it is leaving the top, not kept there */
+        if (animated) {
+            L.going = true;
+            L.going_to = to;
+            L.going_until = GetTickCount64() + 1500;
+        }
+        L.sv->ChangeView(nullptr, to, nullptr, !animated);
+    }
     _snprintf(lb, sizeof(lb), "[azimuth] list %d scrolls to row %d (%s): offset %.0f -> %.0f", (int)id, (int)index,
               laid ? "laid out" : "by a guess", now, to);
     lb[sizeof(lb) - 1] = 0;
@@ -2517,36 +2636,42 @@ static void list_settle(int32_t id)
     view_tree_unlock();
     if (!node || changed) return;           /* laid out again shortly */
 
+    bool busy = L.manip || L.going;     /* the view is not ours to move */
     if (L.stick_end && L.pinned) {
-        if (L.sv->VerticalOffset < L.sv->ScrollableHeight - 0.5)
-            L.sv->ChangeView(nullptr, L.sv->ScrollableHeight, nullptr, true);
+        if (L.sv->VerticalOffset < L.sv->ScrollableHeight - 0.5) {
+            if (busy) L.fix_due = true;
+            else list_move(id, L, L.sv->ScrollableHeight, true, "kept to its end");
+        }
     } else if (L.at_top && !L.goto_due) {
-        if (L.sv->VerticalOffset > 0.5)
-            L.sv->ChangeView(nullptr, 0.0, nullptr, true);
+        if (L.sv->VerticalOffset > 0.5) {
+            if (busy) L.fix_due = true;
+            else list_move(id, L, 0.0, true, "kept at its top");
+        }
     } else if (L.has_anchor) {
         auto row = L.anchor.Resolve<FrameworkElement>();
         double top = 0;
         if (row && list_row_top(L, r.container, row, &top) && fabs(top - L.anchor_top) >= 0.5) {
             /* the rows above it came to more or less than before: the
                spacer above gives or takes the difference, and the row is
-               where it was with the view unmoved */
-            double lead = L.lead->Height, want = lead - (top - L.anchor_top);
-            if (want >= 0) {
-                L.lead->Height = want;
+               where it was with the view unmoved (reaching above the top,
+               if there is not room enough, while the view may not move) */
+            double want = list_above(L) - (top - L.anchor_top);
+            if (want >= 0 || busy) {
+                list_put_above(L, want);
                 return;                     /* laid out again shortly, then the rest */
             }
             /* not room enough above: the spacer goes, and the view moves
                by the rest */
-            L.lead->Height = 0;
-            L.sv->ChangeView(nullptr, L.sv->VerticalOffset - want, nullptr, true);
+            list_put_above(L, 0);
+            list_move(id, L, L.sv->VerticalOffset - want, true, "more above than room");
         } else if (!row || !list_row_top(L, r.container, row, &top)) {
             /* the row held is gone (the window jumped far): the spacer
-               above is the guess again */
+               above is what the rows before the window were */
             L.has_anchor = false;
             L.lead_abs = true;
-            double lead = L.first * L.est;
-            if (fabs(L.lead->Height - lead) >= 0.5) {
-                L.lead->Height = lead;
+            double lead = list_span(L, 0, L.first);
+            if (fabs(list_above(L) - lead) >= 0.5) {
+                list_put_above(L, lead);
                 return;                     /* laid out again shortly */
             }
         }
@@ -2554,16 +2679,26 @@ static void list_settle(int32_t id)
     L.settle = false;
     L.has_anchor = false;
     L.lead_abs = false;
+    /* rows reaching above the top: folded in, the view moving down as much */
+    if (L.rows->Margin.Top < -0.5) {
+        if (busy) L.fix_due = true;
+        else {
+            double m = L.rows->Margin.Top;
+            list_put_above(L, 0);
+            list_move(id, L, L.sv->VerticalOffset - m, true, "rows above the top let in");
+            return;
+        }
+    }
     /* every row from the first is here, and the spacer above still holds
        room for rows that are not: it goes, the view moving up as much
        (when the finger is off: the view is its while it drags) */
     if (L.first == 0 && L.lead->Height > 0.5) {
-        if (L.manip) L.fix_due = true;
+        if (busy) L.fix_due = true;
         else {
             double lead = L.lead->Height, off = L.sv->VerticalOffset - lead;
             L.lead->Height = 0;
             if (off < 0) off = 0;
-            L.sv->ChangeView(nullptr, off, nullptr, true);
+            list_move(id, L, off, true, "no rows above the first");
         }
     }
     list_goto(id, r, L);
@@ -2604,11 +2739,11 @@ static void list_changed(const ViewNode *node, Realized &r, bool fresh)
             auto fe = dynamic_cast<FrameworkElement^>(r.container->Children->GetAt(i));
             if (!fe) continue;
             if (fe == row) { found = true; break; }
-            above += fe->ActualHeight > 0 ? fe_outer_height(fe) : L.est;
+            above += fe->ActualHeight > 0 ? fe_outer_height(fe) : list_row_h(L, L.first + (int32_t)i);
         }
         if (found) {
             double lead = L.anchor_top - L.outer->Margin.Top + L.sv->VerticalOffset - above;
-            if (lead >= 0 && fabs(lead - L.lead->Height) >= 0.5) L.lead->Height = lead;
+            if (fabs(lead - list_above(L)) >= 0.5) list_put_above(L, lead);
         }
     }
     L.settle = true;
@@ -2619,8 +2754,25 @@ static void list_view_changed(int32_t id, bool intermediate)
     auto it = s_lists.find(id);
     if (it == s_lists.end()) return;
     ListState &L = it->second;
-    if (!L.settle)
-        L.pinned = L.sv->VerticalOffset >= L.sv->ScrollableHeight - 2;
+    double off = L.sv->VerticalOffset;
+    if (L.going && ((!intermediate && fabs(off - L.going_to) < 2) || GetTickCount64() > L.going_until))
+        L.going = false;
+    if (!L.settle && !L.going)
+        L.pinned = off >= L.sv->ScrollableHeight - 2;
+    /* a view that comes to rest far from where it last was: moved by
+       something other than a finger */
+    if (!intermediate && fabs(off - L.last_off) > 150) {
+        static int s_said = 0;
+        if (s_said < 100) {
+            char lb[140];
+            s_said++;
+            _snprintf(lb, sizeof(lb), "[azimuth] list %d: the view came to rest at %.0f, last seen at %.0f (extent %.0f)",
+                      (int)id, off, L.last_off, L.sv->ExtentHeight);
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+        }
+    }
+    L.last_off = off;
     /* (8.1 on the phone has no DirectManipulationStarted: a view that
        tells of in-between places is moving, a finger's or its fling's) */
     L.manip = intermediate;
@@ -2683,6 +2835,14 @@ static void list_create(int32_t id, Realized &r)
     L.lead_abs = true;
     L.manip = false;
     L.fix_due = false;
+    L.rows = rows;
+    L.hsum = 0;
+    L.hn = 0;
+    L.last_count = 0;
+    L.going = false;
+    L.going_to = 0;
+    L.going_until = 0;
+    L.last_off = 0;
 
     L.sv->ViewChanged += ref new Windows::Foundation::EventHandler<ScrollViewerViewChangedEventArgs^>(
         [id](Object^, ScrollViewerViewChangedEventArgs^ e) {
