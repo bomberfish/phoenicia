@@ -2428,7 +2428,9 @@ static void list_report(int32_t id, bool scrolling, bool force)
     unsigned int n = r.container->Children->Size;
     for (unsigned int i = 0; i < n; i++) {
         auto fe = dynamic_cast<FrameworkElement^>(r.container->Children->GetAt(i));
-        double h = fe ? fe_outer_height(fe) : 0;
+        /* a row not laid out yet is as tall as it was, not nothing */
+        double h = fe && fe->ActualHeight > 0 ? fe_outer_height(fe)
+                 : fe && fe->Visibility == Visibility::Collapsed ? 0 : list_row_h(L, L.first + (int32_t)i);
         if (top + h > 0 && top < vh) {
             if (start < 0) start = L.first + (int32_t)i;
             end = L.first + (int32_t)i + 1;
@@ -2703,7 +2705,7 @@ static void list_settle(int32_t id)
     }
     list_goto(id, r, L);
     list_tell_offset(id, L);
-    list_report(id, false, false);
+    list_report(id, L.manip, false);
 }
 
 /* The rows or the list's own props changed. */
@@ -2782,7 +2784,12 @@ static void list_view_changed(int32_t id, bool intermediate)
         L.outer->InvalidateMeasure();
     }
     list_tell_offset(id, L);
-    list_report(id, intermediate, !intermediate);
+    /* Rows that changed and are not laid out yet tell nothing true of what
+       is on screen: the report waits for list_settle.  Made from them, a
+       window that had grown by sixty rows read as the view being at the
+       end, the guest moved its window there, and the rows on screen were
+       taken away and brought back: the list jumped as it was flung. */
+    if (!L.settle) list_report(id, intermediate, !intermediate);
     if (!intermediate)
         host_list_event(id, "scrollSettle");
 }
