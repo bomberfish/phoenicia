@@ -30,7 +30,7 @@ static volatile LONG s_phone_accent = 1;
 static volatile LONG s_rounding = 3;
 static volatile LONG s_system_emoji = 1;
 static volatile LONG s_avatars_follow = 0;
-static volatile LONG s_haptics = 0;
+static volatile LONG s_haptics = 1;
 static volatile LONG s_voice = -1;      /* not read yet */
 static volatile LONG s_egl = -1;        /* not read yet */
 static volatile LONG s_links_browser = 0;
@@ -418,7 +418,7 @@ static void open_view(void)
                "How round the corners of cards, buttons and pictures are. With less or more, circles and pills stay as they are; with none, everything is square.",
                rounding, 4, chosen, set_rounding);
     add_toggle(list, "Vibration",
-               "On, the phone gives a short buzz where Discord's own apps give haptic feedback: a long press, a swipe to reply reaching its mark, a switch flipped. Off by default; switching it on gives one buzz as a sample.",
+               "On, the phone gives a short buzz where Discord's own apps give haptic feedback: a long press, a swipe to reply reaching its mark, a switch flipped. Switching it on gives one buzz as a sample.",
                s_haptics != 0, set_haptics);
     add_toggle(list, "Avatars follow the corners",
                "Off, profile pictures stay round whatever is chosen above. On, they take that setting too, and avatar decorations, which are drawn to sit around a round picture, are left out where it makes the pictures less than round.",
@@ -493,7 +493,7 @@ extern "C" void phx_settings_attach(void *page, void *overlay)
     InterlockedExchange(&s_phone_accent, read_flag(KEY_PHONE_ACCENT, true) ? 1 : 0);
     InterlockedExchange(&s_system_emoji, read_flag(KEY_SYSTEM_EMOJI, true) ? 1 : 0);
     InterlockedExchange(&s_avatars_follow, read_flag(KEY_AVATARS_FOLLOW, false) ? 1 : 0);
-    InterlockedExchange(&s_haptics, read_flag(KEY_HAPTICS, false) ? 1 : 0);
+    InterlockedExchange(&s_haptics, read_flag(KEY_HAPTICS, true) ? 1 : 0);
     InterlockedExchange(&s_links_browser, read_flag(KEY_LINKS_BROWSER, false) ? 1 : 0);
     InterlockedExchange(&s_no_gift, read_flag(KEY_NO_GIFT, false) ? 1 : 0);
     wp_haptics_enable(s_haptics != 0);
