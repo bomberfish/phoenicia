@@ -28,6 +28,22 @@ uint8_t *phx_webp_decode(const uint8_t *data, size_t n, int want_w, int *w, int 
 
 void phx_webp_free(uint8_t *pixels);
 
+/* The same picture as a BMP file (32-bit BGRA, top-down, the alpha in a
+   BITMAPV5HEADER's mask), decoded straight into memory that alloc gives
+   (alloc(ctx, size) returns size bytes, or NULL).  A BMP costs the phone a
+   copy to show, where a PNG would cost an encode and a decode.  It is
+   scaled to want_w wide, or else to want_h high, if smaller (0: neither).
+   Returns the file's size, 0 if it did not decode; sets *w, *h and *alpha
+   (1 if the picture has transparency). */
+size_t phx_webp_decode_bmp(const uint8_t *data, size_t n, int want_w, int want_h,
+                           uint8_t *(*alloc)(void *ctx, size_t size), void *ctx,
+                           int *w, int *h, int *alpha);
+
+/* A BMP header for w x h such pixels, rows w * 4 bytes apart, into out
+   (PHX_BMP_HEADER bytes); the pixels follow it. */
+#define PHX_BMP_HEADER 144
+void phx_bmp_header(uint8_t *out, int w, int h);
+
 #ifdef __cplusplus
 }
 #endif
