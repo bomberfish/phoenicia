@@ -1,0 +1,17 @@
+libwebp 1.6.0, its decoder only
+================================
+
+From https://github.com/webmproject/libwebp/archive/refs/tags/v1.6.0.tar.gz
+(sha256 93a852c2b3efafee3723efd4636de855b46f9fe1efddd607e1f42f60fc8f2136),
+unchanged.  BSD licence: COPYING, with the patent grant in PATENTS.
+
+Kept: src/webp (the public headers), src/dec, src/demux (demux.c and
+anim_decode.c, for an animation's first frame), and of src/dsp and
+src/utils the files libwebp's own Makefile.am lists for the decoder
+(COMMON_SOURCES, and the NEON ones: MSVC for ARM turns NEON on by itself,
+in dsp/cpu.h).  The encoder, mux, sharpyuv, the tools and the tests are
+left out.
+
+Built with no config.h, so without threads (WEBP_USE_THREAD unset): the
+phone's store apps may not make their own.  Used by
+src/platform/webp_decode.c.

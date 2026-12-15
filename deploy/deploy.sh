@@ -80,6 +80,17 @@ if [ "$SKIP_SYNC" -eq 0 ] && [ "$SKIP_BUILD" -eq 0 ]; then
         fi
     done
 
+    # third-party sources (libwebp): built in place, outside src (their
+    # names, dec.c, utils.h, would meet the same-name copy below); the whole
+    # tree is copied when anything in it changes
+    if [ -d third_party ]; then
+        sum=$(find third_party -type f | LC_ALL=C sort | xargs cat | (md5 -q 2>/dev/null || md5sum | cut -d' ' -f1))
+        if [ "$(cat "$LOCAL_OUT/.synced/third_party" 2>/dev/null)" != "$sum" ]; then
+            scp -q -r third_party "$VM_HOST:C:/phoenicia/" && echo "$sum" > "$LOCAL_OUT/.synced/third_party"
+            echo "  synced: third_party"
+        fi
+    fi
+
     # Copy each file over the same-named one under C:\phoenicia\src. This
     # must stay on one line: cmd.exe (the VM's ssh shell) ends the command
     # at the first newline, which silently skipped the whole copy.
