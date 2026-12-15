@@ -13,7 +13,9 @@
 #include "wp_haptics.h"
 #include "wp_clipboard.h"
 
+#include <math.h>
 #include <string>
+#include <vector>
 
 using namespace Platform;
 using namespace Windows::Foundation;
@@ -265,10 +267,62 @@ static void add_toggle(StackPanel^ list, String^ header, String^ detail, bool on
 }
 
 /* A slider with a few named stops: its header with the current stop's
-   name beside it, the slider, and a line of explanation. */
+   name beside it, the slider, and a line of explanation.
+
+   The slider is drawn here rather than being the phone's Slider: that one,
+   in a page that scrolls, lost its drags to the scrolling (only a tap on
+   a stop moved it) and showed its track without the accent colour.  This
+   one is the phone's look -- a bar, the part up to the thumb in the
+   accent colour, a mark at each stop -- and takes the finger for itself
+   from the moment it goes down on it, so a drag along it moves the thumb
+   from stop to stop. */
+struct Steps {
+    int count, chosen;
+    Grid^ box;
+    Windows::UI::Xaml::Shapes::Rectangle^ fill;
+    Windows::UI::Xaml::Shapes::Rectangle^ thumb;
+    std::vector<Windows::UI::Xaml::Shapes::Rectangle^> ticks;
+    TextBlock^ current;
+    const wchar_t *const *names;
+    void (*changed)(int);
+};
+
+#define STEPS_THUMB 12.0       /* the thumb's width; the stops sit inside the bar by half of it */
+
+static double steps_x(const Steps *st, int stop)
+{
+    double w = st->box->ActualWidth - STEPS_THUMB;
+    if (w < 1 || st->count < 2) return STEPS_THUMB / 2;
+    return STEPS_THUMB / 2 + w * stop / (st->count - 1);
+}
+
+static void steps_draw(Steps *st)
+{
+    double x = steps_x(st, st->chosen);
+    st->fill->Width = x > 0 ? x : 0;
+    st->thumb->Margin = Thickness(x - STEPS_THUMB / 2, 0, 0, 0);
+    for (int i = 0; i < (int)st->ticks.size(); i++)
+        st->ticks[i]->Margin = Thickness(steps_x(st, i) - 1, 0, 0, 0);
+}
+
+static void steps_pick(Steps *st, double px)
+{
+    double w = st->box->ActualWidth - STEPS_THUMB;
+    if (w < 1 || st->count < 2) return;
+    int stop = (int)floor((px - STEPS_THUMB / 2) / w * (st->count - 1) + 0.5);
+    if (stop < 0) stop = 0;
+    if (stop > st->count - 1) stop = st->count - 1;
+    if (stop == st->chosen) return;
+    st->chosen = stop;
+    st->current->Text = ref new String(st->names[stop]);
+    steps_draw(st);
+    st->changed(stop);
+}
+
 static void add_steps(StackPanel^ list, String^ header, String^ detail,
                       const wchar_t *const *names, int count, int chosen, void (*changed)(int))
 {
+    using Windows::UI::Xaml::Shapes::Rectangle;
     if (chosen < 0 || chosen >= count) chosen = 0;
 
     auto head = ref new Grid();
@@ -284,29 +338,84 @@ static void add_steps(StackPanel^ list, String^ header, String^ detail,
     head->Children->Append(current);
     list->Children->Append(head);
 
-    auto slider = ref new Slider();
-    slider->Minimum = 0;
-    slider->Maximum = count - 1;
-    slider->StepFrequency = 1;
-    slider->SnapsTo = Primitives::SliderSnapsTo::StepValues;
-    slider->TickFrequency = 1;
-    slider->TickPlacement = Primitives::TickPlacement::Outside;
-    slider->IsThumbToolTipEnabled = false;
-    slider->Value = chosen;
-    slider->ValueChanged += ref new Primitives::RangeBaseValueChangedEventHandler(
-        [names, count, current, changed](Object^, Primitives::RangeBaseValueChangedEventArgs^ e) {
-            int stop = (int)(e->NewValue + 0.5);
-            if (stop < 0 || stop >= count) return;
-            current->Text = ref new String(names[stop]);
-            changed(stop);
+    Brush^ accent = theme_brush("PhoneAccentBrush");
+    Brush^ bar = theme_brush("PhoneChromeBrush");
+    Brush^ fore = theme_brush("PhoneForegroundBrush");
+    Brush^ mid = theme_brush("PhoneMidBrush");
+    if (!accent) accent = ref new SolidColorBrush(ColorHelper::FromArgb(0xFF, 0x58, 0x65, 0xF2));
+    if (!bar) bar = ref new SolidColorBrush(ColorHelper::FromArgb(0xFF, 0x33, 0x33, 0x33));
+    if (!fore) fore = ref new SolidColorBrush(Colors::White);
+    if (!mid) mid = ref new SolidColorBrush(ColorHelper::FromArgb(0xFF, 0x99, 0x99, 0x99));
+
+    Steps *st = new Steps();     /* lives as long as the page's handlers, which is the app's life at most */
+    st->count = count;
+    st->chosen = chosen;
+    st->names = names;
+    st->changed = changed;
+    st->current = current;
+    st->box = ref new Grid();
+    st->box->Height = 52;
+    st->box->Margin = Thickness(0, 4, 0, 10);
+    st->box->Background = ref new SolidColorBrush(Colors::Transparent);   /* the whole of it takes the finger */
+    /* its own drags: not the page's scrolling */
+    st->box->ManipulationMode = Windows::UI::Xaml::Input::ManipulationModes::TranslateX;
+
+    auto track = ref new Rectangle();
+    track->Height = 12;
+    track->Fill = bar;
+    track->Margin = Thickness(STEPS_THUMB / 2, 0, STEPS_THUMB / 2, 0);
+    track->VerticalAlignment = VerticalAlignment::Center;
+    st->box->Children->Append(track);
+    for (int i = 0; i < count; i++) {
+        auto tick = ref new Rectangle();
+        tick->Width = 2;
+        tick->Height = 8;
+        tick->Fill = mid;
+        tick->HorizontalAlignment = HorizontalAlignment::Left;
+        tick->VerticalAlignment = VerticalAlignment::Bottom;
+        st->box->Children->Append(tick);
+        st->ticks.push_back(tick);
+    }
+    st->fill = ref new Rectangle();
+    st->fill->Height = 12;
+    st->fill->Fill = accent;
+    st->fill->HorizontalAlignment = HorizontalAlignment::Left;
+    st->fill->VerticalAlignment = VerticalAlignment::Center;
+    st->box->Children->Append(st->fill);
+    st->thumb = ref new Rectangle();
+    st->thumb->Width = STEPS_THUMB;
+    st->thumb->Height = 30;
+    st->thumb->Fill = fore;
+    st->thumb->HorizontalAlignment = HorizontalAlignment::Left;
+    st->thumb->VerticalAlignment = VerticalAlignment::Center;
+    st->box->Children->Append(st->thumb);
+
+    st->box->SizeChanged += ref new SizeChangedEventHandler(
+        [st](Object^, SizeChangedEventArgs^) { steps_draw(st); });
+    st->box->PointerPressed += ref new Windows::UI::Xaml::Input::PointerEventHandler(
+        [st](Object^, Windows::UI::Xaml::Input::PointerRoutedEventArgs^ e) {
+            e->Handled = true;
+            try { st->box->CapturePointer(e->Pointer); } catch (Exception^) { }
+            steps_pick(st, e->GetCurrentPoint(st->box)->Position.X);
         });
-    list->Children->Append(slider);
+    st->box->PointerMoved += ref new Windows::UI::Xaml::Input::PointerEventHandler(
+        [st](Object^, Windows::UI::Xaml::Input::PointerRoutedEventArgs^ e) {
+            if (!e->Pointer->IsInContact) return;
+            e->Handled = true;
+            steps_pick(st, e->GetCurrentPoint(st->box)->Position.X);
+        });
+    st->box->PointerReleased += ref new Windows::UI::Xaml::Input::PointerEventHandler(
+        [st](Object^, Windows::UI::Xaml::Input::PointerRoutedEventArgs^ e) {
+            e->Handled = true;
+            try { st->box->ReleasePointerCapture(e->Pointer); } catch (Exception^) { }
+        });
+    list->Children->Append(st->box);
 
     auto text = ref new TextBlock();
     text->Text = detail;
     text->TextWrapping = TextWrapping::Wrap;
-    if (auto st = theme_style("ControlContextualInfoTextBlockStyle")) text->Style = st;
-    if (auto mid = theme_brush("PhoneMidBrush")) text->Foreground = mid;
+    if (auto ts = theme_style("ControlContextualInfoTextBlockStyle")) text->Style = ts;
+    if (mid) text->Foreground = mid;
     text->Margin = Thickness(0, -6, 0, 28);
     list->Children->Append(text);
 }
