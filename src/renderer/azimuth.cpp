@@ -2554,17 +2554,46 @@ static void list_note_heights(ListState &L, Panel^ rows)
     if (L.hc.size() > 4000) L.hc.clear();
     L.last_count = L.count;
     L.was_at.clear();
+    /* a row that changed height after it was seen, and the guess for the
+       rows not here when it moves: either changes the length of the list
+       (and the scroll can jump), so for now they are said */
+    static int s_said;
     for (unsigned int i = 0; i < n; i++) {
         auto el = rows->Children->GetAt(i);
-        L.was_at[(void *)el] = L.first + (int32_t)i;
+        int32_t at = L.first + (int32_t)i;
+        L.was_at[(void *)el] = at;
         auto fe = dynamic_cast<FrameworkElement^>(el);
-        if (fe && fe->ActualHeight > 0) L.hc[L.first + (int32_t)i] = fe_outer_height(fe);
+        if (fe && fe->ActualHeight > 0) {
+            double h = fe_outer_height(fe);
+            auto had = L.hc.find(at);
+            if (had != L.hc.end() && fabs(had->second - h) >= 2 && s_said < 120) {
+                s_said++;
+                char lb[160];
+                _snprintf(lb, sizeof(lb), "[list] row %d changed height %.0f -> %.0f (view %.0f%s)", (int)at,
+                          had->second, h, L.sv->VerticalOffset, L.manip ? ", a finger on it" : "");
+                lb[sizeof(lb) - 1] = 0;
+                host_log(lb);
+            }
+            L.hc[at] = h;
+        }
     }
     double sum = 0;
     for (auto it = L.hc.begin(); it != L.hc.end(); ++it) sum += it->second;
     L.hsum = sum;
     L.hn = (int)L.hc.size();
-    if (L.hn > 0) L.est = L.hsum / L.hn;
+    if (L.hn > 0) {
+        double was = L.est;
+        L.est = L.hsum / L.hn;
+        int unseen = L.count - L.hn;
+        if (fabs(was - L.est) * (unseen > 0 ? unseen : 0) >= 40 && s_said < 120) {
+            s_said++;
+            char lb[200];
+            _snprintf(lb, sizeof(lb), "[list] the guess for a row not seen went %.1f -> %.1f (%d rows seen, %d not: "
+                      "%.0f px on the list)", was, L.est, L.hn, unseen, (L.est - was) * unseen);
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+        }
+    }
 }
 
 /* Top of one row in the viewport.  False if it is not among the rows. */
