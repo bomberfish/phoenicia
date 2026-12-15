@@ -102,23 +102,18 @@ void Phoenicia::StartPhoenixHost()
 {
     write_crash_log("StartPhoenixHost: launching host thread");
 
-    /* Build absolute path to the .so — WP8.1 cwd is NOT the package dir */
-    Platform::String^ installPath = Windows::ApplicationModel::Package::Current->InstalledLocation->Path;
-    Platform::String^ soFullPath = installPath + "\\Assets\\liblibdiscord_wasm_host.so";
-    {
-        char soPathBuf[512];
-        size_t solen = 0;
-        wcstombs_s(&solen, soPathBuf, sizeof(soPathBuf), soFullPath->Data(), _TRUNCATE);
-
-        /* Copy to static buffer so the lambda can capture it */
-        static char s_so_path[512];
-        strncpy(s_so_path, soPathBuf, sizeof(s_so_path) - 1);
-
-        /* Dedicated thread with a fully committed 8 MB stack (the guest's
-           "main thread"); see phoenix_host_start for why. */
-        if (phoenix_host_start(s_so_path) != 0)
-            write_crash_log("StartPhoenixHost: phoenix_host_start FAILED");
+    /* Discord's libraries are not shipped with the app: the setup page puts
+       them in the resource store, beside each other (guest_runtime.c finds
+       libapp.so next to the host library). */
+    static char s_so_path[512];
+    if (!apk_assets_guest_lib("liblibdiscord_wasm_host.so", s_so_path, sizeof(s_so_path))) {
+        write_crash_log("StartPhoenixHost: Discord's libraries are not in the store");
+        return;
     }
+    /* Dedicated thread with a fully committed 8 MB stack (the guest's
+       "main thread"); see phoenix_host_start for why. */
+    if (phoenix_host_start(s_so_path) != 0)
+        write_crash_log("StartPhoenixHost: phoenix_host_start FAILED");
 }
 
 Frame^ App::EnsureFrame()

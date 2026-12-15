@@ -205,6 +205,13 @@ static int run_download(SetupRun *r, std::string *err)
         }
     }
 
+    if (st.libs_done) {
+        post_log(r, APKX_INFO, "Discord's libraries are already stored");
+    } else if (fetch_split(r, "config.armeabi_v7a", L"Downloading Discord's core", &st) != 0) {
+        *err = r->cancel ? "" : "Couldn't download Discord's core";
+        return -1;
+    }
+
     if (setup_finish(r->store.c_str(), &st, "download") != 0) {
         *err = "Couldn't finish the resource store";
         return -1;
@@ -238,11 +245,12 @@ static int run_files(SetupRun *r, std::string *err)
     if (r->cancel) return -1;
     if (st.stamp_mismatch)
         post_log(r, APKX_WARN, "these files are not build " SETUP_BUILD "; some images may be wrong or missing");
-    if (!st.base_done || !st.density_done) {
-        const char *what = !st.base_done && !st.density_done ? "the base APK and a density split"
-                         : !st.base_done ? "the base APK (base.apk)"
-                         : "a density split (config.hdpi or config.xxhdpi)";
-        post_log(r, APKX_ERROR, fmt("still missing %s", what));
+    if (!st.base_done || !st.density_done || !st.libs_done) {
+        if (!st.base_done) post_log(r, APKX_ERROR, "still missing the base APK (base.apk)");
+        if (!st.density_done)
+            post_log(r, APKX_ERROR, "still missing a density split (config.hdpi or config.xxhdpi)");
+        if (!st.libs_done)
+            post_log(r, APKX_ERROR, "still missing Discord's libraries (config.armeabi_v7a.apk)");
         *err = ok ? "Some resources are still missing" : "Those files didn't have the resources";
         return -1;
     }
@@ -323,6 +331,12 @@ SetupPage::SetupPage()
 {
     InitializeComponent();
     m_store = std::string(apk_assets_root());
+    /* Without Discord's libraries there is nothing to skip to. */
+    {
+        SetupState st;
+        setup_state_load(m_store.c_str(), &st);
+        if (!st.libs_done) SkipLink->Visibility = Windows::UI::Xaml::Visibility::Collapsed;
+    }
     Loaded += ref new RoutedEventHandler(this, &SetupPage::OnLoaded);
     DetectDensity();
 }
@@ -492,7 +506,8 @@ void SetupPage::StartRun(Action a)
     Progress->IsIndeterminate = true;
     Log(APKX_INFO, a == Action::Files
         ? fmt("reading %u picked file(s) into %s", run->picked ? run->picked->Size : 0, m_store.c_str())
-        : fmt("downloading build %s base + config.%s into %s", SETUP_BUILD, m_density.c_str(), m_store.c_str()));
+        : fmt("downloading build %s base + config.%s + config.armeabi_v7a into %s", SETUP_BUILD,
+              m_density.c_str(), m_store.c_str()));
     SNAP(4000);
     SNAP(12000);
 

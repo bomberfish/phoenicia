@@ -6,6 +6,8 @@
  *   base.lst      written when base's files are all in place: the
  *                 res/ paths it holds, one per line
  *   density.lst   the same for a density split (or a merged APK)
+ *   lib\armeabi-v7a\*.so  Discord's code, from the config.armeabi_v7a split
+ *   libs.lst      written when both libraries are in place: their names
  *   complete      written last: "build", "split" and "source" lines
  *
  * Every file is written to a temp name and renamed, and files already
@@ -26,6 +28,7 @@ extern "C" {
 typedef struct {
     int  base_done;         /* base.lst is (now) in the store */
     int  density_done;      /* density.lst is (now) in the store */
+    int  libs_done;         /* libs.lst: Discord's libraries are stored */
     char density[16];       /* "hdpi", "xxhdpi", ... what was installed */
     int  stamp_mismatch;    /* a base APK's build_stamp didn't match */
 } SetupState;
@@ -43,7 +46,7 @@ void setup_state_load(const char *store, SetupState *st);
 int setup_install_zip(const ApkxSource *src, const char *label, const ApkxSink *sink,
                       const char *store, int strict, SetupState *st);
 
-/* Both parts present: write "complete".  0 on success. */
+/* All three parts present: write "complete".  0 on success. */
 int setup_finish(const char *store, const SetupState *st, const char *source);
 
 /* Remove "complete" (before a run that changes the store). */

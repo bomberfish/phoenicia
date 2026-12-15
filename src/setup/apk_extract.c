@@ -83,9 +83,24 @@ static int starts_with(const char *s, const char *pre)
     return strncmp(s, pre, strlen(pre)) == 0;
 }
 
+const char *const APKX_LIBS[APKX_NLIBS] = {
+    "liblibdiscord_wasm_host.so",
+    "libapp.so",
+};
+
+static int is_lib(const char *n)
+{
+    int i;
+    if (!starts_with(n, APKX_LIB_DIR)) return 0;
+    for (i = 0; i < APKX_NLIBS; i++)
+        if (!strcmp(n + strlen(APKX_LIB_DIR), APKX_LIBS[i])) return 1;
+    return 0;
+}
+
 int apkx_wanted(const char *n)
 {
     if (strstr(n, "..") || n[0] == '/' || n[0] == '\\' || strchr(n, ':')) return 0;
+    if (is_lib(n)) return 1;
     if (starts_with(n, "assets/")) {
         const char *a = n + 7;
         if (!strcmp(a, "phoenix_rn_image_sizes.txt") ||
@@ -245,6 +260,7 @@ void apkx_info(const ApkxZip *z, ApkxInfo *o)
         if (!strcmp(n, "assets/phoenix_rn_image_sizes.txt")) o->has_base = 1;
         else if (!strcmp(n, "assets/build_stamp.json")) o->has_build_stamp = 1;
         else if (ends_with(n, ".apk") && !strchr(n, '/')) o->n_apks++;
+        else if (is_lib(n)) o->n_libs++;
         if (starts_with(n, "res/drawable") && apkx_wanted(n)) {
             o->n_drawable++;
             if (strstr(n, "-xxxhdpi")) o->n_xxxhdpi++;
@@ -391,6 +407,71 @@ static void index_add(char **index, size_t *ilen, const char *name)
     *ilen += n + 1;
 }
 
+/* A stored entry too large to hold twice in memory (libapp.so is 62 MB)
+   goes to its file APKX_RUN bytes at a time, its CRC checked on the way. */
+static int stream_entry(ApkxZip *z, const Entry *e, const char *path,
+                        uint64_t *fetched, uint64_t total)
+{
+    const ApkxSink *sk = &z->sink;
+    uint8_t hdr[30], *buf;
+    uint64_t at;
+    uint32_t left, crc = 0;
+    SfsWriter *w;
+    if (e->flags & 1) {
+        logf_(sk, APKX_ERROR, "%s is encrypted", e->name);
+        return -1;
+    }
+    if (z->src.read(z->src.ctx, e->lho, 30, hdr) || rd32(hdr) != 0x04034b50) {
+        logf_(sk, APKX_ERROR, "%s: bad local header", e->name);
+        return -1;
+    }
+    at = e->lho + 30u + rd16(hdr + 26) + rd16(hdr + 28);
+    if (at + e->csize > e->end) {
+        logf_(sk, APKX_ERROR, "%s: bad local header", e->name);
+        return -1;
+    }
+    buf = (uint8_t *)malloc(APKX_RUN);
+    w = buf ? sfs_begin(path) : NULL;
+    if (!w) {
+        logf_(sk, APKX_ERROR, "could not write %s", e->name);
+        free(buf);
+        return -1;
+    }
+    logf_(sk, APKX_INFO, "%s: %u KB", e->name, (unsigned)(e->usize / 1024));
+    for (left = e->usize; left > 0; ) {
+        uint32_t n = left < APKX_RUN ? left : APKX_RUN;
+        if (cancelled(sk) || z->src.read(z->src.ctx, at, n, buf)) goto fail;
+        crc = setup_crc32(crc, buf, n);
+        if (sfs_put(w, buf, n)) {
+            logf_(sk, APKX_ERROR, "could not write %s", e->name);
+            goto fail;
+        }
+        at += n;
+        left -= n;
+        *fetched += n;
+        prog(sk, "entries", *fetched, total);
+    }
+    if (crc != e->crc) {
+        logf_(sk, APKX_ERROR, "%s: CRC mismatch", e->name);
+        goto fail;
+    }
+    free(buf);
+    if (sfs_commit(w)) {
+        logf_(sk, APKX_ERROR, "could not write %s", e->name);
+        return -1;
+    }
+    return 0;
+fail:
+    free(buf);
+    sfs_abort(w);
+    return -1;
+}
+
+static int streamed(const Entry *e)
+{
+    return e->method == 0 && e->usize > APKX_RUN;
+}
+
 int apkx_extract(ApkxZip *z, const char *root, char **index, size_t *ilen)
 {
     int *todo = NULL, ntodo = 0, i, j, done_files = 0, skipped = 0;
@@ -426,10 +507,21 @@ int apkx_extract(ApkxZip *z, const char *root, char **index, size_t *ilen)
         uint64_t start = z->e[todo[i]].lho, end = z->e[todo[i]].end;
         uint8_t *buf;
         uint32_t span;
+        if (streamed(&z->e[todo[i]])) {
+            const Entry *e = &z->e[todo[i]];
+            char *path = join(root, e->name);
+            int r = path && !sfs_mkdirs_for_file(path) ? stream_entry(z, e, path, &fetched, total) : -1;
+            free(path);
+            if (r) { free(todo); return -1; }
+            index_add(index, ilen, e->name);
+            done_files++;
+            i++;
+            continue;
+        }
         j = i + 1;
         while (j < ntodo) {
             const Entry *nx = &z->e[todo[j]];
-            if (nx->lho - end > APKX_GAP || nx->end - start > APKX_RUN) break;
+            if (streamed(nx) || nx->lho - end > APKX_GAP || nx->end - start > APKX_RUN) break;
             end = nx->end;
             j++;
         }

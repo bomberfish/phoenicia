@@ -31,6 +31,15 @@ int      sfs_remove(const char *path);
 /* Whole file, NUL-terminated, malloc'd; NULL when it can't be read. */
 uint8_t *sfs_read_all(const char *path, size_t *len);
 
+/* A file written piece by piece (a library too large to hold whole):
+   the pieces go to path.tmp, which sfs_commit renames over path and
+   sfs_abort deletes.  Both free w. */
+typedef struct SfsWriter SfsWriter;
+SfsWriter *sfs_begin(const char *path);
+int        sfs_put(SfsWriter *w, const void *data, size_t len);
+int        sfs_commit(SfsWriter *w);
+void       sfs_abort(SfsWriter *w);
+
 #ifdef __cplusplus
 }
 #endif

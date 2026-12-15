@@ -49,7 +49,7 @@
                 <TextBlock Style="{ThemeResource BodyTextBlockStyle}"
                            Foreground="{ThemeResource PhoneMidBrush}"
                            Margin="0,0,0,24"
-                           Text="Phoenicia needs Discord's icons, images and fonts, which come from the Android app. It can fetch just those parts of build 359201 (about 15 MB), or read them from APK files you already have." />
+                           Text="Phoenicia runs Discord's own code, with its icons, images and fonts, all from the Android app. It can fetch just those parts of build 359201 (about 85 MB), or read them from APK files you already have." />
 
                 <TextBlock Text="Screen" Style="{StaticResource SetupLabelStyle}" />
                 <TextBlock x:Name="DensityText"

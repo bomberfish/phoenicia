@@ -36,6 +36,12 @@ typedef struct {
     void *ctx;
 } ApkxSink;
 
+/* Discord's own code, which the app does not ship: the armeabi-v7a
+   split's two libraries the host loads (guest_runtime.c). */
+#define APKX_LIB_DIR  "lib/armeabi-v7a/"
+#define APKX_NLIBS    2
+extern const char *const APKX_LIBS[APKX_NLIBS];
+
 typedef struct ApkxZip ApkxZip;
 
 /* What an archive holds, from its directory (not its file name). */
@@ -44,6 +50,7 @@ typedef struct {
     int has_build_stamp;
     int n_apks;             /* *.apk entries: an .apks/.xapk bundle */
     int n_drawable;         /* res/drawable*.png|webp we would extract */
+    int n_libs;             /* of APKX_LIBS, from the armeabi-v7a split */
     int n_mdpi, n_hdpi, n_xhdpi, n_xxhdpi, n_xxxhdpi;
 } ApkxInfo;
 

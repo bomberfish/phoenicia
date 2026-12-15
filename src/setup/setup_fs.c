@@ -120,6 +120,33 @@ uint8_t *sfs_read_all(const char *path, size_t *len)
     return buf;
 }
 
+typedef HANDLE sfs_handle;
+#define SFS_NONE INVALID_HANDLE_VALUE
+
+static sfs_handle open_new(const char *path)
+{
+    wchar_t *w = widen(path);
+    HANDLE h;
+    if (!w) return SFS_NONE;
+    h = CreateFile2(w, GENERIC_WRITE, 0, CREATE_ALWAYS, NULL);
+    free(w);
+    return h;
+}
+
+static int put_all(sfs_handle h, const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    while (len > 0) {
+        DWORD chunk = len > (1u << 20) ? (1u << 20) : (DWORD)len, done = 0;
+        if (!WriteFile(h, p, chunk, &done, NULL) || done != chunk) return -1;
+        p += done;
+        len -= done;
+    }
+    return 0;
+}
+
+static int close_file(sfs_handle h) { return CloseHandle(h) ? 0 : -1; }
+
 #else /* POSIX, for the desktop harness */
 #include <sys/stat.h>
 #include <errno.h>
@@ -148,6 +175,18 @@ static int write_file(const char *path, const void *data, size_t len)
 }
 
 static int rename_over(const char *from, const char *to) { return rename(from, to); }
+
+typedef FILE *sfs_handle;
+#define SFS_NONE NULL
+
+static sfs_handle open_new(const char *path) { return fopen(path, "wb"); }
+
+static int put_all(sfs_handle h, const void *data, size_t len)
+{
+    return len && fwrite(data, 1, len, h) != len ? -1 : 0;
+}
+
+static int close_file(sfs_handle h) { return fclose(h) == 0 ? 0 : -1; }
 
 uint8_t *sfs_read_all(const char *path, size_t *len)
 {
@@ -224,4 +263,64 @@ int sfs_write_atomic(const char *path, const void *data, size_t len)
     if (rc != 0) sfs_remove(tmp);
     free(tmp);
     return rc;
+}
+
+struct SfsWriter {
+    sfs_handle h;
+    char *path, *tmp;
+    int failed;
+};
+
+SfsWriter *sfs_begin(const char *path)
+{
+    size_t n = strlen(path);
+    SfsWriter *w = (SfsWriter *)calloc(1, sizeof(*w));
+    if (!w) return NULL;
+    w->path = (char *)malloc(n + 1);
+    w->tmp = (char *)malloc(n + 5);
+    if (!w->path || !w->tmp) goto fail;
+    memcpy(w->path, path, n + 1);
+    memcpy(w->tmp, path, n);
+    memcpy(w->tmp + n, ".tmp", 5);
+    w->h = open_new(w->tmp);
+    if (w->h == SFS_NONE) goto fail;
+    return w;
+fail:
+    free(w->path);
+    free(w->tmp);
+    free(w);
+    return NULL;
+}
+
+int sfs_put(SfsWriter *w, const void *data, size_t len)
+{
+    if (!w || w->failed) return -1;
+    if (put_all(w->h, data, len)) w->failed = 1;
+    return w->failed ? -1 : 0;
+}
+
+static void writer_free(SfsWriter *w)
+{
+    free(w->path);
+    free(w->tmp);
+    free(w);
+}
+
+int sfs_commit(SfsWriter *w)
+{
+    int rc;
+    if (!w) return -1;
+    rc = close_file(w->h) || w->failed ? -1 : 0;
+    if (rc == 0) rc = rename_over(w->tmp, w->path);
+    if (rc != 0) sfs_remove(w->tmp);
+    writer_free(w);
+    return rc;
+}
+
+void sfs_abort(SfsWriter *w)
+{
+    if (!w) return;
+    close_file(w->h);
+    sfs_remove(w->tmp);
+    writer_free(w);
 }

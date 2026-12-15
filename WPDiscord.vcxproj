@@ -102,15 +102,10 @@
     <Image Include="Assets\SplashScreen.scale-240.png" />
   </ItemGroup>
 
-  <!-- ARM ELF guest libraries (loaded at runtime by borg_loader) -->
+  <!-- Discord's libraries are not packaged: the setup page fetches them
+       into the resource store (src/setup) -->
   <ItemGroup>
-    <None Include="Assets\liblibdiscord_wasm_host.so">
-      <DeploymentContent>true</DeploymentContent>
-    </None>
     <None Include="WindowsPhoneReservedAppInfo.xml">
-      <DeploymentContent>true</DeploymentContent>
-    </None>
-    <None Include="Assets\libapp.so">
       <DeploymentContent>true</DeploymentContent>
     </None>
   </ItemGroup>

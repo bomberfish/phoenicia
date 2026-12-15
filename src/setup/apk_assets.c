@@ -233,8 +233,12 @@ static void ensure_loaded(void)
     if (s_loaded || !s_root[0]) return;
     s_loaded = 1;
 
+    /* a store completed before the libraries came from it lacks libs.lst */
     p = path_in_root("complete");
     s_ready = p && sfs_file_size(p) >= 0;
+    free(p);
+    p = path_in_root("libs.lst");
+    if (!p || sfs_file_size(p) < 0) s_ready = 0;
     free(p);
 
     s_alias_buf = load("assets/phoenix_fat_client_aliases.txt");
@@ -296,6 +300,20 @@ int apk_assets_ready(void)
 const char *apk_assets_root(void)
 {
     return s_root;
+}
+
+int apk_assets_guest_lib(const char *name, char *out, size_t n)
+{
+    char rel[96];
+    char *p;
+    int ok;
+    if (!data_name_ok(name) || !s_root[0]) return 0;
+    snprintf(rel, sizeof(rel), "%s%s", APKX_LIB_DIR, name);
+    p = path_in_root(rel);
+    ok = p && strlen(p) < n && sfs_file_size(p) > 0;
+    if (ok) memcpy(out, p, strlen(p) + 1);
+    free(p);
+    return ok;
 }
 
 static float nan_f(void)

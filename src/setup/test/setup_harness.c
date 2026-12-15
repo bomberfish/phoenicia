@@ -49,7 +49,7 @@ int main(int argc, char **argv)
     memset(&sink, 0, sizeof(sink));
     sink.log = lg;
     setup_state_load(store, &st);
-    printf("state: base=%d density=%d (%s)\n", st.base_done, st.density_done, st.density);
+    printf("state: base=%d density=%d (%s) libs=%d\n", st.base_done, st.density_done, st.density, st.libs_done);
     setup_reset_complete(store);
     for (i = 2; i < argc; i++) {
         Src s = { 0 };

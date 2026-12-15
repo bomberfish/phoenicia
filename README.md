@@ -165,10 +165,10 @@ The Discord libraries are not shipped with the app. On first launch, Phoenicia's
 
 ### Guest libraries
 
-Extract from a Discord Android APK (armeabi-v7a):
+The setup page takes these from the `config.armeabi_v7a` split of the Discord build it installs, and stores them in the app's LocalCacheFolder beside the resources (`discord\<build>\lib\armeabi-v7a\`):
 
-- `liblibdiscord_wasm_host.so` (~5.8 MB) — exports WasmRuntime JNI symbols
-- `libapp.so` (~63 MB) — exports only `JNI_OnLoad`
+- `liblibdiscord_wasm_host.so` (~6 MB) — exports WasmRuntime JNI symbols
+- `libapp.so` (~62 MB) — exports only `JNI_OnLoad`
 
 Both are loaded in sequence: host lib first (to resolve JNI entry points), then app lib (which calls `JNI_OnLoad` to register itself).
 

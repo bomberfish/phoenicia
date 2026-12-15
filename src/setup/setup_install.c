@@ -66,6 +66,7 @@ void setup_state_load(const char *store, SetupState *st)
     memset(st, 0, sizeof(*st));
     st->base_done = store_has(store, "base.lst");
     st->density_done = store_has(store, "density.lst");
+    st->libs_done = store_has(store, "libs.lst");
     /* the density's name lives in the first line of density.lst: "# hdpi" */
     p = store_path(store, "density.lst");
     c = p ? sfs_read_all(p, NULL) : NULL;
@@ -191,7 +192,7 @@ static int install_one(ApkxZip *z, const char *label, const ApkxSink *sink,
     hi = in.n_hdpi + in.n_xhdpi + in.n_xxhdpi + in.n_xxxhdpi;
     is_density = hi >= DENSITY_MIN_FILES;
 
-    if (!in.has_base && !in.n_drawable) {
+    if (!in.has_base && !in.n_drawable && !in.n_libs) {
         if (in.n_apks && depth == 0)
             return install_bundle(z, label, sink, store, strict, st, depth) > 0 ? 1 : 0;
         say(sink, APKX_INFO, "%s: no resources we use; skipped", label);
@@ -212,6 +213,9 @@ static int install_one(ApkxZip *z, const char *label, const ApkxSink *sink,
     } else if (is_density) {
         say(sink, APKX_INFO, "%s: %s density split (%d drawables)", label,
             density_name(&in), in.n_drawable);
+    } else if (in.n_libs) {
+        say(sink, APKX_INFO, "%s: Discord's libraries for armeabi-v7a (%d of %d)", label,
+            in.n_libs, APKX_NLIBS);
     } else {
         say(sink, APKX_INFO, "%s: %d drawables, too few for a density split", label, in.n_drawable);
     }
@@ -222,6 +226,17 @@ static int install_one(ApkxZip *z, const char *label, const ApkxSink *sink,
         return -1;
     }
 
+    if (in.n_libs == APKX_NLIBS) {
+        char list[160];
+        size_t at = 0;
+        int i;
+        for (i = 0; i < APKX_NLIBS; i++)
+            at += snprintf(list + at, sizeof(list) - at, "%s%s\n", APKX_LIB_DIR, APKX_LIBS[i]);
+        if (store_write(store, "libs.lst", list, at)) goto write_fail;
+        st->libs_done = 1;
+    } else if (in.n_libs) {
+        say(sink, APKX_WARN, "%s lacks some of Discord's libraries", label);
+    }
     if (in.has_base) {
         if (write_part(store, "base.lst", "# base\n", index, index_len)) goto write_fail;
         st->base_done = 1;
@@ -237,7 +252,7 @@ static int install_one(ApkxZip *z, const char *label, const ApkxSink *sink,
             goto write_fail;
         st->density_done = 1;
         strncpy(st->density, dn, sizeof(st->density) - 1);
-    } else if (!in.has_base && index_len) {
+    } else if (!in.has_base && !in.n_libs && index_len) {
         /* a handful of extra drawables: keep them findable */
         char *p = store_path(store, "extra.lst");
         size_t ol = 0;
@@ -284,7 +299,7 @@ int setup_install_zip(const ApkxSource *src, const char *label, const ApkxSink *
 int setup_finish(const char *store, const SetupState *st, const char *source)
 {
     char buf[160];
-    if (!st->base_done || !st->density_done) return -1;
+    if (!st->base_done || !st->density_done || !st->libs_done) return -1;
     snprintf(buf, sizeof(buf), "build " SETUP_BUILD "\nsplit config.%s\nsource %s\n",
              st->density[0] ? st->density : "unknown", source ? source : "unknown");
     buf[sizeof(buf) - 1] = 0;

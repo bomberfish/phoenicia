@@ -20,12 +20,17 @@ extern "C" {
    view pixel (2.0 on a Lumia 1020), which picks the density bucket. */
 void apk_assets_configure(const char *local_folder, float scale);
 
-/* 1 when the store holds a complete install (its "complete" marker). */
+/* 1 when the store holds a complete install: its "complete" marker, and
+   Discord's libraries (a store made before they came from it has none). */
 int apk_assets_ready(void);
 
 /* The store's directory, without a trailing separator ("" before
    apk_assets_configure). */
 const char *apk_assets_root(void);
+
+/* The stored path of one of Discord's libraries (APKX_LIBS), which the
+   host loads from there: 1, or 0 when it isn't stored. */
+int apk_assets_guest_lib(const char *name, char *out, size_t n);
 
 /*
  * Resolve a res:// drawable.  name is what follows "res://", e.g.
