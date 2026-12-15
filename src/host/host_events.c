@@ -13,9 +13,13 @@
 #include "wire.h"
 #include "guest_runtime.h"
 #include "host_events.h"
+#include "guest_check.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern void host_log(const char *msg);
 
 #ifdef _WIN32
 #include <windows.h>
@@ -65,6 +69,19 @@ void host_send_event(uint16_t event_id,
 
     if (!g_runtime)
         return;
+    /* an event this build of Discord doesn't declare: its number may mean
+       nothing to it, or something else (guest_check.c) */
+    if (!guest_knows_id(event_id)) {
+        static uint8_t s_told[65536 / 8];
+        if (!(s_told[event_id >> 3] & (1u << (event_id & 7)))) {
+            char lb[96];
+            s_told[event_id >> 3] |= (uint8_t)(1u << (event_id & 7));
+            snprintf(lb, sizeof(lb), "[events] event %u is not in this build of Discord: not sent",
+                     (unsigned)event_id);
+            host_log(lb);
+        }
+        return;
+    }
 
     wire_build_event(&frame, &frame_len, event_id,
                      args, args_len, body, body_len);

@@ -13,6 +13,7 @@ BRIDGE_SRC = \
 
 HOST_SRC = \
 	src/host/guest_runtime.c \
+	src/host/guest_check.c \
 	src/host/host_events.c \
 	src/host/host_deviceinfo.c \
 	src/host/host_orientation.c \

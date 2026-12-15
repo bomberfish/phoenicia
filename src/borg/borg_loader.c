@@ -1349,6 +1349,20 @@ uintptr_t elf_module_base(const char *name)
     return 0;
 }
 
+int elf_module_range(const char *name, uintptr_t *base, size_t *size)
+{
+    int i;
+    for (i = 0; i < MAX_LOADED; i++) {
+        elf_soinfo_t *l = &g_loaded[i];
+        if (l->base && _stricmp(path_basename(l->path), name) == 0) {
+            *base = (uintptr_t)l->base;
+            *size = l->size;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int elf_describe_addr(uintptr_t addr, char *buf, size_t bufsz)
 {
     int i;

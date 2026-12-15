@@ -18,6 +18,7 @@
 #include "guest_runtime.h"
 #include "bridge.h"
 #include "bridge_jni.h"
+#include "guest_check.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +32,7 @@ extern void host_log(const char *msg);
 /* On WP8.1, our borg/borg_loader.c provides these */
 extern void *wp_load_elf(const char *path);
 extern void *wp_dlsym(void *handle, const char *name);
+extern int elf_module_range(const char *name, uintptr_t *base, size_t *size);
 #define DL_OPEN(path)      wp_load_elf(path)
 #define DL_SYM(h, name)    wp_dlsym(h, name)
 #define DL_ERROR()          "load failed"
@@ -173,6 +175,19 @@ int guest_runtime_start(GuestRuntime *rt, const char *so_path,
         host_log(logbuf);
     }
     if (version < 0) return -1;
+
+#ifdef _WIN32
+    /* libapp.so is in memory now: check that its wire tables are the ones
+       the host's numbers were written against (guest_check.c) */
+    {
+        uintptr_t base;
+        size_t size;
+        if (elf_module_range("libapp.so", &base, &size))
+            guest_check_tables((const uint8_t *)base, size, (uint32_t)base);
+        else
+            host_log("[schema] libapp.so is not loaded: the host's numbers are not checked");
+    }
+#endif
 
     /*
      * On Android, Kotlin's AppLibrary loads lib/<abi>/libapp.so and then

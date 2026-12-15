@@ -151,6 +151,11 @@
       <CompileAsWinRT>false</CompileAsWinRT>
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
+    <ClCompile Include="src\host\guest_check.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <CompileAsWinRT>false</CompileAsWinRT>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
     <ClCompile Include="src\host\host_events.c">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAsWinRT>false</CompileAsWinRT>
@@ -272,6 +277,7 @@
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
     <ClInclude Include="src\host\guest_runtime.h" />
+    <ClInclude Include="src\host\guest_check.h" />
     <ClInclude Include="src\host\guest_schema.h" />
     <ClInclude Include="src\host\host_events.h" />
     <ClInclude Include="src\host\host_input_events.h" />

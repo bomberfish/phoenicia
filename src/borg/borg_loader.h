@@ -62,6 +62,9 @@ void elf_loader_init(void);
  * library (returns 1), or as a bare hex address otherwise (returns 0). */
 int elf_describe_addr(uintptr_t addr, char *buf, size_t bufsz);
 
+/* Where a loaded library lies: 1 and its image, or 0 when it isn't loaded. */
+int elf_module_range(const char *name, uintptr_t *base, size_t *size);
+
 /* Bionic's dl_unwind_find_exidx(): locate the .ARM.exidx table covering pc. */
 void *elf_unwind_find_exidx(void *pc, int *pcount);
 
