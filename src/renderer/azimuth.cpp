@@ -1578,6 +1578,22 @@ static void pic_done(void)
     pic_pump();
 }
 
+/* A picture from the web that did not come: where from (no query: the
+   media proxy's carries signed tokens), and what came back instead. */
+static void pic_failed(Windows::Foundation::Uri^ uri, int status, const char *what, const char *how)
+{
+    static int s_said = 0;
+    if (s_said >= 80) return;
+    s_said++;
+    std::string where;
+    try { where = to_utf8(uri->Host) + to_utf8(uri->Path); } catch (...) { where = "?"; }
+    if (where.size() > 110) where = where.substr(0, 60) + "..." + where.substr(where.size() - 40);
+    char lb[300];
+    _snprintf(lb, sizeof(lb), "[pic] %s: %s (status %d; %s)", how, where.c_str(), status, what && *what ? what : "nothing");
+    lb[sizeof(lb) - 1] = 0;
+    host_log(lb);
+}
+
 static void pic_start(const PicJob &job)
 {
     auto http = job.http;
@@ -1591,25 +1607,57 @@ static void pic_start(const PicJob &job)
         ref new Windows::System::Threading::WorkItemHandler(
             [http, uri, bmp, dispatcher](Windows::Foundation::IAsyncAction^) {
         Windows::Storage::Streams::InMemoryRandomAccessStream^ ms = nullptr;
+        /* what came back, for the log if it does not decode: the status,
+           the type and the first bytes (the format's magic) */
+        int status = 0;
+        char what[96];
+        what[0] = 0;
         try {
-            auto buf = concurrency::create_task(http->GetBufferAsync(uri)).get();
+            auto resp = concurrency::create_task(http->GetAsync(uri)).get();
+            status = (int)resp->StatusCode;
+            auto buf = concurrency::create_task(resp->Content->ReadAsBufferAsync()).get();
+            {
+                std::string ct;
+                try {
+                    auto h = resp->Content->Headers->ContentType;
+                    if (h) ct = to_utf8(h->MediaType);
+                } catch (...) { }
+                unsigned char head[12] = { 0 };
+                unsigned int nhead = buf->Length < 12 ? buf->Length : 12;
+                if (nhead) {
+                    auto rd = Windows::Storage::Streams::DataReader::FromBuffer(buf);
+                    for (unsigned int i = 0; i < nhead; i++) head[i] = rd->ReadByte();
+                }
+                char hex[40];
+                int at = 0;
+                for (unsigned int i = 0; i < nhead && at < 36; i++)
+                    at += _snprintf(hex + at, sizeof(hex) - at, "%02x", head[i]);
+                hex[at] = 0;
+                _snprintf(what, sizeof(what), "%s, %u bytes, %s", ct.empty() ? "no type" : ct.c_str(),
+                          (unsigned)buf->Length, hex);
+                what[sizeof(what) - 1] = 0;
+            }
             ms = ref new Windows::Storage::Streams::InMemoryRandomAccessStream();
             concurrency::create_task(ms->WriteAsync(buf)).get();
             ms->Seek(0);
         } catch (...) {
             ms = nullptr;
         }
+        std::string say(what);
         dispatcher->RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,
-            ref new Windows::UI::Core::DispatchedHandler([bmp, ms, uri]() {
+            ref new Windows::UI::Core::DispatchedHandler([bmp, ms, uri, status, say]() {
                 bool decoding = false;
                 try {
                     if (ms) {
-                        concurrency::create_task(bmp->SetSourceAsync(ms)).then([](concurrency::task<void> d) {
-                            try { d.get(); } catch (...) { }
+                        concurrency::create_task(bmp->SetSourceAsync(ms)).then([uri, status, say](concurrency::task<void> d) {
+                            bool ok = true;
+                            try { d.get(); } catch (...) { ok = false; }
+                            if (!ok || status >= 400) pic_failed(uri, status, say.c_str(), ok ? "refused" : "did not decode");
                             pic_done();
                         });
                         decoding = true;
                     } else {
+                        pic_failed(uri, status, say.c_str(), "not fetched");
                         bmp->UriSource = uri;       /* the fetch failed: let XAML try it its own way */
                     }
                 } catch (...) { }
