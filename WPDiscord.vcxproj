@@ -62,9 +62,11 @@
       <PreprocessorDefinitions>NDEBUG;_WIN32;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ForcedIncludeFiles>$(ProjectDir)src\host\host_stderr.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
       <Optimization>MaxSpeed</Optimization>
-      <!-- Every phone this is for has a Krait core (Snapdragon S4 Plus, S4 Pro, 600, 800):
-           hardware integer divide and VFPv4.  Not for a Cortex-A5 (Snapdragon S4 Play, 200). -->
-      <AdditionalOptions>/arch:ARMv7VE %(AdditionalOptions)</AdditionalOptions>
+      <!-- Every Windows Phone 8.1 phone has a Krait (Snapdragon S4, 400, 800), a Cortex-A7
+           (Snapdragon 200, 400) or a Cortex-A53 (410): all have hardware integer divide
+           (ARMv7VE) and fused multiply-add (VFPv4).  VS2013 takes both, and needs both
+           named: /arch:VFPv4 alone goes back to calling __rt_sdiv to divide. -->
+      <AdditionalOptions>/arch:ARMv7VE /arch:VFPv4 %(AdditionalOptions)</AdditionalOptions>
       <CompileAsWinRT>true</CompileAsWinRT>
     </ClCompile>
     <Link>
