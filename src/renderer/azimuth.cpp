@@ -24,6 +24,7 @@
 #include "wp_media.h"
 #include "az_layout.h"
 #include "../platform/wp_video.h"
+#include "../platform/webp_decode.h"
 
 #include <collection.h>
 #include <string>
@@ -1558,6 +1559,7 @@ struct PicJob {
     Windows::Web::Http::HttpClient^ http;
     Windows::Foundation::Uri^ uri;
     Imaging::BitmapImage^ bmp;
+    int want_w;                         /* the width it is shown at (0: its own) */
 };
 static std::deque<PicJob> s_pic_queue;
 static int s_pic_busy;
@@ -1594,23 +1596,27 @@ static void pic_failed(Windows::Foundation::Uri^ uri, int status, const char *wh
     host_log(lb);
 }
 
+static Windows::Storage::Streams::InMemoryRandomAccessStream^ webp_as_png(Windows::Storage::Streams::IBuffer^ buf,
+                                                                          int want_w, char *what, size_t what_size);
+
 static void pic_start(const PicJob &job)
 {
     auto http = job.http;
     auto uri = job.uri;
     auto bmp = job.bmp;
+    int want_w = job.want_w;
     auto dispatcher = s_root_panel->Dispatcher;
     s_pic_busy++;
     /* the request and the copy into a stream on a worker; the UI
        thread only hands the stream to the bitmap */
     Windows::System::Threading::ThreadPool::RunAsync(
         ref new Windows::System::Threading::WorkItemHandler(
-            [http, uri, bmp, dispatcher](Windows::Foundation::IAsyncAction^) {
+            [http, uri, bmp, want_w, dispatcher](Windows::Foundation::IAsyncAction^) {
         Windows::Storage::Streams::InMemoryRandomAccessStream^ ms = nullptr;
         /* what came back, for the log if it does not decode: the status,
            the type and the first bytes (the format's magic) */
         int status = 0;
-        char what[96];
+        char what[160];
         what[0] = 0;
         try {
             auto resp = concurrency::create_task(http->GetAsync(uri)).get();
@@ -1637,9 +1643,17 @@ static void pic_start(const PicJob &job)
                           (unsigned)buf->Length, hex);
                 what[sizeof(what) - 1] = 0;
             }
-            ms = ref new Windows::Storage::Streams::InMemoryRandomAccessStream();
-            concurrency::create_task(ms->WriteAsync(buf)).get();
-            ms->Seek(0);
+            uint8_t *bytes = buffer_bytes(buf);
+            if (status < 400 && bytes && phx_is_webp(bytes, buf->Length)) {
+                ms = webp_as_png(buf, want_w, what, sizeof(what));
+            } else {
+                ms = ref new Windows::Storage::Streams::InMemoryRandomAccessStream();
+                concurrency::create_task(ms->WriteAsync(buf)).get();
+                ms->Seek(0);
+            }
+        } catch (Platform::Exception ^e) {
+            ms = nullptr;
+            if (!what[0]) _snprintf(what, sizeof(what), "failed: hr=0x%08x", (unsigned)e->HResult);
         } catch (...) {
             ms = nullptr;
         }
@@ -1664,6 +1678,48 @@ static void pic_start(const PicJob &job)
                 if (!decoding) pic_done();
             }));
     }), Windows::System::Threading::WorkItemPriority::Low);
+}
+
+/* WebP, which the phone does not decode: decoded here (webp_decode.c) and
+   given to the BitmapImage as a PNG, which keeps it one shared bitmap like
+   every other picture.  Worker thread.  Null if it does not decode. */
+static Windows::Storage::Streams::InMemoryRandomAccessStream^ webp_as_png(Windows::Storage::Streams::IBuffer^ buf,
+                                                                          int want_w, char *what, size_t what_size)
+{
+    namespace gi = Windows::Graphics::Imaging;
+    uint8_t *data = buffer_bytes(buf);
+    int w = 0, h = 0;
+    uint8_t *px = data ? phx_webp_decode(data, buf->Length, want_w, &w, &h) : nullptr;
+    size_t at = strlen(what);
+    if (!px) {
+        _snprintf(what + at, what_size - at, "; WebP, did not decode here");
+        what[what_size - 1] = 0;
+        return nullptr;
+    }
+    Windows::Storage::Streams::InMemoryRandomAccessStream^ ms = nullptr;
+    try {
+        ms = ref new Windows::Storage::Streams::InMemoryRandomAccessStream();
+        auto enc = concurrency::create_task(gi::BitmapEncoder::CreateAsync(gi::BitmapEncoder::PngEncoderId, ms)).get();
+        enc->SetPixelData(gi::BitmapPixelFormat::Bgra8, gi::BitmapAlphaMode::Straight, (unsigned)w, (unsigned)h, 96, 96,
+                          Platform::ArrayReference<unsigned char>(px, (unsigned)(w * h * 4)));
+        concurrency::create_task(enc->FlushAsync()).get();
+        ms->Seek(0);
+    } catch (...) {
+        ms = nullptr;
+        _snprintf(what + at, what_size - at, "; WebP %dx%d, not made a PNG", w, h);
+        what[what_size - 1] = 0;
+    }
+    phx_webp_free(px);
+    if (ms) {
+        static volatile LONG s_told;
+        if (InterlockedIncrement(&s_told) <= 3) {
+            char lb[96];
+            _snprintf(lb, sizeof(lb), "[pic] a WebP picture, decoded here (%dx%d)", w, h);
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+        }
+    }
+    return ms;
 }
 
 /* UI thread: start as many as may run. */
@@ -1704,6 +1760,7 @@ static Imaging::BitmapImage^ web_pic(const std::string &url, int dw, int dh)
         job.http = s_http;
         job.uri = uri;
         job.bmp = bmp;
+        job.want_w = dw;
         if (s_pic_queue.empty()) {
             s_pic_waiting_since = GetTickCount64();
             if (s_pic_busy == 0) s_pic_done_at = s_pic_waiting_since;
