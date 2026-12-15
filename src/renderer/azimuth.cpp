@@ -2212,6 +2212,7 @@ struct ListState {
     double        going_to;
     ULONGLONG     going_until;
     double        last_off;     /* the offset of the last view change */
+    double        last_x, last_w, last_rw;  /* where the list was across the screen, its width and its rows' */
 };
 static std::map<int32_t, ListState> s_lists;
 
@@ -2751,6 +2752,8 @@ static void list_changed(const ViewNode *node, Realized &r, bool fresh)
     L.settle = true;
 }
 
+static void list_watch_x(int32_t id, ListState &L);
+
 static void list_view_changed(int32_t id, bool intermediate)
 {
     auto it = s_lists.find(id);
@@ -2778,6 +2781,7 @@ static void list_view_changed(int32_t id, bool intermediate)
     /* (8.1 on the phone has no DirectManipulationStarted: a view that
        tells of in-between places is moving, a finger's or its fling's) */
     L.manip = intermediate;
+    list_watch_x(id, L);
     if (!intermediate && L.fix_due) {
         L.fix_due = false;
         L.settle = true;                /* list_settle puts the spacer above right */
@@ -2850,6 +2854,7 @@ static void list_create(int32_t id, Realized &r)
     L.going_to = 0;
     L.going_until = 0;
     L.last_off = 0;
+    L.last_x = L.last_w = L.last_rw = -1;
 
     L.sv->ViewChanged += ref new Windows::Foundation::EventHandler<ScrollViewerViewChangedEventArgs^>(
         [id](Object^, ScrollViewerViewChangedEventArgs^ e) {
@@ -3555,6 +3560,42 @@ static void element_remember(UIElement^ el, int32_t id)
 static void element_forget(UIElement^ el)
 {
     if (el) s_by_element.erase(element_key(el));
+}
+
+/* A list that moves across the screen while it scrolls, and what above it
+   has a sideways transform: the list is said to nudge to one side as it is
+   flung, and nothing in the log said why. */
+static void list_watch_x(int32_t id, ListState &L)
+{
+    static int s_said = 0;
+    if (!s_root_panel) return;
+    double x = 0, w = L.sv->ActualWidth, rw = L.rows->ActualWidth;
+    try {
+        x = L.sv->TransformToVisual(s_root_panel)->TransformPoint(Windows::Foundation::Point(0, 0)).X;
+    } catch (...) { return; }
+    bool moved = L.last_x >= 0 && (fabs(x - L.last_x) >= 1 || fabs(w - L.last_w) >= 1 || fabs(rw - L.last_rw) >= 1);
+    double was_x = L.last_x, was_w = L.last_w, was_rw = L.last_rw;
+    L.last_x = x;
+    L.last_w = w;
+    L.last_rw = rw;
+    if (!moved || !L.manip || s_said >= 60) return;     /* while it scrolls only */
+    s_said++;
+    char lb[400];
+    int at = _snprintf(lb, sizeof(lb), "[azimuth] list %d moved across: x %.1f -> %.1f, width %.0f -> %.0f, rows %.0f -> %.0f wide; turned:",
+                       (int)id, was_x, x, was_w, w, was_rw, rw);
+    DependencyObject^ p = L.sv;
+    for (int guard = 0; p && guard < 60 && at > 0 && at < (int)sizeof(lb) - 40; guard++) {
+        auto ui = dynamic_cast<UIElement^>(p);
+        auto ct = ui ? dynamic_cast<CompositeTransform^>(ui->RenderTransform) : nullptr;
+        if (ct && (fabs(ct->TranslateX) >= 0.5 || fabs(ct->ScaleX - 1) > 0.001)) {
+            auto f = s_by_element.find(element_key(p));
+            at += _snprintf(lb + at, sizeof(lb) - at, " #%d tx %.1f sx %.3f",
+                            f != s_by_element.end() ? (int)f->second : -1, ct->TranslateX, ct->ScaleX);
+        }
+        p = VisualTreeHelper::GetParent(p);
+    }
+    lb[sizeof(lb) - 1] = 0;
+    host_log(lb);
 }
 
 /* The nodes from the event's source up to the root, deepest first. */
