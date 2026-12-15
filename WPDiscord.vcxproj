@@ -279,7 +279,6 @@
     <ClInclude Include="src\host\host_motion.h" />
     <ClInclude Include="src\host\host_websocket.h" />
     <ClInclude Include="src\host\ws_inflate.h" />
-    <ClInclude Include="src\host\experiment_patch.h" />
     <ClInclude Include="src\host\experiment_rewrite.h" />
   </ItemGroup>
 

@@ -1586,179 +1586,6 @@ static int addr_in_guest_image(uint32_t a)
 }
 #endif
 
-/* ========================================================================
- * Read-ack probes (diagnostic).
- *
- * Discord marks a channel read when its chat list rests at the end.  Here
- * the guest is told so and never sends the ack, and which of its own checks
- * says no cannot be read off the binary.  A probe is an undefined Thumb
- * instruction written over the first half of an instruction of libapp.so:
- * the handler notes the registers, puts the instruction back, and puts an
- * undefined instruction on the one after, which restores the probe when it
- * is reached.  The sites are those of build 359201 (see
- * notes/leyline-read-ack-gate.md); the bytes there are checked first and
- * nothing is written if one differs.
- * ======================================================================== */
-#if defined(_M_ARM)
-#define PHOENICIA_READ_PROBES 1
-#endif
-
-#if defined(PHOENICIA_READ_PROBES)
-#define RP_UDF 0xDE5Au          /* not one of the codes Windows gives a meaning */
-
-enum {
-    RP_ACK, RP_QUEUED, RP_TIMER_START, RP_TIMER_FIRED, RP_FLUSH, RP_SEND, RP_SEND_BULK,
-    RP_COUNT
-};
-
-typedef struct {
-    uint32_t va, next;          /* the probed instruction and the one after */
-    uint8_t  b0, b1;            /* the first two bytes expected at va */
-    uint16_t orig, next_orig;
-} rp_site_t;
-
-/* The ack on its way out.  The chat calls the ack (RP_ACK); the client
-   queues it, due three seconds on (RP_QUEUED, sub_9DDE48), and starts
-   read_ack's timer if none runs (RP_TIMER_START, sub_A23F68 with the
-   closure at +3A57B2C); the timer's callback (RP_TIMER_FIRED, sub_963888)
-   flushes what is due (RP_FLUSH, sub_9DD080), and each entry becomes a task
-   that sends it (RP_SEND sub_82838C, RP_SEND_BULK sub_828C20).  All of
-   these run only when something is acked. */
-static rp_site_t s_rp[RP_COUNT] = {
-    /* RP_ACK          */ { 0x02444174, 0x02444178, 0xcd, 0xf8 },
-    /* RP_QUEUED       */ { 0x009DDE4C, 0x009DDE4E, 0xa1, 0xb0 },
-    /* RP_TIMER_START  */ { 0x00A23F6C, 0x00A23F6E, 0x86, 0xb0 },
-    /* RP_TIMER_FIRED  */ { 0x0096388C, 0x0096388E, 0x87, 0xb0 },
-    /* RP_FLUSH        */ { 0x009DD084, 0x009DD086, 0xf3, 0xb0 },
-    /* RP_SEND         */ { 0x00828390, 0x00828392, 0x84, 0xb0 },
-    /* RP_SEND_BULK    */ { 0x00828C24, 0x00828C26, 0x84, 0xb0 },
-};
-
-static uint32_t s_rp_base;              /* where libapp.so is, once armed */
-static volatile LONG s_rp_lock;
-static unsigned s_rp_lines;
-
-static int rp_rd(uint32_t a, void *out, unsigned n)
-{
-    MEMORY_BASIC_INFORMATION m;
-    if (a < 0x10000 || !VirtualQuery((void*)(uintptr_t)a, &m, sizeof(m))) return 0;
-    if (m.State != MEM_COMMIT || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return 0;
-    if ((uintptr_t)a + n > (uintptr_t)m.BaseAddress + m.RegionSize) return 0;
-    memcpy(out, (void*)(uintptr_t)a, n);
-    return 1;
-}
-static unsigned rp_u8(uint32_t a)  { uint8_t v = 0xEE; rp_rd(a, &v, 1); return v; }
-
-static void rp_poke(uint32_t va, uint16_t v)
-{
-    uint16_t *p = (uint16_t*)(uintptr_t)(s_rp_base + va);
-    *p = v;
-    FlushInstructionCache(GetCurrentProcess(), p, 2);
-}
-
-static void rp_note(int id, CONTEXT *c)
-{
-    uint32_t base = s_rp_base;
-    char lb[200];
-    const char *what = NULL;
-
-    if (s_rp_lines >= 400) return;
-    lb[0] = 0;
-    switch (id) {
-    case RP_ACK:         what = "the chat calls the ack"; break;
-    case RP_QUEUED:
-        snprintf(lb, sizeof(lb), "[rp] ack queued (at once: %u), from +%x",
-                 rp_u8(c->Sp + 44), (unsigned)((c->Lr & ~1u) - base));
-        break;
-    case RP_TIMER_START:
-        /* everybody's timers start here: only read_ack's is of interest */
-        if (c->R2 - base != 0x03A57B2Cu) return;
-        snprintf(lb, sizeof(lb), "[rp] the ack timer is started (first argument %u)", (unsigned)c->R1);
-        break;
-    case RP_TIMER_FIRED: what = "the ack timer fired"; break;
-    case RP_FLUSH:
-        snprintf(lb, sizeof(lb), "[rp] acks due are flushed, from +%x", (unsigned)((c->Lr & ~1u) - base));
-        break;
-    case RP_SEND:        what = "an ack is handed to a task that sends it"; break;
-    case RP_SEND_BULK:   what = "an ack of the other kind is handed to a task"; break;
-    }
-    if (what) snprintf(lb, sizeof(lb), "[rp] %s", what);
-    if (lb[0]) {
-        s_rp_lines++;
-        host_log(lb);
-    }
-}
-
-/* An exception at a probe, or at the instruction after one: 1 if it was
-   ours and the thread can go on where it was. */
-static int rp_hit(CONTEXT *c)
-{
-    uint32_t va;
-    int i, ours = 0;
-
-    if (!s_rp_base || !(c->Cpsr & 0x20)) return 0;
-    va = (c->Pc & ~1u) - s_rp_base;
-    if (va < 0x00800000u || va > 0x02500000u) return 0;
-
-    while (InterlockedExchange(&s_rp_lock, 1)) Sleep(0);
-    for (i = 0; i < RP_COUNT; i++) {
-        rp_site_t *s = &s_rp[i];
-        if (va == s->va) {
-            ours = 1;
-            /* another thread may have put the instruction back already */
-            if (*(uint16_t*)(uintptr_t)(s_rp_base + va) == RP_UDF) {
-                rp_note(i, c);
-                rp_poke(s->va, s->orig);
-                rp_poke(s->next, RP_UDF);
-            }
-            break;
-        }
-        if (va == s->next) {
-            ours = 1;
-            if (*(uint16_t*)(uintptr_t)(s_rp_base + va) == RP_UDF) {
-                rp_poke(s->next, s->next_orig);
-                rp_poke(s->va, RP_UDF);
-            }
-            break;
-        }
-    }
-    InterlockedExchange(&s_rp_lock, 0);
-    return ours;
-}
-
-static void rp_arm(elf_soinfo_t *si)
-{
-    uint32_t base = (uint32_t)(uintptr_t)si->base;
-    MEMORY_BASIC_INFORMATION mbi;
-    char lb[200];
-    int i;
-
-    if (si->is_64bit || _stricmp(path_basename(si->path), "libapp.so") != 0) return;
-    if (si->size < 0x03300000u) return;
-    if (!VirtualQuery(si->base, &mbi, sizeof(mbi)) || mbi.Protect != PAGE_EXECUTE_READWRITE) {
-        host_log("[rp] the image is not writable: no read-ack probes");
-        return;
-    }
-    for (i = 0; i < RP_COUNT; i++) {
-        const uint8_t *p = (const uint8_t*)(uintptr_t)(base + s_rp[i].va);
-        if (p[0] != s_rp[i].b0 || p[1] != s_rp[i].b1) {
-            snprintf(lb, sizeof(lb), "[rp] site %d at +%x holds %02x %02x, not %02x %02x: another build, no read-ack probes",
-                     i, (unsigned)s_rp[i].va, p[0], p[1], s_rp[i].b0, s_rp[i].b1);
-            host_log(lb);
-            return;
-        }
-    }
-    s_rp_base = base;
-    for (i = 0; i < RP_COUNT; i++) {
-        s_rp[i].orig = *(const uint16_t*)(uintptr_t)(base + s_rp[i].va);
-        s_rp[i].next_orig = *(const uint16_t*)(uintptr_t)(base + s_rp[i].next);
-        rp_poke(s_rp[i].va, RP_UDF);
-    }
-    snprintf(lb, sizeof(lb), "[rp] %d read-ack probes set in libapp.so at %08x", RP_COUNT, (unsigned)base);
-    host_log(lb);
-}
-#endif /* PHOENICIA_READ_PROBES */
-
 #if defined(_M_ARM)
 static LONG CALLBACK elf_vectored_handler(EXCEPTION_POINTERS *ep)
 {
@@ -1769,11 +1596,6 @@ static LONG CALLBACK elf_vectored_handler(EXCEPTION_POINTERS *ep)
     uint32_t *sp;
     int i, found;
     MEMORY_BASIC_INFORMATION mbi;
-
-#if defined(PHOENICIA_READ_PROBES)
-    if (code == 0xC000001D && rp_hit(c))
-        return EXCEPTION_CONTINUE_EXECUTION;
-#endif
 
     /* An interrupt or page fault taken while guest code was in ARM state:
        continue in a Thumb-2 copy of the interrupted instruction. */
@@ -2406,9 +2228,6 @@ elf_soinfo_t *elf_dlopen(const char *path, int flags)
     /* Call init functions */
     host_log("[elf] calling init functions");
     install_crash_handler();
-#if defined(PHOENICIA_READ_PROBES)
-    rp_arm(si);
-#endif
     if (!si->is_64bit) {
         int mode = exec_probe();
 #ifdef PHOENICIA_ARM_PROBE
