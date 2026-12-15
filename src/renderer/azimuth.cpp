@@ -1693,7 +1693,15 @@ static void pic_start(const PicJob &job)
                 bool decoding = false;
                 try {
                     if (ms) {
-                        if (webp) webp_watch(bmp);
+                        if (webp) {
+                            /* already decoded at the size it is shown at, or
+                               smaller: XAML would scale a small one up to
+                               the width asked (a 96 x 73 sticker became
+                               616 x 468, 40 times the memory) */
+                            bmp->DecodePixelWidth = 0;
+                            bmp->DecodePixelHeight = 0;
+                            webp_watch(bmp);
+                        }
                         concurrency::create_task(bmp->SetSourceAsync(ms)).then([bmp, uri, status, say, webp](concurrency::task<void> d) {
                             bool ok = true;
                             try { d.get(); } catch (...) { ok = false; }
