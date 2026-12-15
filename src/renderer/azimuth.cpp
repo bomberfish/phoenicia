@@ -4318,6 +4318,201 @@ static void video_discard(int32_t nid, UIElement^ el)
     s_videos.erase(v);
 }
 
+/* ---- Players: GIFs and videos in messages ----
+ * Discord sends a GIF as a short MP4 (and a video embed as one): a
+ * "player" node, with src, poster, playing, muted and looping.  It is a
+ * Border painted with the poster (through the picture loader: WebP and
+ * all) and, while it is in the page, a MediaElement over it, which plays
+ * on the phone's H.264 hardware.  The decoder has room for few at once,
+ * and each costs memory: PLAYERS_AT_ONCE play, and the rest show their
+ * poster until one goes.  The guest listens for nothing from it.
+ *
+ * A list's rows are each a cached bitmap (BitmapCache); a video in one
+ * would make the whole row be drawn again every frame, or stay still.
+ * A player that plays takes the cache off the elements above it. */
+#define RK_LOOPING              285
+#define RK_MUTED                312
+#define RK_PLAYING              361
+#define RK_POSTER               372
+#define RK_START_AFTER_SCROLL   752
+#define PLAYERS_AT_ONCE         3
+
+struct PlayerState {
+    Border^ box;
+    MediaElement^ me;           /* null while it has no turn */
+    std::string src, poster;
+    bool playing, muted, looping;
+    bool in_page;
+    ULONGLONG asked;            /* when it last wanted a turn: the oldest gets the next */
+};
+static std::map<int32_t, PlayerState> s_players;
+static int s_players_live;
+
+static void player_log(const char *fmt, int32_t id, const char *what)
+{
+    static int s_said;
+    if (s_said >= 60) return;
+    s_said++;
+    char lb[256];
+    _snprintf(lb, sizeof(lb), fmt, (int)id, what ? what : "");
+    lb[sizeof(lb) - 1] = 0;
+    host_log(lb);
+}
+
+static void player_uncache_above(UIElement^ el)
+{
+    DependencyObject^ p = el;
+    for (int depth = 0; p && depth < 64; depth++) {
+        auto u = dynamic_cast<UIElement^>(p);
+        if (u && u->CacheMode != nullptr) u->CacheMode = nullptr;
+        p = Windows::UI::Xaml::Media::VisualTreeHelper::GetParent(p);
+    }
+}
+
+static void player_release(int32_t id, PlayerState &P);
+
+static void player_start(int32_t id, PlayerState &P)
+{
+    if (P.me || !P.in_page || P.src.empty()) return;
+    if (s_players_live >= PLAYERS_AT_ONCE) {
+        if (!P.asked) P.asked = GetTickCount64();
+        return;
+    }
+    Windows::Foundation::Uri^ uri;
+    try { uri = ref new Windows::Foundation::Uri(to_pstr(P.src.c_str())); } catch (...) { return; }
+    auto me = ref new MediaElement();
+    me->Stretch = Stretch::UniformToFill;
+    me->IsMuted = P.muted;
+    me->IsLooping = P.looping;
+    me->AutoPlay = P.playing;
+    me->AreTransportControlsEnabled = false;
+    /* a muted one must not stop the music the phone is playing */
+    me->AudioCategory = P.muted ? AudioCategory::SoundEffects : AudioCategory::ForegroundOnlyMedia;
+    me->MediaOpened += ref new RoutedEventHandler([id, me](Object^, RoutedEventArgs^) {
+        char what[64];
+        _snprintf(what, sizeof(what), "%dx%d", me->NaturalVideoWidth, me->NaturalVideoHeight);
+        what[sizeof(what) - 1] = 0;
+        player_log("[player] %d plays (%s)", id, what);
+    });
+    me->MediaFailed += ref new ExceptionRoutedEventHandler([id](Object^, ExceptionRoutedEventArgs^ e) {
+        std::string m;
+        try { m = to_utf8(e->ErrorMessage); } catch (...) { m = "?"; }
+        player_log("[player] %d did not play: %s (its poster stays)", id, m.c_str());
+        auto it = s_players.find(id);
+        if (it == s_players.end()) return;
+        it->second.src.clear();             /* not tried again until it changes */
+        player_release(id, it->second);
+    });
+    P.me = me;
+    P.asked = 0;
+    s_players_live++;
+    player_uncache_above(P.box);
+    me->Source = uri;
+    P.box->Child = me;
+}
+
+/* Its turn goes back, to the player that has waited longest. */
+static void player_release(int32_t id, PlayerState &P)
+{
+    if (P.me) {
+        auto me = P.me;
+        P.me = nullptr;
+        try {
+            me->Stop();
+            me->Source = nullptr;
+        } catch (...) { }
+        if (P.box->Child == me) P.box->Child = nullptr;
+        if (s_players_live > 0) s_players_live--;
+    }
+    auto next = s_players.end();
+    for (auto it = s_players.begin(); it != s_players.end(); ++it) {
+        if (it->first == id || it->second.me || !it->second.asked || !it->second.in_page) continue;
+        if (next == s_players.end() || it->second.asked < next->second.asked) next = it;
+    }
+    if (next != s_players.end()) player_start(next->first, next->second);
+}
+
+static void player_create(int32_t id, Border^ box)
+{
+    PlayerState P;
+    P.box = box;
+    P.me = nullptr;
+    P.playing = true;
+    P.muted = true;
+    P.looping = true;
+    P.in_page = false;
+    P.asked = 0;
+    s_players[id] = P;
+    box->Background = plain_brush(0);   /* the guest's box behind it has the colour */
+    box->Loaded += ref new RoutedEventHandler([id](Object^, RoutedEventArgs^) {
+        auto it = s_players.find(id);
+        if (it == s_players.end()) return;
+        it->second.in_page = true;
+        player_start(id, it->second);
+    });
+    box->Unloaded += ref new RoutedEventHandler([id](Object^, RoutedEventArgs^) {
+        auto it = s_players.find(id);
+        if (it == s_players.end()) return;
+        it->second.in_page = false;
+        it->second.asked = 0;
+        player_release(id, it->second);
+    });
+}
+
+static void player_props(const ViewNode *node, Border^ box)
+{
+    auto it = s_players.find(node->id);
+    if (it == s_players.end()) return;
+    PlayerState &P = it->second;
+    const char *src = view_tree_node_str(node, PROP_SRC);
+    const char *poster = view_tree_node_str(node, RK_POSTER);
+    bool playing = find_prop(node, RK_PLAYING) ? view_tree_node_bool(node, RK_PLAYING) != 0 : true;
+    bool muted = find_prop(node, RK_MUTED) ? view_tree_node_bool(node, RK_MUTED) != 0 : true;
+    bool looping = view_tree_node_bool(node, RK_LOOPING) != 0;
+
+    std::string ps = poster ? poster : "";
+    if (ps != P.poster) {
+        P.poster = ps;
+        if ((ps.compare(0, 8, "https://") == 0 || ps.compare(0, 7, "http://") == 0)) {
+            double v, scale = view_scale();
+            int dw = prop_number(node, PROP_WIDTH, &v) && v > 0 ? (int)(v * scale + 0.5) : 0;
+            try {
+                auto brush = ref new ImageBrush();
+                brush->Stretch = Stretch::UniformToFill;
+                brush->ImageSource = web_pic(decodable_url(ps.c_str()), dw, 0);
+                box->Background = brush;
+            } catch (...) { }
+        }
+    }
+    std::string ss = src ? src : "";
+    bool fresh_src = ss != P.src && !(ss.empty() && P.src.empty());
+    if (fresh_src) {
+        if (P.me) player_release(node->id, P);
+        P.src = (ss.compare(0, 8, "https://") == 0 || ss.compare(0, 7, "http://") == 0) ? ss : std::string();
+    }
+    P.muted = muted;
+    P.looping = looping;
+    if (P.me) {
+        P.me->IsMuted = muted;
+        P.me->IsLooping = looping;
+        if (playing != P.playing) {
+            if (playing) P.me->Play(); else P.me->Pause();
+        }
+    }
+    P.playing = playing;
+    if (fresh_src) player_start(node->id, P);
+}
+
+static void player_discard(int32_t id)
+{
+    auto it = s_players.find(id);
+    if (it == s_players.end()) return;
+    it->second.in_page = false;
+    it->second.asked = 0;
+    player_release(id, it->second);
+    s_players.erase(it);
+}
+
 /* ---- Horizontal scrolls ----
  * Leyline's hscroll (leyline/v1.java) is a HorizontalScrollView: its one
  * child, as wide as it likes, scrolls sideways.  The content is an
@@ -4640,6 +4835,10 @@ static void create_element(const ViewNode *node, viewkind_t vk, Realized &r)
         auto panel = ref new SwapChainPanel();
         r.el = panel;
         video_create(node, panel);
+    } else if (vk == PVK_PLAYER) {
+        auto box = ref new Border();
+        r.el = box;
+        player_create(nid, box);
     } else if (vk == PVK_SPINNER) {
         auto pr = ref new ProgressRing();
         pr->IsActive = true;
@@ -4776,6 +4975,7 @@ static void apply_props(const ViewNode *node, Realized &r, bool fresh)
         r.el->Opacity = prop_number(node, PROP_OPACITY, &opacity) ? opacity : 1.0;
     }
     if (vk == PVK_VIDEO) video_props(node);
+    if (vk == PVK_PLAYER) player_props(node, safe_cast<Border^>(r.el));
     apply_transform(node, r, fresh);
     if (r.is_box) apply_clip(node, r);
     if (vk != PVK_INPUT) pan_update(node, r);
@@ -6099,6 +6299,7 @@ static void discard_node(int32_t id, bool with_parent = false)
     } catch (...) { }
     element_forget(it->second.el);
     if (it->second.vk == PVK_VIDEO) video_discard(id, it->second.el);
+    if (it->second.vk == PVK_PLAYER) player_discard(id);
     portal_forget(id);
     track_forget(id);
     {
