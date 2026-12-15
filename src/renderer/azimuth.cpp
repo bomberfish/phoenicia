@@ -6292,6 +6292,179 @@ static void popover_place(int32_t id, SheetHost &H, const ViewNode *node, Realiz
     H.host->Visibility = Windows::UI::Xaml::Visibility::Visible;
 }
 
+/* Close a sheet as a tap on its scrim does: the guest's dismiss, or, for a
+   sheet whose node is gone, just take it off the layer. */
+static void sheet_dismiss(int32_t id)
+{
+    if (host_overlay_dismiss(id) >= 0) return;
+    auto gone = s_sheets.find(id);
+    unsigned int idx = 0;
+    if (gone != s_sheets.end()) {
+        if (s_sheet_layer && s_sheet_layer->Children->IndexOf(gone->second.host, &idx))
+            s_sheet_layer->Children->RemoveAt(idx);
+        s_sheets.erase(gone);
+    }
+}
+
+/* ---- Swiping a sheet down ----
+ * A sheet closes when it is pulled down: from anywhere in it that does not
+ * scroll, or from a scroll that stands at its top.  A drag in a scroll is
+ * the phone's own (its touch goes to the system's panning, and XAML hears
+ * no more of the finger), so there the pull is seen in the scroll's
+ * content: past the top, the phone draws it lower than the scroll's
+ * offset puts it, and that is looked at each frame while the touch lasts.
+ * Elsewhere the finger's own travel is followed. */
+#define SHEET_SWIPE_TRAVEL  96.0    /* px the finger travels down */
+#define SHEET_SWIPE_PULL    48.0    /* px the content is drawn past the top */
+
+struct SheetSwipe {
+    int32_t  id;
+    unsigned pointer;
+    bool     tracking;      /* the finger is down on the sheet */
+    bool     done;          /* this touch closed it, or will not */
+    double   down_x, down_y;
+    ScrollViewer^ sv;       /* the scroll it went down in, at its top */
+    double   base;          /* sheet_pull of that scroll when the finger went down */
+    double   most;          /* the most it was pulled, this touch */
+    ULONGLONG down_tick;
+    bool     watching;
+    Windows::Foundation::EventRegistrationToken tok;
+};
+static SheetSwipe s_swipe;
+
+static void sheet_swipe_unwatch(void)
+{
+    if (!s_swipe.watching) return;
+    s_swipe.watching = false;
+    try { Windows::UI::Xaml::Media::CompositionTarget::Rendering -= s_swipe.tok; } catch (...) { }
+}
+
+static void sheet_swipe_close(const char *how, double by)
+{
+    char lb[120];
+    int32_t id = s_swipe.id;
+    s_swipe.done = true;
+    s_swipe.sv = nullptr;
+    sheet_swipe_unwatch();
+    _snprintf(lb, sizeof(lb), "[sheet] %d swiped down (%s %.0f): closing", (int)id, how, by);
+    lb[sizeof(lb) - 1] = 0;
+    host_log(lb);
+    sheet_dismiss(id);
+}
+
+/* How far a scroll's content is drawn below where its offset puts it. */
+static double sheet_pull(ScrollViewer^ sv)
+{
+    auto content = dynamic_cast<UIElement^>(sv->Content);
+    if (!content) return 0;
+    auto at = content->TransformToVisual(sv)->TransformPoint(Windows::Foundation::Point(0, 0));
+    auto fe = dynamic_cast<FrameworkElement^>(content);
+    double top = fe ? fe->Margin.Top : 0;
+    return at.Y - top + sv->VerticalOffset;
+}
+
+static void sheet_swipe_frame(void)
+{
+    if (!s_swipe.watching || s_swipe.done || !s_swipe.sv) { sheet_swipe_unwatch(); return; }
+    ULONGLONG age = GetTickCount64() - s_swipe.down_tick;
+    if (s_sheets.find(s_swipe.id) == s_sheets.end()) { sheet_swipe_unwatch(); return; }
+    double pull = 0, off = 0;
+    try {
+        off = s_swipe.sv->VerticalOffset;
+        pull = sheet_pull(s_swipe.sv) - s_swipe.base;
+    } catch (...) { sheet_swipe_unwatch(); return; }
+    if (off > 2) { s_swipe.done = true; sheet_swipe_unwatch(); return; }     /* it scrolled: not a pull */
+    if (pull > s_swipe.most) s_swipe.most = pull;
+    if (pull > SHEET_SWIPE_PULL) { sheet_swipe_close("pulled past the top by", pull); return; }
+    /* the finger is up and the content is back: nothing came of it */
+    if ((!s_swipe.tracking && age > 400 && pull < 1) || age > 4000) {
+        static int s_said = 0;
+        if (s_said < 30) {
+            char lb[120];
+            s_said++;
+            _snprintf(lb, sizeof(lb), "[sheet] %d: a touch at the top of its scroll pulled it %.0f px (closes past %.0f)",
+                      (int)s_swipe.id, s_swipe.most, SHEET_SWIPE_PULL);
+            lb[sizeof(lb) - 1] = 0;
+            host_log(lb);
+        }
+        sheet_swipe_unwatch();
+    }
+}
+
+static void sheet_swipe_pressed(int32_t id, Object^ host, PointerRoutedEventArgs^ e)
+{
+    auto it = s_sheets.find(id);
+    if (it == s_sheets.end() || !s_root_panel) return;
+    SheetHost &H = it->second;
+    if (H.panel || H.banner || H.popover) return;
+    if (e->OriginalSource == static_cast<Object^>(H.scrim)) return;     /* the scrim's tap does that */
+    sheet_swipe_unwatch();
+    auto pt = e->GetCurrentPoint(s_root_panel)->Position;
+    s_swipe.id = id;
+    s_swipe.pointer = e->Pointer->PointerId;
+    s_swipe.tracking = true;
+    s_swipe.done = false;
+    s_swipe.down_x = pt.X;
+    s_swipe.down_y = pt.Y;
+    s_swipe.down_tick = GetTickCount64();
+    s_swipe.sv = nullptr;
+    s_swipe.most = 0;
+    /* the nearest scroll that goes up and down, between the finger and the sheet */
+    auto at = dynamic_cast<DependencyObject^>(e->OriginalSource);
+    for (int guard = 0; at != nullptr && guard < 200; guard++) {
+        if (at == host) break;
+        auto sv = dynamic_cast<ScrollViewer^>(at);
+        if (sv && sv->VerticalScrollMode != ScrollMode::Disabled) {
+            if (sv->VerticalOffset > 2) { s_swipe.done = true; return; }    /* not at its top */
+            s_swipe.sv = sv;
+            s_swipe.base = sheet_pull(sv);
+            break;
+        }
+        at = VisualTreeHelper::GetParent(at);
+    }
+    if (s_swipe.sv) {
+        s_swipe.watching = true;
+        s_swipe.tok = Windows::UI::Xaml::Media::CompositionTarget::Rendering +=
+            ref new Windows::Foundation::EventHandler<Object^>([](Object^, Object^) {
+                try { sheet_swipe_frame(); } catch (...) { sheet_swipe_unwatch(); }
+            });
+    }
+}
+
+static void sheet_swipe_moved(int32_t id, PointerRoutedEventArgs^ e)
+{
+    if (!s_swipe.tracking || s_swipe.done || s_swipe.id != id || !s_root_panel ||
+        e->Pointer->PointerId != s_swipe.pointer)
+        return;
+    auto pt = e->GetCurrentPoint(s_root_panel)->Position;
+    double dx = pt.X - s_swipe.down_x, dy = pt.Y - s_swipe.down_y;
+    if (dy < -PAN_SLOP || fabs(dx) > 2 * PAN_SLOP + (dy > 0 ? dy : 0)) {  /* up, or across */
+        s_swipe.done = !s_swipe.sv;
+        return;
+    }
+    if (dy > SHEET_SWIPE_TRAVEL && dy > 2 * fabs(dx)) sheet_swipe_close("the finger travelled", dy);
+}
+
+static void sheet_swipe_up(int32_t id, PointerRoutedEventArgs^ e)
+{
+    if (s_swipe.id != id || e->Pointer->PointerId != s_swipe.pointer) return;
+    s_swipe.tracking = false;
+}
+
+static void sheet_swipe_listen(int32_t id, Grid^ host)
+{
+    host->AddHandler(UIElement::PointerPressedEvent, ref new PointerEventHandler(
+        [id](Object^ o, PointerRoutedEventArgs^ e) { try { sheet_swipe_pressed(id, o, e); } catch (...) { } }), true);
+    host->AddHandler(UIElement::PointerMovedEvent, ref new PointerEventHandler(
+        [id](Object^, PointerRoutedEventArgs^ e) { try { sheet_swipe_moved(id, e); } catch (...) { } }), true);
+    host->AddHandler(UIElement::PointerReleasedEvent, ref new PointerEventHandler(
+        [id](Object^, PointerRoutedEventArgs^ e) { try { sheet_swipe_up(id, e); } catch (...) { } }), true);
+    host->AddHandler(UIElement::PointerCanceledEvent, ref new PointerEventHandler(
+        [id](Object^, PointerRoutedEventArgs^ e) { try { sheet_swipe_up(id, e); } catch (...) { } }), true);
+    /* the capture lost when the phone's panning takes the finger is not
+       the end of the touch: the pull is watched until it is let go */
+}
+
 static void sheet_place(int32_t id, int32_t parent_id, const ViewNode *node, Realized &r)
 {
     auto it = s_sheets.find(id);
@@ -6302,18 +6475,10 @@ static void sheet_place(int32_t id, int32_t parent_id, const ViewNode *node, Rea
         H.scrim->Tapped += ref new TappedEventHandler(
             [id](Object^, TappedRoutedEventArgs^ e) {
                 e->Handled = true;
-                if (host_overlay_dismiss(id) < 0) {
-                    /* a sheet whose node is gone should not be here at all */
-                    auto gone = s_sheets.find(id);
-                    unsigned int idx = 0;
-                    if (gone != s_sheets.end()) {
-                        if (s_sheet_layer && s_sheet_layer->Children->IndexOf(gone->second.host, &idx))
-                            s_sheet_layer->Children->RemoveAt(idx);
-                        s_sheets.erase(gone);
-                    }
-                }
+                sheet_dismiss(id);
             });
         H.host->Children->Append(H.scrim);
+        sheet_swipe_listen(id, H.host);
         H.parent_id = parent_id;
         H.pass = 0;
         H.panel = H.banner = H.popover = false;
